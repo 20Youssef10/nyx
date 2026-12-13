@@ -1,0 +1,472 @@
+{
+  "tools": [
+    {
+      "name": "scrape",
+      "description": "Fetch one URL and return clean, LLM-ready markdown plus metadata. Renders JavaScript when needed (render=auto). (Phase 0 spike stub: no engine wired yet.)",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ScrapeRequest",
+        "description": "`scrape` request: one URL → requested formats (api-spec §3.2).",
+        "type": "object",
+        "properties": {
+          "url": {
+            "description": "URL to scrape.",
+            "type": "string"
+          },
+          "formats": {
+            "description": "Requested output formats. Default: `[\"markdown\"]`.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/OutputFormat"
+            },
+            "default": [
+              "markdown"
+            ]
+          },
+          "render": {
+            "description": "Rendering mode. Default: `auto`.",
+            "$ref": "#/$defs/RenderMode",
+            "default": "auto"
+          },
+          "only_main_content": {
+            "description": "Strip boilerplate before Markdown conversion. Default: `true`.",
+            "type": "boolean",
+            "default": true
+          },
+          "include_tags": {
+            "description": "Inclusive CSS selectors for main-content detection.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "exclude_tags": {
+            "description": "Exclusive CSS selectors.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "wait_for": {
+            "description": "Wait-for selector (render mode only).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "actions": {
+            "description": "Optional pre-extraction actions (render mode only).",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/PageAction"
+            }
+          },
+          "extract": {
+            "description": "Structured extraction, when `\"extract\"` is requested.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ExtractSpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cache": {
+            "description": "Snapshot cache behaviour. Default: `revalidate`.",
+            "$ref": "#/$defs/CacheMode",
+            "default": "revalidate"
+          },
+          "respect_robots": {
+            "description": "Honour robots.txt. Default: `true`.",
+            "type": "boolean",
+            "default": true
+          },
+          "timeout_ms": {
+            "description": "Per-page timeout in milliseconds. Default: 20000.",
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "default": 20000
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "$defs": {
+          "OutputFormat": {
+            "description": "Output artefacts a scrape can produce.",
+            "oneOf": [
+              {
+                "description": "Clean LLM-ready Markdown.",
+                "type": "string",
+                "const": "markdown"
+              },
+              {
+                "description": "Raw (post-render) HTML.",
+                "type": "string",
+                "const": "html"
+              },
+              {
+                "description": "Structured extraction result set.",
+                "type": "string",
+                "const": "json"
+              },
+              {
+                "description": "Outbound links found on the page.",
+                "type": "string",
+                "const": "links"
+              },
+              {
+                "description": "Screenshot blob reference.",
+                "type": "string",
+                "const": "screenshot"
+              }
+            ]
+          },
+          "RenderMode": {
+            "description": "Whether (and how eagerly) JavaScript rendering is used.",
+            "oneOf": [
+              {
+                "description": "HTTP only, never render.",
+                "type": "string",
+                "const": "never"
+              },
+              {
+                "description": "Render only when the HTTP result looks JS-dependent.",
+                "type": "string",
+                "const": "auto"
+              },
+              {
+                "description": "Always render in a browser.",
+                "type": "string",
+                "const": "always"
+              }
+            ]
+          },
+          "PageAction": {
+            "description": "A pre-extraction page action (render mode only; api-spec §3.2).",
+            "oneOf": [
+              {
+                "description": "Click the element matching `selector`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "click"
+                  },
+                  "selector": {
+                    "description": "CSS selector.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "selector"
+                ]
+              },
+              {
+                "description": "Fill the input matching `selector` with `text`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "fill"
+                  },
+                  "selector": {
+                    "description": "CSS selector.",
+                    "type": "string"
+                  },
+                  "text": {
+                    "description": "Text to fill.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "selector",
+                  "text"
+                ]
+              },
+              {
+                "description": "Scroll the page to `to` (e.g. `\"bottom\"` or a CSS selector).",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "scroll"
+                  },
+                  "to": {
+                    "description": "Scroll target.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "to"
+                ]
+              },
+              {
+                "description": "Wait until `selector` is present.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "wait_for"
+                  },
+                  "selector": {
+                    "description": "CSS selector.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "selector"
+                ]
+              }
+            ]
+          },
+          "ExtractSpec": {
+            "description": "Extraction request embedded in a scrape (present when `\"extract\"` is in\n`formats`).",
+            "type": "object",
+            "properties": {
+              "schema": {
+                "description": "JSON Schema (draft 2020-12) the extracted record must satisfy."
+              },
+              "strategy": {
+                "description": "`\"auto\" | \"css\" | \"xpath\" | \"jsonld\" | \"semantic\" | \"heuristic\" |\n\"llm:<provider>\" | \"plugin:<id>\"` (extraction-spec §3).",
+                "type": "string",
+                "default": "auto"
+              }
+            },
+            "required": [
+              "schema"
+            ]
+          },
+          "CacheMode": {
+            "description": "Snapshot cache behaviour.",
+            "oneOf": [
+              {
+                "description": "Prefer a recent snapshot without revalidating.",
+                "type": "string",
+                "const": "use"
+              },
+              {
+                "description": "Revalidate conditionally (default).",
+                "type": "string",
+                "const": "revalidate"
+              },
+              {
+                "description": "Always fetch fresh.",
+                "type": "string",
+                "const": "fresh"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "crawl_start",
+      "description": "Start a polite site crawl as a job and return the job id; poll job_get for progress. (Phase 0 spike stub: no engine wired yet.)",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "StartCrawl",
+        "description": "`crawl.start` request (architecture §6 illustrative op).",
+        "type": "object",
+        "properties": {
+          "spec": {
+            "description": "The crawl specification.",
+            "$ref": "#/$defs/CrawlSpec"
+          },
+          "schedule": {
+            "description": "Optional cron expression; only `nyx serve` fires schedules.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "spec"
+        ],
+        "$defs": {
+          "CrawlSpec": {
+            "description": "Crawl specification (also the `spec` payload of crawl jobs).",
+            "type": "object",
+            "properties": {
+              "seeds": {
+                "description": "Seed URLs.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "include": {
+                "description": "Include globs (path patterns).",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "exclude": {
+                "description": "Exclude globs (path patterns).",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "max_pages": {
+                "description": "Maximum pages to fetch, when bounded.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint32",
+                "minimum": 0
+              },
+              "depth": {
+                "description": "Maximum link depth from seeds, when bounded.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint32",
+                "minimum": 0
+              },
+              "dataset": {
+                "description": "Dataset to write items into (created if absent).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "follow_sitemap": {
+                "description": "Follow sitemap.xml routes. Default: `false`.",
+                "type": "boolean",
+                "default": false
+              },
+              "render": {
+                "description": "Rendering mode. Default: `auto`.",
+                "$ref": "#/$defs/RenderMode",
+                "default": "auto"
+              },
+              "formats": {
+                "description": "Requested output formats. Default: `[\"markdown\"]`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/OutputFormat"
+                },
+                "default": [
+                  "markdown"
+                ]
+              },
+              "cache": {
+                "description": "Snapshot cache behaviour. Default: `revalidate`.",
+                "$ref": "#/$defs/CacheMode",
+                "default": "revalidate"
+              },
+              "respect_robots": {
+                "description": "Honour robots.txt. Default: `true`.",
+                "type": "boolean",
+                "default": true
+              }
+            },
+            "required": [
+              "seeds"
+            ]
+          },
+          "RenderMode": {
+            "description": "Whether (and how eagerly) JavaScript rendering is used.",
+            "oneOf": [
+              {
+                "description": "HTTP only, never render.",
+                "type": "string",
+                "const": "never"
+              },
+              {
+                "description": "Render only when the HTTP result looks JS-dependent.",
+                "type": "string",
+                "const": "auto"
+              },
+              {
+                "description": "Always render in a browser.",
+                "type": "string",
+                "const": "always"
+              }
+            ]
+          },
+          "OutputFormat": {
+            "description": "Output artefacts a scrape can produce.",
+            "oneOf": [
+              {
+                "description": "Clean LLM-ready Markdown.",
+                "type": "string",
+                "const": "markdown"
+              },
+              {
+                "description": "Raw (post-render) HTML.",
+                "type": "string",
+                "const": "html"
+              },
+              {
+                "description": "Structured extraction result set.",
+                "type": "string",
+                "const": "json"
+              },
+              {
+                "description": "Outbound links found on the page.",
+                "type": "string",
+                "const": "links"
+              },
+              {
+                "description": "Screenshot blob reference.",
+                "type": "string",
+                "const": "screenshot"
+              }
+            ]
+          },
+          "CacheMode": {
+            "description": "Snapshot cache behaviour.",
+            "oneOf": [
+              {
+                "description": "Prefer a recent snapshot without revalidating.",
+                "type": "string",
+                "const": "use"
+              },
+              {
+                "description": "Revalidate conditionally (default).",
+                "type": "string",
+                "const": "revalidate"
+              },
+              {
+                "description": "Always fetch fresh.",
+                "type": "string",
+                "const": "fresh"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "job_get",
+      "description": "Get the state and stats of a job by id. (Phase 0 spike stub: no engine wired yet.)",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "JobGetRequest",
+        "description": "`job.get` request.",
+        "type": "object",
+        "properties": {
+          "id": {
+            "description": "Job identifier (`job_…`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      }
+    }
+  ]
+}

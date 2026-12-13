@@ -1,0 +1,1219 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Nyx API",
+    "description": "Nyx — The night crawler. Local-first, agent-native web data engine. Phase 0 Spike S2 surface: schemas are rendered from nyx-iface types; handlers are deterministic stubs until the engine lands (Phase 1).",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/healthz": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /healthz` — unauthenticated, information-free (api-spec §1).",
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "description": "Service healthy"
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /openapi.json` — the rendered document. Auth in server mode lands\nwith principals (Phase 2); Phase 0 serves it openly for the spike.",
+        "operationId": "openapi_json",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1 document",
+            "content": {
+              "application/json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/artifacts/{snapshot_id}/screenshot": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /v1/artifacts/{snapshot_id}/screenshot` — binary artefact bytes\n(Spike S2 binary leg; serves the Phase 0 stub bytes).",
+        "operationId": "screenshot",
+        "parameters": [
+          {
+            "name": "snapshot_id",
+            "in": "path",
+            "description": "Snapshot identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Screenshot PNG bytes",
+            "content": {
+              "image/png": {}
+            }
+          },
+          "404": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/crawl": {
+      "post": {
+        "tags": [],
+        "summary": "`POST /v1/crawl` — start a crawl job (202 + `JobAccepted` shape).",
+        "operationId": "start_crawl",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartCrawl"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Crawl accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrawlStarted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/{id}": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /v1/jobs/{id}` — job status.",
+        "operationId": "job_get",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Job identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobStatus"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/{id}/events": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /v1/jobs/{id}/events` — SSE job event stream (Spike S2 SSE leg).",
+        "operationId": "job_events",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Job identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job events (Server-Sent Events)",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobEvent"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/scrape": {
+      "post": {
+        "tags": [],
+        "summary": "`POST /v1/scrape` — sync scrape (Phase 0 stub result).",
+        "operationId": "scrape",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScrapeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Scrape result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScrapeResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "CacheMode": {
+        "type": "string",
+        "description": "Snapshot cache behaviour.",
+        "enum": [
+          "use",
+          "revalidate",
+          "fresh"
+        ]
+      },
+      "CrawlSpec": {
+        "type": "object",
+        "description": "Crawl specification (also the `spec` payload of crawl jobs).",
+        "required": [
+          "seeds"
+        ],
+        "properties": {
+          "cache": {
+            "$ref": "#/components/schemas/CacheMode",
+            "description": "Snapshot cache behaviour. Default: `revalidate`."
+          },
+          "dataset": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Dataset to write items into (created if absent)."
+          },
+          "depth": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Maximum link depth from seeds, when bounded.",
+            "minimum": 0
+          },
+          "exclude": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Exclude globs (path patterns)."
+          },
+          "follow_sitemap": {
+            "type": "boolean",
+            "description": "Follow sitemap.xml routes. Default: `false`."
+          },
+          "formats": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OutputFormat"
+            },
+            "description": "Requested output formats. Default: `[\"markdown\"]`."
+          },
+          "include": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Include globs (path patterns)."
+          },
+          "max_pages": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Maximum pages to fetch, when bounded.",
+            "minimum": 0
+          },
+          "render": {
+            "$ref": "#/components/schemas/RenderMode",
+            "description": "Rendering mode. Default: `auto`."
+          },
+          "respect_robots": {
+            "type": "boolean",
+            "description": "Honour robots.txt. Default: `true`."
+          },
+          "seeds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Seed URLs."
+          }
+        }
+      },
+      "CrawlStarted": {
+        "type": "object",
+        "description": "`crawl.start` acceptance payload (HTTP 202). `stream` hints how to watch\nprogress (SSE on REST, polling/subscriptions on MCP).",
+        "required": [
+          "job"
+        ],
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/JobStatus",
+            "description": "The accepted job."
+          }
+        }
+      },
+      "ErrorBody": {
+        "type": "object",
+        "description": "The single error envelope for REST, MCP tool errors, and CLI rendering.",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorDetail",
+            "description": "Error detail."
+          }
+        }
+      },
+      "ErrorDetail": {
+        "type": "object",
+        "description": "Error detail fields (api-spec §8).",
+        "required": [
+          "code",
+          "message",
+          "retryable",
+          "status"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Canonical error code (e.g. `\"configuration_required\"`)."
+          },
+          "hint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Actionable hint, when one exists."
+          },
+          "message": {
+            "type": "string",
+            "description": "Human-readable message."
+          },
+          "op": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Operation that produced the error."
+          },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Request identifier for log correlation."
+          },
+          "retryable": {
+            "type": "boolean",
+            "description": "Whether retrying may succeed."
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "description": "HTTP status this error maps to on REST (503 for\n`configuration_required`, 422 for session failures, …).",
+            "minimum": 0
+          }
+        }
+      },
+      "ExtractResultData": {
+        "type": "object",
+        "description": "One extracted record plus its provenance.",
+        "required": [
+          "data",
+          "provenance",
+          "validation"
+        ],
+        "properties": {
+          "data": {
+            "description": "The extracted record (validated against the requested schema)."
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/Provenance",
+            "description": "How it was produced."
+          },
+          "validation": {
+            "type": "string",
+            "description": "`\"ok\"` or a validation diagnostic."
+          }
+        }
+      },
+      "ExtractSpec": {
+        "type": "object",
+        "description": "Extraction request embedded in a scrape (present when `\"extract\"` is in\n`formats`).",
+        "required": [
+          "schema"
+        ],
+        "properties": {
+          "schema": {
+            "description": "JSON Schema (draft 2020-12) the extracted record must satisfy."
+          },
+          "strategy": {
+            "type": "string",
+            "description": "`\"auto\" | \"css\" | \"xpath\" | \"jsonld\" | \"semantic\" | \"heuristic\" |\n\"llm:<provider>\" | \"plugin:<id>\"` (extraction-spec §3)."
+          }
+        }
+      },
+      "JobEvent": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A page completed.",
+            "required": [
+              "url",
+              "snapshot_id",
+              "status",
+              "ms",
+              "depth",
+              "event"
+            ],
+            "properties": {
+              "depth": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Link depth.",
+                "minimum": 0
+              },
+              "event": {
+                "type": "string",
+                "enum": [
+                  "page"
+                ]
+              },
+              "ms": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Duration in milliseconds.",
+                "minimum": 0
+              },
+              "snapshot_id": {
+                "type": "string",
+                "description": "Snapshot reference."
+              },
+              "status": {
+                "type": "integer",
+                "format": "int32",
+                "description": "HTTP status.",
+                "minimum": 0
+              },
+              "url": {
+                "type": "string",
+                "description": "Page URL."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Periodic progress snapshot.",
+            "required": [
+              "pages",
+              "queued",
+              "bytes",
+              "errors",
+              "event"
+            ],
+            "properties": {
+              "bytes": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Bytes fetched so far.",
+                "minimum": 0
+              },
+              "errors": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Failures so far.",
+                "minimum": 0
+              },
+              "event": {
+                "type": "string",
+                "enum": [
+                  "progress"
+                ]
+              },
+              "pages": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Pages completed so far.",
+                "minimum": 0
+              },
+              "queued": {
+                "type": "integer",
+                "format": "int64",
+                "description": "URLs still queued.",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Terminal success event.",
+            "required": [
+              "job_id",
+              "state",
+              "pages",
+              "duration_s",
+              "event"
+            ],
+            "properties": {
+              "duration_s": {
+                "type": "number",
+                "format": "double",
+                "description": "Duration in seconds."
+              },
+              "event": {
+                "type": "string",
+                "enum": [
+                  "completed"
+                ]
+              },
+              "job_id": {
+                "type": "string",
+                "description": "Job identifier."
+              },
+              "pages": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Pages completed.",
+                "minimum": 0
+              },
+              "state": {
+                "$ref": "#/components/schemas/JobState",
+                "description": "Terminal state."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Terminal failure event.",
+            "required": [
+              "job_id",
+              "error",
+              "event"
+            ],
+            "properties": {
+              "error": {
+                "type": "string",
+                "description": "Error code (api-spec §8)."
+              },
+              "event": {
+                "type": "string",
+                "enum": [
+                  "failed"
+                ]
+              },
+              "job_id": {
+                "type": "string",
+                "description": "Job identifier."
+              }
+            }
+          }
+        ],
+        "description": "One event on the job event stream (api-spec §3.3, §7)."
+      },
+      "JobGetRequest": {
+        "type": "object",
+        "description": "`job.get` request.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Job identifier (`job_…`)."
+          }
+        }
+      },
+      "JobState": {
+        "type": "string",
+        "description": "Lifecycle state of a job (api-spec §3.3).",
+        "enum": [
+          "queued",
+          "running",
+          "paused",
+          "completed",
+          "failed",
+          "canceled"
+        ]
+      },
+      "JobStats": {
+        "type": "object",
+        "description": "Aggregate job counters.",
+        "required": [
+          "pages",
+          "bytes",
+          "queued"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes fetched.",
+            "minimum": 0
+          },
+          "errors": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Pages that failed.",
+            "minimum": 0
+          },
+          "pages": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Pages completed.",
+            "minimum": 0
+          },
+          "queued": {
+            "type": "integer",
+            "format": "int64",
+            "description": "URLs still queued.",
+            "minimum": 0
+          }
+        }
+      },
+      "JobStatus": {
+        "type": "object",
+        "description": "A job as returned by every surface (api-spec §3.3).",
+        "required": [
+          "id",
+          "op",
+          "state",
+          "spec",
+          "created_at",
+          "stats"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "Creation timestamp (RFC 3339 UTC)."
+          },
+          "id": {
+            "type": "string",
+            "description": "Job identifier (`job_…`)."
+          },
+          "op": {
+            "type": "string",
+            "description": "Operation id (`crawl`, `scrape.batch`, …)."
+          },
+          "spec": {
+            "description": "The submitted spec payload."
+          },
+          "state": {
+            "$ref": "#/components/schemas/JobState",
+            "description": "Lifecycle state."
+          },
+          "stats": {
+            "$ref": "#/components/schemas/JobStats",
+            "description": "Aggregate counters."
+          }
+        }
+      },
+      "LinksInfo": {
+        "type": "object",
+        "description": "Link summary returned with a scrape.",
+        "required": [
+          "count",
+          "internal",
+          "external"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total links found.",
+            "minimum": 0
+          },
+          "external": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cross-origin links.",
+            "minimum": 0
+          },
+          "internal": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Same-origin links.",
+            "minimum": 0
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The link URLs (may be truncated by policy)."
+          }
+        }
+      },
+      "MapRequest": {
+        "type": "object",
+        "description": "`map` request: URL → link graph without bodies.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "include": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional glob filters applied to discovered links."
+          },
+          "respect_robots": {
+            "type": "boolean",
+            "description": "Honour robots.txt. Default: `true`."
+          },
+          "url": {
+            "type": "string",
+            "description": "Seed URL."
+          }
+        }
+      },
+      "MapResult": {
+        "type": "object",
+        "description": "`map` result.",
+        "required": [
+          "url",
+          "links",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of links.",
+            "minimum": 0
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Discovered links, in discovery order."
+          },
+          "url": {
+            "type": "string",
+            "description": "Seed URL."
+          }
+        }
+      },
+      "OutputFormat": {
+        "type": "string",
+        "description": "Output artefacts a scrape can produce.",
+        "enum": [
+          "markdown",
+          "html",
+          "json",
+          "links",
+          "screenshot"
+        ]
+      },
+      "PageAction": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Click the element matching `selector`.",
+            "required": [
+              "selector",
+              "type"
+            ],
+            "properties": {
+              "selector": {
+                "type": "string",
+                "description": "CSS selector."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "click"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Fill the input matching `selector` with `text`.",
+            "required": [
+              "selector",
+              "text",
+              "type"
+            ],
+            "properties": {
+              "selector": {
+                "type": "string",
+                "description": "CSS selector."
+              },
+              "text": {
+                "type": "string",
+                "description": "Text to fill."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "fill"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Scroll the page to `to` (e.g. `\"bottom\"` or a CSS selector).",
+            "required": [
+              "to",
+              "type"
+            ],
+            "properties": {
+              "to": {
+                "type": "string",
+                "description": "Scroll target."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "scroll"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Wait until `selector` is present.",
+            "required": [
+              "selector",
+              "type"
+            ],
+            "properties": {
+              "selector": {
+                "type": "string",
+                "description": "CSS selector."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "wait_for"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "A pre-extraction page action (render mode only; api-spec §3.2)."
+      },
+      "PageMetadata": {
+        "type": "object",
+        "description": "Page metadata.",
+        "properties": {
+          "content_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "MIME type of the fetched resource."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Meta description."
+          },
+          "lang": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Language tag."
+          },
+          "og": {
+            "type": "object",
+            "description": "OpenGraph properties.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "published_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Publication timestamp (RFC 3339), when discoverable."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Document title."
+          }
+        }
+      },
+      "Provenance": {
+        "type": "object",
+        "description": "Per-field extraction provenance (extraction-spec §3).",
+        "required": [
+          "strategy",
+          "confidence"
+        ],
+        "properties": {
+          "confidence": {
+            "type": "number",
+            "format": "double",
+            "description": "Confidence in `[0, 1]`."
+          },
+          "selector": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Selector or locator that matched, when applicable."
+          },
+          "strategy": {
+            "type": "string",
+            "description": "Strategy that produced the record (e.g. `\"jsonld\"`)."
+          }
+        }
+      },
+      "RenderMode": {
+        "type": "string",
+        "description": "Whether (and how eagerly) JavaScript rendering is used.",
+        "enum": [
+          "never",
+          "auto",
+          "always"
+        ]
+      },
+      "ScrapeRequest": {
+        "type": "object",
+        "description": "`scrape` request: one URL → requested formats (api-spec §3.2).",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "actions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PageAction"
+            },
+            "description": "Optional pre-extraction actions (render mode only)."
+          },
+          "cache": {
+            "$ref": "#/components/schemas/CacheMode",
+            "description": "Snapshot cache behaviour. Default: `revalidate`."
+          },
+          "exclude_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Exclusive CSS selectors."
+          },
+          "extract": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExtractSpec",
+                "description": "Structured extraction, when `\"extract\"` is requested."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "formats": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OutputFormat"
+            },
+            "description": "Requested output formats. Default: `[\"markdown\"]`."
+          },
+          "include_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Inclusive CSS selectors for main-content detection."
+          },
+          "only_main_content": {
+            "type": "boolean",
+            "description": "Strip boilerplate before Markdown conversion. Default: `true`."
+          },
+          "render": {
+            "$ref": "#/components/schemas/RenderMode",
+            "description": "Rendering mode. Default: `auto`."
+          },
+          "respect_robots": {
+            "type": "boolean",
+            "description": "Honour robots.txt. Default: `true`."
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Per-page timeout in milliseconds. Default: 20000.",
+            "minimum": 0
+          },
+          "url": {
+            "type": "string",
+            "description": "URL to scrape."
+          },
+          "wait_for": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Wait-for selector (render mode only)."
+          }
+        }
+      },
+      "ScrapeResult": {
+        "type": "object",
+        "description": "`scrape` result (api-spec §3.2).",
+        "required": [
+          "url",
+          "final_url",
+          "snapshot_id",
+          "status",
+          "metadata",
+          "usage"
+        ],
+        "properties": {
+          "extract": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExtractResultData",
+                "description": "Structured extraction, when requested."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "final_url": {
+            "type": "string",
+            "description": "URL after redirects."
+          },
+          "links": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LinksInfo",
+                "description": "Link summary, when requested."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "markdown": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Markdown, when requested."
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/PageMetadata",
+            "description": "Page metadata."
+          },
+          "screenshot_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Screenshot blob reference, when requested (binary artefact leg of\nSpike S2: bytes are served from `GET /v1/artifacts/{id}/screenshot`)."
+          },
+          "snapshot_id": {
+            "type": "string",
+            "description": "Content-addressed snapshot reference (`sha256:…`)."
+          },
+          "source_trust": {
+            "type": "string",
+            "description": "Always `\"untrusted_web_content\"` (api-spec §1)."
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "description": "HTTP status of the (final) response.",
+            "minimum": 0
+          },
+          "url": {
+            "type": "string",
+            "description": "Requested URL."
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage",
+            "description": "Usage accounting."
+          }
+        }
+      },
+      "StartCrawl": {
+        "type": "object",
+        "description": "`crawl.start` request (architecture §6 illustrative op).",
+        "required": [
+          "spec"
+        ],
+        "properties": {
+          "schedule": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional cron expression; only `nyx serve` fires schedules."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/CrawlSpec",
+            "description": "The crawl specification."
+          }
+        }
+      },
+      "Usage": {
+        "type": "object",
+        "description": "Usage accounting carried by every response (api-spec §10, cost honesty).",
+        "required": [
+          "render",
+          "requests",
+          "retries",
+          "bytes_in",
+          "duration_ms",
+          "markdown_chars",
+          "token_estimate"
+        ],
+        "properties": {
+          "bytes_in": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes received.",
+            "minimum": 0
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Wall-clock duration in milliseconds.",
+            "minimum": 0
+          },
+          "markdown_chars": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Markdown length in characters, when produced.",
+            "minimum": 0
+          },
+          "render": {
+            "type": "boolean",
+            "description": "Whether the browser renderer was used."
+          },
+          "render_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why rendering happened (e.g. `\"auto:js_required\"`)."
+          },
+          "requests": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Network requests made.",
+            "minimum": 0
+          },
+          "retries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Retries performed.",
+            "minimum": 0
+          },
+          "token_estimate": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Estimated tokens in the Markdown, when produced.",
+            "minimum": 0
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "nyx",
+      "description": "Nyx operations (projections of nyx-iface)"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+# Canonical line endings: LF in repo and on every checkout (incl. Windows,
+# where autocrlf would otherwise corrupt golden files and byte-determinism
+# tests). See crates/nyx-extract/tests/golden_toy.rs.
+* text=auto eol=lf
+
+# Binary artefacts: never line-ending-convert.
+*.png binary
+*.ico binary
+*.pdf binary
+*.wasm binary
