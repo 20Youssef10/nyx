@@ -51,12 +51,10 @@ pub fn canonicalize_url(raw: &str) -> Option<String> {
         .collect();
     pairs.sort();
     pairs.dedup();
-    {
-        let mut qs = url.query_pairs_mut();
-        qs.clear();
-        if !pairs.is_empty() {
-            qs.extend_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-        }
+    url.set_query(None);
+    if !pairs.is_empty() {
+        url.query_pairs_mut()
+            .extend_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     }
     Some(url.to_string())
 }

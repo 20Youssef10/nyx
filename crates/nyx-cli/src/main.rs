@@ -138,6 +138,9 @@ fn parse_render(value: &Option<String>) -> RenderMode {
     }
 }
 
+// Retained for the Phase 1 `--fmt` wiring; the HTTP scrape slice prints
+// markdown/JSON directly today (exercised by tests but not yet by `main`).
+#[allow(dead_code)]
 fn parse_format(value: &Option<String>) -> Vec<OutputFormat> {
     match value.as_deref() {
         Some("html") => vec![OutputFormat::Html],
