@@ -59,6 +59,8 @@ const STUB_TIMESTAMP: &str = "2026-12-13T00:00:00Z";
     components(schemas(
         ScrapeRequest,
         ScrapeResult,
+        nyx_iface::MapRequest,
+        nyx_iface::MapResult,
         StartCrawl,
         nyx_iface::CrawlSpec,
         CrawlStarted,

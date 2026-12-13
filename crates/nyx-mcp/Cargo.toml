@@ -10,7 +10,7 @@ description = "Nyx MCP server (stdio + streamable HTTP via nyx serve): tool proj
 
 [dependencies]
 nyx-iface = { path = "../nyx-iface" }
-rmcp.workspace = true
+rmcp = { workspace = true, features = ["transport-io"] }
 tokio.workspace = true
 serde_json.workspace = true
 

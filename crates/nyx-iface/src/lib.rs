@@ -46,41 +46,31 @@ fn default_formats() -> Vec<OutputFormat> {
 // ---------------------------------------------------------------------------
 
 /// Whether (and how eagerly) JavaScript rendering is used.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RenderMode {
     /// HTTP only, never render.
     Never,
     /// Render only when the HTTP result looks JS-dependent.
+    #[default]
     Auto,
     /// Always render in a browser.
     Always,
 }
 
-impl Default for RenderMode {
-    fn default() -> Self {
-        RenderMode::Auto
-    }
-}
-
 /// Snapshot cache behaviour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CacheMode {
     /// Prefer a recent snapshot without revalidating.
     Use,
     /// Revalidate conditionally (default).
+    #[default]
     Revalidate,
     /// Always fetch fresh.
     Fresh,
-}
-
-impl Default for CacheMode {
-    fn default() -> Self {
-        CacheMode::Revalidate
-    }
 }
 
 /// Output artefacts a scrape can produce.
