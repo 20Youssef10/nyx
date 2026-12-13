@@ -38,7 +38,10 @@ impl Default for ExtractOptions {
         ExtractOptions {
             only_main_content: true,
             include_tags: Vec::new(),
-            exclude_tags: vec!["nav".to_string(), "footer".to_string(), "aside".to_string()],
+            // Empty by default: the hard-coded boilerplate set (nav/footer/
+            // aside/header, applied when `only_main_content`) IS the default;
+            // `exclude_tags` adds caller-chosen tags on top of it.
+            exclude_tags: Vec::new(),
         }
     }
 }

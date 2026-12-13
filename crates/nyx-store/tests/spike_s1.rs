@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nyx_store::{Store, StoreError};
-use sqlx::Connection as _;
 
 fn temp_db(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -138,9 +137,15 @@ async fn busy_is_bounded_then_recovers() {
     let store = Store::connect(&db).await.unwrap();
     store.init_schema().await.unwrap();
 
-    // Hold an exclusive write lock from a raw connection.
-    let url = format!("sqlite://{}?mode=rwc", db.display());
-    let mut holder = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    // Hold an exclusive write lock from a raw connection. Filename-based
+    // options (not a `sqlite://{path}` URL string, which breaks on Windows
+    // paths with backslashes/colons).
+    let holder_opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&db)
+        .create_if_missing(true);
+    let mut holder = sqlx::SqliteConnection::connect_with(&holder_opts)
+        .await
+        .unwrap();
     sqlx::query("BEGIN EXCLUSIVE")
         .execute(&mut holder)
         .await
