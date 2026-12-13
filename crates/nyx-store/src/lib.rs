@@ -22,6 +22,30 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 
+/// Default SQLite busy timeout in milliseconds (production `connect`).
+pub const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
+
+/// Default bounded `SQLITE_BUSY` retry budget (retries after the first
+/// attempt) used by production `connect`.
+pub const DEFAULT_MAX_RETRIES: u32 = 5;
+
+/// Theoretical worst-case wait for one write under permanent contention:
+/// `(retries + 1)` busy-timeout waits (one per attempt, inside SQLite)
+/// plus the exponential backoffs between attempts (25ms << min(attempt, 4)
+/// for attempt 0..retries). At production defaults this is
+/// 6 × 5,000ms + (25+50+100+200+400)ms = **30,775ms** — recorded in
+/// `docs/phase1/spike-s1-plan.md` as the S1 busy-bound number.
+pub const fn worst_case_busy_wait_ms(busy_timeout_ms: u64, max_retries: u32) -> u64 {
+    let mut total = (u64::from(max_retries) + 1) * busy_timeout_ms;
+    let mut attempt = 0u32;
+    while attempt < max_retries {
+        let shift = if attempt < 4 { attempt } else { 4 };
+        total += 25u64 << shift;
+        attempt += 1;
+    }
+    total
+}
+
 /// Current unix time in seconds (0 before epoch / on clock failure).
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -148,7 +172,7 @@ impl Store {
     /// Open (creating if needed) the SQLite database at `path` with WAL,
     /// a 5s busy timeout, and the default bounded retry budget (5).
     pub async fn connect(path: &Path) -> Result<Self, StoreError> {
-        Self::connect_with(path, 5_000, 5).await
+        Self::connect_with(path, DEFAULT_BUSY_TIMEOUT_MS, DEFAULT_MAX_RETRIES).await
     }
 
     /// Open with explicit busy timeout (ms) and retry budget. Performs no
@@ -278,6 +302,13 @@ impl Store {
     /// Atomically claim the oldest claimable job (queued, or running with
     /// an expired lease after a crash) for `owner`. The single guarded
     /// UPDATE makes double-claims impossible across processes.
+    ///
+    /// Lease boundary (S1, recorded in spike-s1-plan.md): expiry is
+    /// strict — a running job is reclaimable iff `lease_until < now`;
+    /// at `now == lease_until` the lease is still valid. There is no
+    /// heartbeat/renewal API in the spike (`heartbeat_at` is stamped at
+    /// claim only), so a job must finish within its TTL or fencing
+    /// rejects its completion after a takeover.
     pub async fn claim_next_job(
         &self,
         owner: &str,
@@ -442,7 +473,8 @@ impl Store {
         .await
     }
 
-    /// Create or replace a schedule row (SPIKE/test setup helper).
+    /// Create or replace a schedule row (SPIKE/test setup helper). Routed
+    /// through the same busy-retry discipline as every other write.
     pub async fn create_schedule(
         &self,
         id: &str,
@@ -452,18 +484,23 @@ impl Store {
         next_due: i64,
     ) -> Result<(), StoreError> {
         let _guard = self.write_lock.lock().await;
-        sqlx::query(
-            "INSERT OR REPLACE INTO schedules(id, op, spec, every_seconds, next_due, enabled) \
-             VALUES(?1, ?2, ?3, ?4, ?5, 1)",
-        )
-        .bind(id)
-        .bind(op)
-        .bind(spec)
-        .bind(every_seconds)
-        .bind(next_due)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let pool = self.pool.clone();
+        let (id, op, spec) = (id.to_string(), op.to_string(), spec.to_string());
+        self.retry_busy(|| async {
+            sqlx::query(
+                "INSERT OR REPLACE INTO schedules(id, op, spec, every_seconds, next_due, enabled) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, 1)",
+            )
+            .bind(&id)
+            .bind(&op)
+            .bind(&spec)
+            .bind(every_seconds)
+            .bind(next_due)
+            .execute(&pool)
+            .await?;
+            Ok::<(), sqlx::Error>(())
+        })
+        .await
     }
 
     /// Acquire (or renew) the scheduler lease. Returns the fencing token
