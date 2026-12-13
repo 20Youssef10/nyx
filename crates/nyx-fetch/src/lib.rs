@@ -208,7 +208,8 @@ impl RobotsRules {
             .next()
             .unwrap_or("*")
             .to_lowercase();
-        let mut groups: Vec<(Vec<String>, Vec<(String, bool)>, Option<u64>)> = Vec::new();
+        type RobotsGroup = (Vec<String>, Vec<(String, bool)>, Option<u64>);
+        let mut groups: Vec<RobotsGroup> = Vec::new();
         let mut agents: Vec<String> = Vec::new();
         let mut rules: Vec<(String, bool)> = Vec::new();
         let mut delay: Option<u64> = None;

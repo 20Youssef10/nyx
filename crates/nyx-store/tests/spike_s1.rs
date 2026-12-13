@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nyx_store::{Store, StoreError};
+use sqlx::Connection as _;
 
 fn temp_db(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
