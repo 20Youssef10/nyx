@@ -411,7 +411,7 @@ pub async fn fetch_url_with_cache(
             .host_str()
             .ok_or_else(|| FetchError::InvalidUrl(format!("no host in {url}")))?
             .to_string();
-        let port = current.port_or_known_port().unwrap_or(80);
+        let port = current.port_or_known_default().unwrap_or(80);
 
         // Resolve-once + SSRF decision for this hop (repeats per redirect).
         let addrs = resolve_host(&host, port).await?;
