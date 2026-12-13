@@ -315,7 +315,6 @@ fn attr_of(node: NodeRef<Node>, name: &str) -> Option<String> {
     match node.value() {
         Node::Element(el) => el
             .attrs
-            .borrow()
             .iter()
             .find(|a| a.name.local.to_string().eq_ignore_ascii_case(name))
             .map(|a| a.value.to_string()),
