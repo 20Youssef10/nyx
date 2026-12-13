@@ -67,7 +67,7 @@ launch + contract tests per cell.
 
 | Component | Pin | Evidence |
 |---|---|---|
-| Rust toolchain / MSRV | 1.88 | `rust-toolchain.toml`; rmcp 3.13 + utoipa 6 declare rust-version 1.88 |
+| Rust toolchain / MSRV | toolchain 1.100.1 (current stable 2026-11-27), MSRV floor 1.89 | First CI run (13 Dec 2026) failed on 1.88: transitive `uuid` ≥1.27 requires rustc 1.89 (uuid 1.26.1 needs 1.85). Floor raised within the spec's ≥1.88 allowance; rmcp 3.13 + utoipa 6 declare 1.88. Dedicated MSRV CI job lands once the lockfile is committed. |
 | rmcp | 3.13 (line pinned per spec) | crates.io max stable 3.13.0, 2026-12-09 |
 | utoipa | 6 | crates.io max stable 6.0.0, 2026-09-22 |
 | schemars | 1.2 | crates.io max stable 1.2.3, 2026-10-12 |
