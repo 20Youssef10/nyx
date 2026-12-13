@@ -8,6 +8,8 @@ on:
 
 permissions:
   contents: read
+  # audit-check annotates findings as check-run annotations.
+  checks: write
 
 jobs:
   cargo-audit:
