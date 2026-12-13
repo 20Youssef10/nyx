@@ -316,8 +316,8 @@ fn attr_of(node: NodeRef<Node>, name: &str) -> Option<String> {
         Node::Element(el) => el
             .attrs
             .iter()
-            .find(|a| a.name.local.to_string().eq_ignore_ascii_case(name))
-            .map(|a| a.value.to_string()),
+            .find(|(attr_name, _)| attr_name.local.to_string().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.to_string()),
         _ => None,
     }
 }
