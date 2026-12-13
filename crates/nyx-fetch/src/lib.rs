@@ -650,10 +650,16 @@ fn typed_host(url: &reqwest::Url) -> Result<String, FetchError> {
             "zone identifiers are not supported in hosts: {raw}"
         )));
     }
-    Ok(raw
+    // host_str serialises IPv6 hosts bracketed ("[::1]"); strip the
+    // brackets so the typed parse sees the bare address.
+    let bare = raw
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .unwrap_or(raw);
+    Ok(bare
         .parse::<IpAddr>()
         .map(|ip| ip.to_string())
-        .unwrap_or_else(|_| raw.to_lowercase()))
+        .unwrap_or_else(|_| bare.to_lowercase()))
 }
 
 async fn resolve_host(
