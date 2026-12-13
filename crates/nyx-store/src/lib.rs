@@ -36,7 +36,7 @@ pub const DEFAULT_MAX_RETRIES: u32 = 5;
 /// 6 × 5,000ms + (25+50+100+200+400)ms = **30,775ms** — recorded in
 /// `docs/phase1/spike-s1-plan.md` as the S1 busy-bound number.
 pub const fn worst_case_busy_wait_ms(busy_timeout_ms: u64, max_retries: u32) -> u64 {
-    let mut total = (u64::from(max_retries) + 1) * busy_timeout_ms;
+    let mut total = (max_retries as u64 + 1) * busy_timeout_ms;
     let mut attempt = 0u32;
     while attempt < max_retries {
         let shift = if attempt < 4 { attempt } else { 4 };
