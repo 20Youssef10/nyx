@@ -52,7 +52,7 @@ Rules that make it coherent:
 3. Shared state at `~/.nyx/` (SQLite WAL + blobs + config) with WAL multi-process access, per-process serialised writes and atomic job claims lets
    CLI/MCP/Studio coexist against one dataset (SDKs go through `serve`/the local launcher, never the DB directly).
 4. Official packaging: single static binaries (linux/amd64, linux/arm64, macOS universal (arm64+x86_64),
-   windows-x64 and windows-arm64 where Chromium provides builds; **support rule (owner decision, 13 Dec 2026): every platform/arch cell is published as *supported* only after the CI matrix builds, launches a browser and passes contract tests on it — unproven cells (initially native Windows, pending the Phase 1 spike) ship labelled *experimental* or not at all, with WSL2 + Docker as interim supported Windows paths), plus `docker.io/nyx/nyx` image and distro/SDK-independent tarballs;
+   windows-x64 and windows-arm64 where Chromium provides builds; **support rule (owner decision, 13 Dec 2026): every platform/arch cell is published as *supported* only after the CI matrix builds, launches a browser and passes contract tests on it — unproven cells (initially native Windows, pending the Phase 1 spike) ship labelled *experimental* or not at all, with WSL2 + Docker as interim supported Windows paths), plus `docker.io/nyx-js/nyx` image and distro/SDK-independent tarballs;
    releases are reproducible and SBOM'd; platform signing lands in Phase 4 (checksummed until then, NFR-9).
 
 ## Consequences

@@ -44,9 +44,11 @@ extraction ladder; stealth only as the separate `nyx-erebus` sidecar, never
 linked into the default binary; operated signed plugin index at Phase 5;
 WASM runtime is v2 (v1 = internal `nyx-plugin-api` slot only).
 
-**Publication-name warning:** PyPI already has a `nyx` package (found
-13 Dec 2026) — per ADR-0002 the public distribution name must be settled
-before first publication. This private repo keeping the name `nyx` is fine.
+**Publication names (decided 13 Dec 2026, `docs/phase0/publishing-names.md`):**
+PyPI `nyx-py` (import `nyx`), npm `@nyx-js/sdk` (owner's `nyx-js` org), crates
+`nyx-*`, Docker `nyx-js/nyx` (org registration pending). Bare `nyx` is taken on
+PyPI/npm/crates.io — never publish under it. Professional trademark clearance
+remains a pre-publication gate.
 
 ## Traps
 

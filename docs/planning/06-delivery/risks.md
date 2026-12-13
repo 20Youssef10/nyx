@@ -108,8 +108,10 @@ directly; the 30-second MCP demo is the retention hook.
 
 ### R14 — Name/trademark collision ("Nyx") (L2, I1)
 Common word; unrelated products exist.
-**Mitigation:** Phase 0 trademark search + namespace choices (`nyx` binary, `nyx` PyPI,
-`@nyx/sdk` npm) verified available at launch; rename would be cosmetic, not
+**Mitigation:** Phase 0 trademark search + namespace choices settled 13 Dec 2026
+(`nyx` binary/GitHub, PyPI `nyx-py`, npm `@nyx-js/sdk` under the owner's `nyx-js`
+org, crates `nyx-*` verified free; `docs/phase0/publishing-names.md`); professional
+clearance remains a pre-publication gate; rename would be cosmetic, not
 architectural (ADRs unaffected).
 
 ## Market risks

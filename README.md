@@ -49,7 +49,7 @@ nyx serve                               # REST + MCP + Studio on :7410
 | Path | What |
 |---|---|
 | `crates/` | Rust workspace: `nyx-iface` (operation set, source of truth), engine crates, `nyx-server`, `nyx-mcp`, `nyx-cli` (the `nyx` binary) |
-| `sdks/` | Python (`nyx`) and TypeScript (`@nyx/sdk`) clients — generated models + hand-written helpers; they locate the binary via `NYX_BINARY`/PATH and never touch the DB |
+| `sdks/` | Python (`nyx-py`, import `nyx`) and TypeScript (`@nyx-js/sdk`) clients — generated models + hand-written helpers; they locate the binary via `NYX_BINARY`/PATH and never touch the DB |
 | `bench/` | NyxBench corpora, fixture site + fixture server, golden outputs |
 | `docs/planning/` | The design suite (vision, specs, ADRs, engineering, delivery) |
 | `docs/phase0/` | Phase 0 execution tracker, ADR review, trademark check |

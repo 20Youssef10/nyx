@@ -43,11 +43,11 @@ nyx/                                 # the monorepo root (this planning suite se
 │                                    #   workspace member; built as a separate native sidecar artefact, published separately (never a Cargo feature of `nyx`)
 │
 ├── sdks/
-│   ├── nyx-python/                  # PyPI: `nyx` — sync+async, generated models,
+│   ├── nyx-python/                  # PyPI: `nyx-py` (import `nyx`) — sync+async, generated models,
 │   │   ├── pyproject.toml           #   SSE/webhook helpers, embedded launcher
 │   │   ├── src/nyx/…
 │   │   └── tests/
-│   └── nyx-ts/                      # npm: `@nyx/sdk` — same shape
+│   └── nyx-ts/                      # npm: `@nyx-js/sdk` — same shape
 │       ├── package.json
 │       ├── src/
 │       └── tests/

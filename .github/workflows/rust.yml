@@ -80,10 +80,22 @@ jobs:
           if-no-files-found: ignore
 
   gen:
-    name: gen (OpenAPI/MCP artefacts clean)
+    name: gen (OpenAPI/MCP/SDK artefacts clean)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Python model generator
+        shell: bash
+        run: pip install datamodel-code-generator==0.111.0
 
       - name: Regenerate artefacts
         shell: bash
@@ -93,12 +105,16 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: generated-api
-          path: docs/api/
+          path: |
+            docs/api/
+            sdks/nyx-python/src/nyx/models.py
+            sdks/nyx-ts/src/schema.ts
           if-no-files-found: error
 
       - name: Generator must leave a clean tree
         shell: bash
         run: |
-          git diff --exit-code -- docs/api
-          test -z "$(git status --porcelain -- docs/api)" \
-            || { echo "::error::untracked generated files - commit docs/api artefacts"; exit 1; }
+          ARTEFACTS="docs/api sdks/nyx-python/src/nyx/models.py sdks/nyx-ts/src/schema.ts"
+          git diff --exit-code -- $ARTEFACTS
+          test -z "$(git status --porcelain -- $ARTEFACTS)" \
+            || { echo "::error::untracked or modified generated files - commit regenerated artefacts"; exit 1; }

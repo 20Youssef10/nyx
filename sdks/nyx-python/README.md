@@ -10,6 +10,7 @@ Phase 0 ships only binary discovery plus a `scrape()` that shells out to
 `nyx scrape --json`. Generated models land with the pinned SDK generator
 at the Phase 0 S2 closure (see `docs/phase0/PHASE0.md`).
 
-**Publication name:** the PyPI name `nyx` is already taken by an unrelated
-package (probed 13 Dec 2026). Per ADR-0002 the distribution renames before
-first public publication — do not publish under this placeholder name.
+**Publication name:** `nyx-py` (decided 13 Dec 2026; import name stays `nyx`).
+The bare PyPI name `nyx` is taken by an unrelated package. See
+`docs/phase0/publishing-names.md`; do not publish before the trademark
+clearance gate.

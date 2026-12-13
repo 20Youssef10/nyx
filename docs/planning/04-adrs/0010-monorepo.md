@@ -32,7 +32,7 @@ it), `bench/` (NyxBench corpora + harness), and `.github/` (CI for all languages
 Rules that make it work:
 
 1. **Lockstep releases**: `nyx vX.Y.Z` tag cuts one release; CI builds the binary,
-   both SDKs (PyPI `nyx`, npm `@nyx/sdk`), the Studio bundle, Docker images, and
+   both SDKs (PyPI `nyx-py`, npm `@nyx-js/sdk`), the Studio bundle, Docker images, and
    changelogs from the same commit. SDK semver is independent *within* compatibility
    ranges, but each SDK release pins the API version it targets.
 2. **Cross-language atomic PRs**: an interface change lands in one PR touching

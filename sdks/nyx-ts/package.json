@@ -1,5 +1,5 @@
 {
-  "name": "@nyx/sdk",
+  "name": "@nyx-js/sdk",
   "version": "0.1.0",
   "private": true,
   "description": "Nyx - The night crawler. Local-first, agent-native web data engine (TypeScript SDK).",

@@ -311,7 +311,7 @@ async with Nyx() as nyx:
     await ds.export("docs.jsonl")
 ```
 
-TypeScript mirrors this shape (`import { Nyx } from "@nyx/sdk"`). Both SDKs: generated typed
+TypeScript mirrors this shape (`import { Nyx } from "@nyx-js/sdk"`). Both SDKs: generated typed
 models from OpenAPI, retries with jitter, SSE helpers, webhook signature verification
 helpers, and a local launcher (`Nyx.embedded()` spawns/finds a local `nyx serve` on a free local
 port automatically — the "it just works on a laptop" path). SDKs never access the database directly (ADR-0001). Binary discovery (**locked 13 Dec 2026**): `NYX_BINARY` env or `nyx` on PATH, else the SDK talks to a remote `nyx serve`. **No binary is bundled into PyPI/npm artefacts in v1** (small packages, no per-platform wheel-signing burden); bundling may be revisited only if first-run friction data demands it. Remote `serve` use never requires a local binary. Batch helpers (`scrape_many`, `extract_many`) wrap the batch job ops.

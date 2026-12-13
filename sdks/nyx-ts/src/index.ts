@@ -5,10 +5,9 @@
  * PATH, else remote-only mode against `nyx serve`. No binary is bundled
  * into the npm artefact in v1, and the SDK never touches the database.
  *
- * Publication-name TODO (Phase 0 exit gate): the npm scope `@nyx` was
- * not shown claimable on 13 Dec 2026 (an unrelated account holds the
- * name `nyx`); see docs/phase0/trademark-preliminary.md. This package is
- * `private` and must not be published under this placeholder name.
+ * Publication name decided 13 Dec 2026: `@nyx-js/sdk` under the owner's
+ * `nyx-js` npm org (docs/phase0/publishing-names.md). The package stays
+ * `private` until the pre-publication trademark clearance gate.
  */
 
 export interface NyxOptions {

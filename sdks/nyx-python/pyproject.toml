@@ -3,16 +3,16 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
-name = "nyx"
+name = "nyx-py"
 version = "0.1.0"
 description = "Nyx — The night crawler. Local-first, agent-native web data engine (Python SDK)."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
-# TODO(Phase 0 exit gate): the PyPI distribution name "nyx" is ALREADY TAKEN
-# (probed 13 Dec 2026; see docs/phase0/trademark-preliminary.md). Per
-# ADR-0002 this project renames its public distribution before first
-# publication. This placeholder name must never be published as-is.
+# Distribution name decided 13 Dec 2026 (docs/phase0/publishing-names.md):
+# PyPI "nyx" is taken by an unrelated package; "nyx-py" verified free.
+# The import name remains `nyx` (src/nyx). Do not publish before the
+# pre-publication trademark clearance gate.
 dependencies = []
 
 [tool.hatch.build.targets.wheel]
