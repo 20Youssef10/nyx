@@ -55,7 +55,7 @@ pub async fn scrape_url(
 ) -> Result<ScrapeResult, FetchError> {
     let started = Instant::now();
     let opts = FetchOptions {
-        timeout: Duration::from_millis(u64::from(timeout_ms.max(1).min(MAX_SCRAPE_TIMEOUT_MS))),
+        timeout: Duration::from_millis(u64::from(timeout_ms.clamp(1, MAX_SCRAPE_TIMEOUT_MS))),
         private_grants,
         robots_override,
         ..FetchOptions::default()
