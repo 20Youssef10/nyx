@@ -46,7 +46,7 @@ WASM runtime is v2 (v1 = internal `nyx-plugin-api` slot only).
 
 **Publication names (decided 13 Dec 2026, `docs/phase0/publishing-names.md`):**
 PyPI `nyx-py` (import `nyx`), npm `@nyx-js/sdk` (owner's `nyx-js` org), crates
-`nyx-*`, Docker `nyx-js/nyx` (org registration pending). Bare `nyx` is taken on
+`nyx-*`, Docker `shinzero/nyx` (owner's account). Bare `nyx` is taken on
 PyPI/npm/crates.io — never publish under it. Professional trademark clearance
 remains a pre-publication gate.
 

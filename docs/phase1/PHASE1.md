@@ -6,7 +6,7 @@
 > inventory + profile model) must exit before engine work builds on them.
 > Strategy note (strategy-challenges, adopted as direction): Phase 1 ships
 > as a **public 0.1** learning instrument — flipping this repo public is
-> gated on the trademark clearance + Docker org registration in
+> gated on the trademark clearance in
 > `docs/phase0/publishing-names.md`.
 
 ## Entry spikes (hard gates)

@@ -28,7 +28,7 @@
 | WS6 | Legal/community docs: Apache-2.0 `LICENSE` + `NOTICE`, `CONTRIBUTING` (DCO), `SECURITY`, `CODE_OF_CONDUCT`, `GOVERNANCE` (RFC process), `CODEOWNERS` | Done |
 | WS7 | Planning suite seeded to `docs/planning/` (canonical from Phase 0 start; `research-docs/` frozen as pre-Phase-0 snapshot) + ADR amendments from the review | Done (amendments applied, ADRs still Proposed) |
 | WS8 | ADR-0001..0010 review (`adr-review.md`): 2 accept-gated, 8 amend-then-accept | **Done** — amendments applied; all ten **Accepted** 13 Dec 2026 at the Phase 0 gate |
-| WS9 | Trademark + registry-name check (`trademark-preliminary.md`, `publishing-names.md`) | **Decided 13 Dec 2026:** PyPI `nyx-py`, npm `@nyx-js/sdk`, crates `nyx-*`, Docker `nyx-js/nyx` (org registration pending); professional clearance still required pre-publication |
+| WS9 | Trademark + registry-name check (`trademark-preliminary.md`, `publishing-names.md`) | **Decided 13 Dec 2026:** PyPI `nyx-py`, npm `@nyx-js/sdk`, crates `nyx-*`, Docker `shinzero/nyx` (owner's account, verified); professional clearance still required pre-publication |
 | WS10 | SDK stubs: Python (discovery + `scrape` shell-out, 5 unittest cases pass) and TypeScript (typecheck-ready stub) | **Done** — CI green (py 3.11/3.12/3.13 + tsc) |
 | WS11 | `Cargo.lock` committed, CI switched to `--locked` | **Done** — lockfile harvested from CI artefacts and committed (run 49152951866) |
 
@@ -67,7 +67,7 @@
 
 **Phase 0 exit declared 13 Dec 2026** on the evidence above. Carried
 forward as pre-publication gates (not Phase 0 blockers): professional
-trademark clearance, Docker Hub `nyx-js` org registration. Phase 1
+trademark clearance. Phase 1
 tracker: `docs/phase1/PHASE1.md`.
 
 ## Explicitly not Phase 0 exit evidence

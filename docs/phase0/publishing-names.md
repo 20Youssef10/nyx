@@ -13,7 +13,7 @@ or unclaimable (`trademark-preliminary.md`, same date).
 | PyPI distribution | **`nyx-py`** (import name stays `nyx`) | `pypi.org/pypi/nyx-py/json` → 404 (free). `nyx` itself is taken (Tor monitor); `nyx-sdk`/`nyx-engine` also free — `nyx-py` chosen to mirror the `nyx-js` language split |
 | npm | **`@nyx-js/sdk`** | `@nyx-js/sdk` → 404 (package free); scope `@nyx-js` is an npm org the owner already controls. Bare `nyx` npm is taken (2014 blogging platform); `@nyx` scope appears held by an unrelated account — not used |
 | crates.io | `nyx-*` crate names as-is (`nyx-iface`, …) | `nyx-iface`, `nyx-sdk`, `nyx-py` → 404 (free); bare `nyx` taken (2.2.3). Crates stay `publish = false` in v1 (spec: Rust-as-library is not a v1 commitment) |
-| Docker image | **`nyx-js/nyx`** | Docker Hub user/org `nyx-js` probed 404 on 13 Dec 2026 (looks registrable); **owner action: register the `nyx-js` Docker Hub org** before first image publication. Until then images are built locally only |
+| Docker image | **`shinzero/nyx`** | Owner's existing Docker Hub account `shinzero` (probed HTTP 200, 13 Dec 2026); repository `shinzero/nyx` free (404). No org registration needed |
 | Homebrew/docs domains | — | Deferred to Phase 4 release work |
 
 ## Rationale
@@ -26,7 +26,7 @@ or unclaimable (`trademark-preliminary.md`, same date).
 
 ## Follow-ups (pre-publication gates, not Phase 0 blockers)
 
-1. Owner registers Docker Hub org `nyx-js` and claims `nyx-js/nyx`.
+1. First Docker publication pushes `shinzero/nyx` from the owner's existing account (no registration step).
 2. Professional trademark clearance (USPTO/EUIPO/company registers;
    NYM Technologies "NYX" lead first) — see `trademark-preliminary.md`.
    This record settles *registry availability*, not trademark rights.

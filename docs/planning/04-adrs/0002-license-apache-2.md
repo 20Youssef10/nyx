@@ -44,7 +44,7 @@ risk* for a tool whose whole thesis is "the engine agents grow up on."
    and crates.io — see the Phase 0 trademark record in `docs/phase0/`.)
    **Owner decision (13 Dec 2026): public distribution names are PyPI `nyx-py`
    (import name `nyx`), npm `@nyx-js/sdk` under the owner's `nyx-js` org, crates
-   `nyx-*` (verified free), Docker `nyx-js/nyx` (org registration pending) —
+   `nyx-*` (verified free), Docker `shinzero/nyx` (owner's Docker Hub account) —
    evidence and rationale in `docs/phase0/publishing-names.md`. Professional
    trademark clearance remains a pre-publication gate.**
 
