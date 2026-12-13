@@ -117,15 +117,15 @@ impl NyxMcp {
 /// Serve the MCP tool surface over stdio until the client disconnects.
 /// (HTTP MCP is hosted by `nyx serve` at `/mcp` from Phase 2; there is no
 /// separate HTTP listener personality — api-spec §4.)
-pub async fn serve_stdio() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn serve_stdio() -> Result<(), Box<dyn std::error::Error>> {
     let service = NyxMcp
         .serve(rmcp::transport::stdio())
         .await
-        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
+        .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
     service
         .waiting()
         .await
-        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
+        .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
     Ok(())
 }
 
