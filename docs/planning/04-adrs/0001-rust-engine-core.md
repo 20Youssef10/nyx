@@ -1,6 +1,6 @@
 # ADR-0001: Rust for the engine and the entire control plane
 
-- **Status:** Proposed (planning phase)
+- **Status:** Accepted (13 Dec 2026, Phase 0 gate — S2 green on CI, run 49159276378)
 - **Date:** 2026-12
 - **Deciders:** Nyx project owner + planning suite
 

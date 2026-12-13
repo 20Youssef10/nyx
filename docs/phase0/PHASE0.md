@@ -22,12 +22,12 @@
 |---|---|---|
 | WS1 | Monorepo skeleton: workspace, 13 member crates + 2 excluded stubs, dependency-direction gate (`scripts/check-deps.py`) | **Done** — CI green |
 | WS2 | `nyx-iface` first cut: scrape/crawl/map/extract/job/session types + error model (serde/schemars only; utoipa opt-in feature) | **Done** — CI green |
-| WS3 | Spike S2: utoipa OpenAPI (single rendered source) + schemars-equivalence contract tests; hand-written axum/rmcp/clap adapters; SSE op; binary artefact op | **Core proven on CI** (REST/MCP/CLI legs + SSE + binary); SDK-generator wiring is the remaining closure task |
+| WS3 | Spike S2: utoipa OpenAPI (single rendered source) + schemars-equivalence contract tests; hand-written axum/rmcp/clap adapters; SSE op; binary artefact op | **Done** — S2 exit met on CI (run 49159276378): REST/MCP/CLI projections + SSE + binary legs, SDK models generated and wired; Studio forms are Phase 2 by design (§6.5) |
 | WS4 | CI: fmt/clippy(-D warnings)/dep-gate/DCO, test matrix (ubuntu/macos/windows), `just gen` clean-tree gate, cargo-audit (once lockfile lands), SDK jobs | **Done** — all workflows green at `7726d89` |
 | WS5 | Fixture server v0 (static site + 2 JS apps, stdlib server) + golden harness (toy artefact byte-determinism test) | **Done** — CI green on all OSes |
 | WS6 | Legal/community docs: Apache-2.0 `LICENSE` + `NOTICE`, `CONTRIBUTING` (DCO), `SECURITY`, `CODE_OF_CONDUCT`, `GOVERNANCE` (RFC process), `CODEOWNERS` | Done |
 | WS7 | Planning suite seeded to `docs/planning/` (canonical from Phase 0 start; `research-docs/` frozen as pre-Phase-0 snapshot) + ADR amendments from the review | Done (amendments applied, ADRs still Proposed) |
-| WS8 | ADR-0001..0010 review (`adr-review.md`): 2 accept-gated, 8 amend-then-accept | Review done; amendments applied 13 Dec 2026; acceptance at exit gate |
+| WS8 | ADR-0001..0010 review (`adr-review.md`): 2 accept-gated, 8 amend-then-accept | **Done** — amendments applied; all ten **Accepted** 13 Dec 2026 at the Phase 0 gate |
 | WS9 | Trademark + registry-name check (`trademark-preliminary.md`, `publishing-names.md`) | **Decided 13 Dec 2026:** PyPI `nyx-py`, npm `@nyx-js/sdk`, crates `nyx-*`, Docker `nyx-js/nyx` (org registration pending); professional clearance still required pre-publication |
 | WS10 | SDK stubs: Python (discovery + `scrape` shell-out, 5 unittest cases pass) and TypeScript (typecheck-ready stub) | **Done** — CI green (py 3.11/3.12/3.13 + tsc) |
 | WS11 | `Cargo.lock` committed, CI switched to `--locked` | **Done** — lockfile harvested from CI artefacts and committed (run 49152951866) |
@@ -39,21 +39,20 @@
       at commit `7726d89` (ubuntu/macos/windows, `--locked`).
 - [x] Golden harness proves byte-determinism on a toy artefact
       (`crates/nyx-extract/tests/golden_toy.rs`, all three OS legs).
-- [~] `just gen` clean gate works (committed OpenAPI + MCP artefacts,
-      diff-gated in CI ✓; SDK generator pinned and verified —
-      `@openapitools/openapi-generator-cli` 2.44.1 — but SDK model
-      generation is not yet wired into `scripts/gen.sh`; that wiring is
-      the remaining S2 closure task).
-- [~] Spike S2 exit: REST/MCP/CLI projections are mechanically proven on
-      CI incl. one SSE op (`GET /v1/jobs/{id}/events`) and one binary
-      artefact (`GET /v1/artifacts/{snapshot_id}/screenshot`);
-      OpenAPI 3.1.0 with schemars-equivalence contract tests green.
-      Remaining for the full five-surface exit wording: SDK generated
-      models from the pinned generator + Studio form parity (Phase 2 by
-      design, `architecture.md` §6.5).
-- [ ] ADR-0001..0010 marked **Accepted** or superseded (amendments already
-      applied in `docs/planning/04-adrs/`; stamps wait for the owner gate
-      decision + `adr-review.md` checklist sections B–E).
+- [x] `just gen` clean gate works (committed OpenAPI + MCP + SDK artefacts,
+      diff-gated in CI; generators pinned 13 Dec 2026: openapi-typescript
+      7.13.0 + datamodel-code-generator 0.111.0 — models-only per
+      architecture §6.4; full-client generator deferred to Phase 2 review).
+- [x] Spike S2 exit met: a one-file op definition propagates mechanically
+      to REST (utoipa OpenAPI 3.1.0 + schemars-equivalence tests), MCP
+      (rmcp tools + schema snapshot), CLI (clap contract tests) and SDK
+      models (generated, committed, diff-gated) — incl. one SSE op
+      (`GET /v1/jobs/{id}/events`) and one binary artefact
+      (`GET /v1/artifacts/{snapshot_id}/screenshot`). Studio's hand-built
+      forms are Phase 2 by design (`architecture.md` §6.5).
+- [x] ADR-0001..0010 marked **Accepted** (13 Dec 2026, Phase 0 gate;
+      amendments in `adr-review.md` applied beforehand; ADR-0002 carries
+      the pre-publication trademark-clearance gate).
 - [~] Trademark check: preliminary record done (`trademark-preliminary.md`);
       professional clearance + public-name decision still required.
       **Preliminary result:** bare `nyx` is taken on
@@ -65,6 +64,11 @@
       **renames its public distribution names before first publication**;
       the private repo keeps `nyx`. Owner decision + professional
       clearance search still required before any public release.
+
+**Phase 0 exit declared 13 Dec 2026** on the evidence above. Carried
+forward as pre-publication gates (not Phase 0 blockers): professional
+trademark clearance, Docker Hub `nyx-js` org registration. Phase 1
+tracker: `docs/phase1/PHASE1.md`.
 
 ## Explicitly not Phase 0 exit evidence
 
@@ -102,4 +106,8 @@ launch + contract tests per cell.
   `docs/api/*` committed (`7726d89`) → **all workflows green**:
   [Rust 49153494973](https://github.com/20Youssef10/nyx/actions/runs/49153494973),
   [SDKs 49153495002](https://github.com/20Youssef10/nyx/actions/runs/49153495002),
-  Security audit running against the committed lockfile.
+  Security audit then green after the `checks:write` fix
+  (run 49154363881; 0 vulnerabilities, run 49153494971 evidence).
+- 13 Dec 2026: publishing names decided (`publishing-names.md`); SDK model
+  generation wired + artefacts committed (`58cb08f`, gen-clean incl. SDKs,
+  run 49159276378); ADRs stamped Accepted; Phase 1 opened.

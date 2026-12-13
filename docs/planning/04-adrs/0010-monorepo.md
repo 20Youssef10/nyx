@@ -1,6 +1,6 @@
 # ADR-0010: One monorepo for engine, API, CLI, SDK, MCP, UI, and deploy
 
-- **Status:** Proposed (planning phase)
+- **Status:** Accepted (13 Dec 2026, Phase 0 gate — S2 green on CI, run 49159276378)
 - **Date:** 2026-12
 - **Deciders:** Nyx project owner + planning suite
 
