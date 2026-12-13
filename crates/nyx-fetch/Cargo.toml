@@ -1,0 +1,14 @@
+[package]
+name = "nyx-fetch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Nyx HTTP fetcher: pooling, robots.txt, conditional GET, retries, SSRF guard (Phase 1)"
+
+[dependencies]
+
+[lints]
+workspace = true

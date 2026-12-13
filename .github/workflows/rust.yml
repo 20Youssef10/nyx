@@ -1,0 +1,104 @@
+name: Rust
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: lint (fmt, clippy, dep-direction, DCO)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: DCO sign-off check (pull requests)
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          shas=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/commits" --paginate --jq '.[].sha')
+          fail=0
+          for sha in $shas; do
+            msg=$(gh api "repos/${{ github.repository }}/commits/$sha" --jq '.commit.message')
+            if ! printf '%s' "$msg" | grep -qi '^Signed-off-by:'; then
+              echo "::error::commit $sha is missing a DCO Signed-off-by trailer (git commit -s)"
+              fail=1
+            fi
+          done
+          exit $fail
+
+      # rust-toolchain.toml pins 1.88 + rustfmt/clippy; the rustup shim
+      # installs it on first use.
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Dependency-direction gate
+        run: python3 scripts/check-deps.py
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Workspace tests
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo test --locked --workspace
+          else
+            echo "::warning::Cargo.lock not committed yet - resolving fresh. The generated lockfile is uploaded as an artifact to commit."
+            cargo test --workspace
+          fi
+
+      - name: Upload generated Cargo.lock (Linux leg, first runs only)
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-lock
+          path: Cargo.lock
+          if-no-files-found: ignore
+
+  gen:
+    name: gen (OpenAPI/MCP artefacts clean)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Regenerate artefacts
+        shell: bash
+        run: bash scripts/gen.sh
+
+      - name: Upload regenerated artefacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-api
+          path: docs/api/
+          if-no-files-found: error
+
+      - name: Generator must leave a clean tree
+        shell: bash
+        run: |
+          git diff --exit-code -- docs/api
+          test -z "$(git status --porcelain -- docs/api)" \
+            || { echo "::error::untracked generated files - commit docs/api artefacts"; exit 1; }

@@ -1,0 +1,25 @@
+# Official quickstart (Phase 4): nyx server + Postgres.
+# SQLite remains the zero-dependency default for local use (ADR-0005);
+# Postgres/S3 backends land in Phase 2 behind the storage trait.
+services:
+  nyx:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile
+    ports:
+      - "7410:7410"
+    environment:
+      NYX_DATABASE_URL: postgres://nyx:nyx@db:5432/nyx
+    depends_on:
+      - db
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: nyx
+      POSTGRES_PASSWORD: nyx
+      POSTGRES_DB: nyx
+    volumes:
+      - nyx-db:/var/lib/postgresql/data
+
+volumes:
+  nyx-db:

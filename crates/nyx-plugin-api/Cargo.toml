@@ -1,0 +1,16 @@
+[package]
+name = "nyx-plugin-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Nyx plugin trait/WIT types only — the v1 internal strategy slot (no engine deps beyond nyx-iface types)"
+
+[dependencies]
+nyx-iface = { path = "../nyx-iface" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

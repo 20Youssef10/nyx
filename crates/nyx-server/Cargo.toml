@@ -1,0 +1,26 @@
+[package]
+name = "nyx-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Nyx REST server: axum API, SSE, generated OpenAPI 3.1, metrics, static Studio assets (Phase 0 Spike S2 skeleton)"
+
+[dependencies]
+nyx-iface = { path = "../nyx-iface", features = ["utoipa"] }
+axum.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+futures-core.workspace = true
+serde_json.workspace = true
+utoipa.workspace = true
+
+[dev-dependencies]
+nyx-iface = { path = "../nyx-iface", features = ["utoipa"] }
+serde_json.workspace = true
+schemars.workspace = true
+
+[lints]
+workspace = true

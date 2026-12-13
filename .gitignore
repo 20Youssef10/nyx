@@ -1,0 +1,31 @@
+# Rust
+/target/
+**/target/
+
+# Local planning-suite backups (never commit; see research-docs/AGENTS.md)
+/research-docs.backup-*/
+/../research-docs.backup-*/
+
+# Env / secrets
+.env
+.env.*
+nyx.toml
+~/.nyx/
+
+# Node / UI
+node_modules/
+ui/dist/
+sdks/nyx-ts/dist/
+sdks/nyx-ts/node_modules/
+
+# Python
+__pycache__/
+*.egg-info/
+.venv/
+sdks/nyx-python/dist/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp

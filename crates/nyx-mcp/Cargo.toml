@@ -1,0 +1,18 @@
+[package]
+name = "nyx-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Nyx MCP server (stdio + streamable HTTP via nyx serve): tool projection from nyx-iface via official rmcp (pinned 3.x)"
+
+[dependencies]
+nyx-iface = { path = "../nyx-iface" }
+rmcp.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

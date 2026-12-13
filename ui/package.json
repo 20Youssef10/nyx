@@ -1,0 +1,9 @@
+{
+  "name": "nyx-studio",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Nyx Studio - bundled web dashboard (Phase 2). Placeholder until the Vite + React scaffold lands.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {}
+}

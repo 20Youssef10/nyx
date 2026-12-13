@@ -1,0 +1,18 @@
+[package]
+name = "nyx-plugin-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Workspace-excluded until v2 GA (ADR-0009, FR-43b): in v1 only the internal
+# nyx-plugin-api slot exists. wasmtime host deps land here in Phase 5.
+publish = false
+description = "Nyx WASM Component Model plugin host (v2 GA): sandboxed components, capability grants"
+
+[dependencies]
+nyx-plugin-api = { path = "../nyx-plugin-api" }
+nyx-iface = { path = "../nyx-iface" }
+
+[lints]
+workspace = true

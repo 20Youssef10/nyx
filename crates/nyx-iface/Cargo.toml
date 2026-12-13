@@ -1,0 +1,28 @@
+[package]
+name = "nyx-iface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Nyx typed operation set: the single source for REST/MCP/CLI/SDK projections (serde/schemars only by default)"
+
+[features]
+default = []
+# Opt-in OpenAPI projection support for nyx-server (architecture §6.1).
+# Default builds stay serde/schemars-only so generators/docs tooling never
+# drag in tokio or web frameworks (repo-structure boundary rule 2).
+utoipa = ["dep:utoipa"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+schemars = { workspace = true, features = ["preserve_order"] }
+utoipa = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

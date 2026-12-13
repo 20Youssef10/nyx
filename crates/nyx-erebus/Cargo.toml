@@ -1,0 +1,17 @@
+[package]
+name = "nyx-erebus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Workspace-excluded on purpose (ADR-0008): built as a separate native
+# sidecar artefact, counsel-gated at Phase 5, never linked into `nyx`.
+publish = false
+description = "Nyx stealth sidecar (OPTIONAL, off by default): proxy routing, fingerprint consistency, CAPTCHA-solver adapters"
+
+[dependencies]
+nyx-plugin-api = { path = "../nyx-plugin-api" }
+
+[lints]
+workspace = true

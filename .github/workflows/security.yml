@@ -1,0 +1,30 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-audit:
+    name: cargo audit (RustSec)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The audit needs a committed Cargo.lock. Until the first CI run
+      # generates and commits it (Phase 0 bootstrap), this step is skipped
+      # with a visible notice rather than failed or hidden.
+      - name: Audit dependencies
+        if: hashFiles('Cargo.lock') != ''
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Note when audit is deferred
+        if: hashFiles('Cargo.lock') == ''
+        run: echo "::warning::Cargo.lock not committed yet - cargo audit deferred until it lands (Phase 0 bootstrap)"

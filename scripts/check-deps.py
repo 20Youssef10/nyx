@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Dependency-direction gate (architecture §2, repo-structure boundary rules).
+
+Asserts that internal crate dependencies flow only along allowed edges:
+
+    surfaces -> nyx-iface -> platform -> engine -> store
+
+with the two documented exceptions (nyx-crawl -> fetch/render;
+nyx-monitors -> nyx-jobs for webhook dispatch). Also asserts the
+`nyx-iface` hygiene rule: by default it may depend only on
+serde/serde_json/schemars (utoipa opt-in only) — never tokio & friends.
+
+Exits 1 with a per-edge report on violation; prints a summary on success.
+Run via `just check-deps` or directly: python3 scripts/check-deps.py
+"""
+
+from __future__ import annotations
+
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# Permitted internal edges (dependency -> allowed dependencies).
+# Phase 0 stubs use a subset; the map is the architecture §2 target state.
+ALLOWED: dict[str, set[str]] = {
+    "nyx-iface": set(),
+    "nyx-store": set(),
+    "nyx-fetch": set(),
+    "nyx-render": set(),
+    "nyx-extract": {"nyx-plugin-api"},
+    "nyx-plugin-api": {"nyx-iface"},
+    "nyx-crawl": {"nyx-fetch", "nyx-render"},
+    "nyx-jobs": {"nyx-store", "nyx-iface"},
+    "nyx-auth": {"nyx-store", "nyx-iface"},
+    "nyx-monitors": {"nyx-store", "nyx-extract", "nyx-jobs", "nyx-iface"},
+    "nyx-server": {"nyx-iface"},
+    "nyx-mcp": {"nyx-iface"},
+    "nyx-cli": {"nyx-iface", "nyx-server", "nyx-mcp"},
+}
+
+IFACE_DEFAULT_ALLOWED_EXTERNAL = {"serde", "serde_json", "schemars"}
+
+
+def load_toml(path: Path) -> dict:
+    with path.open("rb") as fh:
+        return tomllib.load(fh)
+
+
+def internal_deps(manifest: dict, member_names: set[str]) -> set[str]:
+    deps = manifest.get("dependencies", {})
+    result = set()
+    for name, value in deps.items():
+        if name in member_names:
+            result.add(name)
+        elif isinstance(value, dict) and "path" in value:
+            # Path dep to a non-member (e.g. excluded crate): report too.
+            result.add(name)
+    return result
+
+
+def main() -> int:
+    workspace = load_toml(ROOT / "Cargo.toml")
+    members: list[str] = workspace["workspace"]["members"]
+
+    manifests: dict[str, dict] = {}
+    names: set[str] = set()
+    for member in members:
+        manifest = load_toml(ROOT / member / "Cargo.toml")
+        name = manifest["package"]["name"]
+        manifests[name] = manifest
+        names.add(name)
+
+    violations: list[str] = []
+    edges = 0
+    for name, manifest in sorted(manifests.items()):
+        allowed = ALLOWED.get(name)
+        if allowed is None:
+            violations.append(
+                f"{name}: no ALLOWED entry (update scripts/check-deps.py)"
+            )
+            continue
+        for dep in sorted(internal_deps(manifest, names)):
+            edges += 1
+            if dep not in allowed:
+                violations.append(
+                    f"{name} -> {dep}: edge not allowed by architecture §2"
+                )
+
+    iface = manifests.get("nyx-iface", {})
+    iface_deps = set(iface.get("dependencies", {}).keys())
+    forbidden = iface_deps - IFACE_DEFAULT_ALLOWED_EXTERNAL - {"utoipa"}
+    if forbidden:
+        violations.append(
+            "nyx-iface: default dependencies must be serde/serde_json/schemars "
+            f"only (utoipa opt-in); found extras: {sorted(forbidden)}"
+        )
+
+    if violations:
+        print("dependency-direction violations:")
+        for violation in violations:
+            print(f"  - {violation}")
+        return 1
+    print(f"check-deps OK: {len(manifests)} workspace crates, {edges} internal edges")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>JS App Two</title>
+</head>
+<body>
+<main>
+<h1>JS App Two</h1>
+<button id="more" type="button">Load more</button>
+<ul id="items"></ul>
+</main>
+<script>
+  // Fixture JS app 2: interaction-gated content appended on click.
+  document.getElementById("more").addEventListener("click", function () {
+    var li = document.createElement("li");
+    li.textContent = "Loaded by JS App Two";
+    document.getElementById("items").appendChild(li);
+  });
+</script>
+</body>
+</html>

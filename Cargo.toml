@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+# Explicit member list (not crates/*) so the two workspace-excluded crates
+# below cannot be swept in accidentally: nyx-erebus is a separate sidecar
+# artefact (ADR-0008) and nyx-plugin-runtime is the v2 WASM host (ADR-0009);
+# both exist as source stubs whose types live in nyx-plugin-api for v1.
+members = [
+    "crates/nyx-iface",
+    "crates/nyx-fetch",
+    "crates/nyx-render",
+    "crates/nyx-crawl",
+    "crates/nyx-extract",
+    "crates/nyx-jobs",
+    "crates/nyx-store",
+    "crates/nyx-auth",
+    "crates/nyx-monitors",
+    "crates/nyx-plugin-api",
+    "crates/nyx-mcp",
+    "crates/nyx-server",
+    "crates/nyx-cli",
+]
+exclude = [
+    "crates/nyx-erebus",
+    "crates/nyx-plugin-runtime",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/20Youssef10/nyx"
+description = "Nyx — The night crawler. A local-first, agent-native web data engine."
+publish = false
+
+[workspace.dependencies]
+# Versions verified against crates.io on 13 Dec 2026 (docs/phase0/PHASE0.md).
+# rmcp and chromiumoxide are deliberately pinned lines (spec: "pinned 3.x" /
+# "pinned 0.9.x"); Cargo.lock is committed once cloud CI generates it.
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+schemars = "1.2"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal"] }
+tokio-stream = "0.1"
+futures-core = "0.3"
+clap = { version = "4.6", features = ["derive"] }
+axum = "0.8"
+utoipa = { version = "6", features = ["axum_extras"] }
+rmcp = "3.13"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"

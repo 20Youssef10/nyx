@@ -1,0 +1,17 @@
+{
+  "name": "@nyx/sdk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Nyx - The night crawler. Local-first, agent-native web data engine (TypeScript SDK).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  }
+}
