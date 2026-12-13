@@ -54,7 +54,8 @@ const STUB_TIMESTAMP: &str = "2026-12-13T00:00:00Z";
         start_crawl,
         job_get,
         job_events,
-        screenshot
+        screenshot,
+        openapi_json
     ),
     components(schemas(
         ScrapeRequest,
