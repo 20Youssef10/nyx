@@ -733,7 +733,7 @@ async fn fetch_robots(
     deadline: Instant,
     robots_requests: &mut u64,
 ) -> Result<RobotsRules, FetchError> {
-    let key = RobotsCache::key(&origin.to_string(), &opts.user_agent);
+    let key = RobotsCache::key(origin.as_str(), &opts.user_agent);
     if let Some(rules) = cache.fresh(&key) {
         return Ok(rules.clone());
     }
@@ -868,7 +868,7 @@ pub async fn fetch_url_with_cache(
     let deadline = Instant::now() + opts.timeout;
     let mut main_requests: u64 = 0;
     let mut robots_requests: u64 = 0;
-    let mut crawl_delay_secs: Option<u64> = None;
+    let mut crawl_delay_secs: Option<u64>;
     loop {
         let host = typed_host(&current)?;
         let port = current.port_or_known_default().unwrap_or(80);
