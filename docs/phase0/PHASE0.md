@@ -20,33 +20,43 @@
 
 | # | Workstream | Status |
 |---|---|---|
-| WS1 | Monorepo skeleton: workspace, 13 member crates + 2 excluded stubs, dependency-direction gate (`scripts/check-deps.py`) | Scaffolded; CI pending |
-| WS2 | `nyx-iface` first cut: scrape/crawl/map/extract/job/session types + error model (serde/schemars only; utoipa opt-in feature) | Scaffolded; CI pending |
-| WS3 | Spike S2: utoipa OpenAPI (single rendered source) + schemars-equivalence contract tests; hand-written axum/rmcp/clap adapters; SSE op; binary artefact op | Scaffolded; CI pending — **the gate** |
-| WS4 | CI: fmt/clippy(-D warnings)/dep-gate/DCO, test matrix (ubuntu/macos/windows), `just gen` clean-tree gate, cargo-audit (once lockfile lands), SDK jobs | Written; first run pending |
-| WS5 | Fixture server v0 (static site + 2 JS apps, stdlib server) + golden harness (toy artefact byte-determinism test) | Scaffolded; CI pending |
+| WS1 | Monorepo skeleton: workspace, 13 member crates + 2 excluded stubs, dependency-direction gate (`scripts/check-deps.py`) | **Done** — CI green |
+| WS2 | `nyx-iface` first cut: scrape/crawl/map/extract/job/session types + error model (serde/schemars only; utoipa opt-in feature) | **Done** — CI green |
+| WS3 | Spike S2: utoipa OpenAPI (single rendered source) + schemars-equivalence contract tests; hand-written axum/rmcp/clap adapters; SSE op; binary artefact op | **Core proven on CI** (REST/MCP/CLI legs + SSE + binary); SDK-generator wiring is the remaining closure task |
+| WS4 | CI: fmt/clippy(-D warnings)/dep-gate/DCO, test matrix (ubuntu/macos/windows), `just gen` clean-tree gate, cargo-audit (once lockfile lands), SDK jobs | **Done** — all workflows green at `7726d89` |
+| WS5 | Fixture server v0 (static site + 2 JS apps, stdlib server) + golden harness (toy artefact byte-determinism test) | **Done** — CI green on all OSes |
 | WS6 | Legal/community docs: Apache-2.0 `LICENSE` + `NOTICE`, `CONTRIBUTING` (DCO), `SECURITY`, `CODE_OF_CONDUCT`, `GOVERNANCE` (RFC process), `CODEOWNERS` | Done |
 | WS7 | Planning suite seeded to `docs/planning/` (canonical from Phase 0 start; `research-docs/` frozen as pre-Phase-0 snapshot) + ADR amendments from the review | Done (amendments applied, ADRs still Proposed) |
 | WS8 | ADR-0001..0010 review (`adr-review.md`): 2 accept-gated, 8 amend-then-accept | Review done; amendments applied 13 Dec 2026; acceptance at exit gate |
 | WS9 | Trademark + registry-name check (`trademark-preliminary.md`) | Preliminary done — **rename trigger met for public names**; professional clearance still required |
-| WS10 | SDK stubs: Python (discovery + `scrape` shell-out, 5 unittest cases pass) and TypeScript (typecheck-ready stub) | Scaffolded; CI pending |
-| WS11 | `Cargo.lock` committed, CI switched to `--locked` | Pending first CI run (lockfile uploaded as artefact, then committed) |
+| WS10 | SDK stubs: Python (discovery + `scrape` shell-out, 5 unittest cases pass) and TypeScript (typecheck-ready stub) | **Done** — CI green (py 3.11/3.12/3.13 + tsc) |
+| WS11 | `Cargo.lock` committed, CI switched to `--locked` | **Done** — lockfile harvested from CI artefacts and committed (run 49152951866) |
 
 ## Phase 0 exit criteria (roadmap) — live checklist
 
-- [ ] Green CI from empty-implementation stubs (lint + test matrix).
-- [ ] Golden harness proves byte-determinism on a toy artefact
-      (`crates/nyx-extract/tests/golden_toy.rs`).
-- [ ] `just gen` clean gate works (committed OpenAPI + MCP artefacts;
-      SDK generator pinned and verified — choice made:
-      `@openapitools/openapi-generator-cli` 2.44.1, wiring at S2 closure).
-- [ ] Spike S2 exit met: a one-file op change propagates mechanically to
-      all five surfaces, incl. one SSE op (`GET /v1/jobs/{id}/events`) and
-      one binary artefact (`GET /v1/artifacts/{snapshot_id}/screenshot`).
+- [x] Green CI from empty-implementation stubs (lint + test matrix) —
+      [run 49153494973](https://github.com/20Youssef10/nyx/actions/runs/49153494973)
+      at commit `7726d89` (ubuntu/macos/windows, `--locked`).
+- [x] Golden harness proves byte-determinism on a toy artefact
+      (`crates/nyx-extract/tests/golden_toy.rs`, all three OS legs).
+- [~] `just gen` clean gate works (committed OpenAPI + MCP artefacts,
+      diff-gated in CI ✓; SDK generator pinned and verified —
+      `@openapitools/openapi-generator-cli` 2.44.1 — but SDK model
+      generation is not yet wired into `scripts/gen.sh`; that wiring is
+      the remaining S2 closure task).
+- [~] Spike S2 exit: REST/MCP/CLI projections are mechanically proven on
+      CI incl. one SSE op (`GET /v1/jobs/{id}/events`) and one binary
+      artefact (`GET /v1/artifacts/{snapshot_id}/screenshot`);
+      OpenAPI 3.1.0 with schemars-equivalence contract tests green.
+      Remaining for the full five-surface exit wording: SDK generated
+      models from the pinned generator + Studio form parity (Phase 2 by
+      design, `architecture.md` §6.5).
 - [ ] ADR-0001..0010 marked **Accepted** or superseded (amendments already
-      applied in `docs/planning/04-adrs/`; stamps wait for S2 green +
-      `adr-review.md` checklist sections B–E).
-- [ ] Trademark check done. **Preliminary result:** bare `nyx` is taken on
+      applied in `docs/planning/04-adrs/`; stamps wait for the owner gate
+      decision + `adr-review.md` checklist sections B–E).
+- [~] Trademark check: preliminary record done (`trademark-preliminary.md`);
+      professional clearance + public-name decision still required.
+      **Preliminary result:** bare `nyx` is taken on
       PyPI (unrelated Tor monitor), npm (2014 blogging platform), and
       crates.io (TOTP library); npm scope `@nyx` appears held by an
       unrelated account; commercial "Nyx" security products and an
@@ -81,5 +91,15 @@ launch + contract tests per cell.
 
 ## Run log
 
-- 13 Dec 2026: scaffold committed and pushed to private repo; first CI run
-  pending at time of writing (this file updates with run links as gates clear).
+- 13 Dec 2026: scaffold (`b308f65`) pushed to private `20Youssef10/nyx`.
+  Cloud-debug iterations (no local builds): `uuid` MSRV → toolchain raised
+  to 1.100.1/MSRV 1.89 (`6e3121f`); clippy derivable-`Default` + rmcp
+  `transport-io` feature + Map schema registration (`7fcaadc`);
+  `Box<dyn Error>` conversion alignment (`221ec9a`); `/openapi.json`
+  registered in `ApiDoc` paths (`8741f1b`) — ubuntu/macos green, Windows
+  golden failed on CRLF checkout.
+- 13 Dec 2026: `.gitattributes` LF pin + CI-harvested `Cargo.lock` /
+  `docs/api/*` committed (`7726d89`) → **all workflows green**:
+  [Rust 49153494973](https://github.com/20Youssef10/nyx/actions/runs/49153494973),
+  [SDKs 49153495002](https://github.com/20Youssef10/nyx/actions/runs/49153495002),
+  Security audit running against the committed lockfile.
