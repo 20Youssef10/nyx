@@ -10,7 +10,7 @@
 //! harness binary exercises in the kill test.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +22,7 @@ use sqlx::Connection as _;
 
 /// Best-effort temp DB cleanup (db + WAL sidecars). Open pools may keep
 /// files alive on Windows; ignore failures there.
-fn cleanup_db(path: &PathBuf) {
+fn cleanup_db(path: &Path) {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }
