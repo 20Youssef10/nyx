@@ -53,6 +53,30 @@ binary screencast frames + JSON control, single input owner. The spike
 confirms CDP screencast ack cadence and frame-size behaviour on the pinned
 build; CLI `session watch` remains v1.1.
 
+## Render-path SSRF gate (security review M1, 14 Dec 2026)
+
+`nyx-render`'s Chromium adapter launched with `--no-sandbox` and
+`navigate: true`, with no scheme/IP policy — Chromium does not inherit
+the fetch SSRF guard, so that wiring would have given hostile pages
+free DNS/private-range egress from the browser process. Decision (per
+security review F-07/M1, normative): **navigation stays
+capability-off** in the shipped adapter until the Nyx filtering proxy
+(or CDP Fetch interception, fail-closed) exists:
+
+- `ChromiumCdpRuntime::launch` starts the browser (sandbox on) with
+  **all capabilities `false`**; `navigate` returns
+  `UnsupportedCapability` for http/https URLs and
+  `NavigationFailed` for other schemes (http/https allow-list only).
+- `--no-sandbox` exists only as the explicit container opt-in
+  `launch_no_sandbox`, documented as a risk acceptance for
+  containerised deployments — never the default, never presented as
+  safe for untrusted rendering.
+- No rendered-output claims are made by the shipped binary: CLI
+  `scrape` still reports the honest HTTP-slice `render_reason`
+  (capability-off is therefore user-visible behaviour, not a silent
+  substitution). The inventory rows below remain unprobed until a
+  pinned Chromium executes them in CI behind the filtering proxy.
+
 ## Exit criteria
 
 - [ ] Inventory table completed with per-capability evidence (CI run links,
