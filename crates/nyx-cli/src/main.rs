@@ -171,11 +171,10 @@ fn scrape_stderr_notes(render_reason: &Option<String>, format: &Option<String>) 
             notes.push(format!("note: {reason}"));
         }
     }
-    match format.as_deref() {
-        Some(fmt @ ("html" | "links" | "shot")) => notes.push(format!(
+    if let Some(fmt @ ("html" | "links" | "shot")) = format.as_deref() {
+        notes.push(format!(
             "note: --fmt {fmt} is not honoured by the Phase 1 HTTP slice; markdown printed instead"
-        )),
-        _ => {}
+        ));
     }
     notes
 }
