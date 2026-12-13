@@ -15,8 +15,18 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nyx_store::{Store, StoreError};
+use nyx_store::{
+    worst_case_busy_wait_ms, Store, StoreError, DEFAULT_BUSY_TIMEOUT_MS, DEFAULT_MAX_RETRIES,
+};
 use sqlx::Connection as _;
+
+/// Best-effort temp DB cleanup (db + WAL sidecars). Open pools may keep
+/// files alive on Windows; ignore failures there.
+fn cleanup_db(path: &PathBuf) {
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
 
 fn temp_db(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -69,6 +79,265 @@ async fn claim_race_is_exactly_once() {
         }
     }
     assert_eq!(all.len(), 50);
+    cleanup_db(&db);
+}
+
+/// Production busy-budget numbers recorded in spike-s1-plan.md:
+/// 6 attempts × 5s busy timeout + 775ms backoffs = 30,775ms worst case.
+#[test]
+fn production_busy_budget_is_recorded() {
+    assert_eq!(DEFAULT_BUSY_TIMEOUT_MS, 5_000);
+    assert_eq!(DEFAULT_MAX_RETRIES, 5);
+    assert_eq!(worst_case_busy_wait_ms(5_000, 5), 30_775);
+    // Small-case sanity: 3 attempts × 50ms + (25+50)ms backoff.
+    assert_eq!(worst_case_busy_wait_ms(50, 2), 225);
+}
+
+/// QA P0.1a: a stale owner's completion (and failure) after lease
+/// takeover is fencing-rejected; the new owner's completion succeeds.
+#[tokio::test]
+async fn stale_job_fencing_completion_rejected() {
+    let db = temp_db("stalejob");
+    let store = Store::connect(&db).await.unwrap();
+    store.init_schema().await.unwrap();
+    store
+        .enqueue_job("job-stale", "crawl", "{}", Some("stale1"), T0)
+        .await
+        .unwrap();
+
+    let claim_a = store
+        .claim_next_job("worker-a", 60, T0)
+        .await
+        .unwrap()
+        .expect("A claims");
+    // Lease (until T0+60) expires; B reclaims strictly after expiry.
+    let claim_b = store
+        .claim_next_job("worker-b", 60, T0 + 61)
+        .await
+        .unwrap()
+        .expect("B reclaims after expiry");
+    assert_eq!(claim_b.job_id, claim_a.job_id);
+    assert!(claim_b.fencing_token > claim_a.fencing_token);
+
+    // Stale A can neither complete nor fail the job.
+    assert!(!store
+        .complete_job(&claim_a, "worker-a", T0 + 61)
+        .await
+        .unwrap());
+    assert!(!store.fail_job(&claim_a, "worker-a", T0 + 61).await.unwrap());
+    let (state, owner): (String, String) =
+        sqlx::query_as("SELECT state, lease_owner FROM jobs WHERE id = 'job-stale'")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!((state.as_str(), owner.as_str()), ("running", "worker-b"));
+
+    // Current owner B completes successfully.
+    assert!(store
+        .complete_job(&claim_b, "worker-b", T0 + 62)
+        .await
+        .unwrap());
+    cleanup_db(&db);
+}
+
+/// QA P0.1b: after scheduler takeover, the stale ticker's fire is
+/// rejected with LeaseLost and changes nothing.
+#[tokio::test]
+async fn stale_scheduler_token_fire_rejected() {
+    let db = temp_db("stalesched");
+    let store = Store::connect(&db).await.unwrap();
+    store.init_schema().await.unwrap();
+    store
+        .create_schedule("hourly", "crawl", "{}", 10, T0)
+        .await
+        .unwrap();
+
+    let token_a = store
+        .acquire_scheduler_lease("ticker-a", 1_000, T0)
+        .await
+        .unwrap()
+        .expect("A acquires");
+    // A's lease (until T0+1000) expires; B takes over with a higher token.
+    let token_b = store
+        .acquire_scheduler_lease("ticker-b", 1_000, T0 + 2_000)
+        .await
+        .unwrap()
+        .expect("B acquires after expiry");
+    assert!(token_b > token_a);
+
+    assert!(matches!(
+        store
+            .fire_due_schedules("ticker-a", token_a, 100, T0 + 2_000)
+            .await,
+        Err(StoreError::LeaseLost)
+    ));
+    let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(jobs, 0);
+    let next_due: i64 = sqlx::query_scalar("SELECT next_due FROM schedules WHERE id = 'hourly'")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(next_due, T0);
+    cleanup_db(&db);
+}
+
+/// QA P0.6 (multi-Store): 8 tasks, each with its OWN Store (own pool and
+/// write lock) released together by a barrier — the claim guarantee must
+/// come from the database, not the in-process mutex.
+#[tokio::test]
+async fn claim_race_multi_store_is_exactly_once() {
+    let db = temp_db("claimmulti");
+    let setup = Store::connect(&db).await.unwrap();
+    setup.init_schema().await.unwrap();
+    for i in 0..50 {
+        setup
+            .enqueue_job(
+                &format!("job-{i}"),
+                "crawl",
+                "{}",
+                Some(&format!("k{i}")),
+                T0,
+            )
+            .await
+            .unwrap();
+    }
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for worker in 0..8 {
+        let db = db.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            let store = Store::connect(&db).await.unwrap();
+            barrier.wait().await;
+            let owner = format!("worker-{worker}");
+            let mut claimed = Vec::new();
+            while let Some(claim) = store.claim_next_job(&owner, 60, T0).await.unwrap() {
+                claimed.push(claim.job_id);
+            }
+            claimed
+        }));
+    }
+    let mut all = HashSet::new();
+    for h in handles {
+        for id in h.await.unwrap() {
+            assert!(all.insert(id), "job claimed twice across Stores");
+        }
+    }
+    assert_eq!(all.len(), 50);
+    cleanup_db(&db);
+}
+
+/// QA P0.3: two tickers on separate Stores race lease acquisition and
+/// firing at the same `now` over 60 simulated instants. Exactly one
+/// inserts all 60; the loser is LeaseLost; no instant double-fires.
+#[tokio::test]
+async fn scheduler_race_multi_store_fires_exactly_once() {
+    let db = temp_db("schedmulti");
+    let setup = Store::connect(&db).await.unwrap();
+    setup.init_schema().await.unwrap();
+    setup
+        .create_schedule("hourly", "crawl", "{}", 10, T0)
+        .await
+        .unwrap();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for name in ["ticker-a", "ticker-b"] {
+        let db = db.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            let store = Store::connect(&db).await.unwrap();
+            barrier.wait().await;
+            let token = store
+                .acquire_scheduler_lease(name, 1_000, T0)
+                .await
+                .unwrap();
+            // Both tickers now fire at the same instant; only the lease
+            // holder may insert.
+            barrier.wait().await;
+            let fired = store
+                .fire_due_schedules(name, token.unwrap_or(0), 100, T0 + 590)
+                .await;
+            (token.is_some(), fired)
+        }));
+    }
+    let mut winners = 0;
+    let mut fired_ok = Vec::new();
+    let mut lease_lost = 0;
+    for h in handles {
+        let (has_token, fired) = h.await.unwrap();
+        if has_token {
+            winners += 1;
+        }
+        match fired {
+            Ok(n) => fired_ok.push(n),
+            Err(StoreError::LeaseLost) => lease_lost += 1,
+            Err(e) => panic!("unexpected fire error: {e:?}"),
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(fired_ok, vec![60]);
+    assert_eq!(lease_lost, 1);
+
+    let (jobs, keys): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COUNT(DISTINCT idempotency_key) FROM jobs WHERE op = 'crawl'",
+    )
+    .fetch_one(setup.pool())
+    .await
+    .unwrap();
+    assert_eq!((jobs, keys), (60, 60));
+    assert_eq!(setup.integrity_check().await.unwrap(), "ok");
+    cleanup_db(&db);
+}
+
+/// QA P0.3 (watermark reset): after firing, manually rewind
+/// `next_due` into the past (simulating a crash before the watermark
+/// update / a lost advancement). Re-firing must still insert zero jobs —
+/// isolating the idempotency-key guarantee from the watermark.
+#[tokio::test]
+async fn idempotency_isolation_after_watermark_reset() {
+    let db = temp_db("idemreset");
+    let store = Store::connect(&db).await.unwrap();
+    store.init_schema().await.unwrap();
+    store
+        .create_schedule("hourly", "crawl", "{}", 10, T0)
+        .await
+        .unwrap();
+    let token = store
+        .acquire_scheduler_lease("ticker-a", 1_000, T0)
+        .await
+        .unwrap()
+        .expect("lease held");
+
+    let fired = store
+        .fire_due_schedules("ticker-a", token, 100, T0 + 25)
+        .await
+        .unwrap();
+    assert_eq!(fired, 3);
+
+    // Bypass advancement: present the same instants again.
+    sqlx::query("UPDATE schedules SET next_due = ?1 WHERE id = 'hourly'")
+        .bind(T0)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let refired = store
+        .fire_due_schedules("ticker-a", token, 100, T0 + 25)
+        .await
+        .unwrap();
+    assert_eq!(refired, 0, "idempotency keys must block re-insertion");
+    let (jobs, keys): (i64, i64) =
+        sqlx::query_as("SELECT COUNT(*), COUNT(DISTINCT idempotency_key) FROM jobs")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!((jobs, keys), (3, 3));
+    assert_eq!(store.integrity_check().await.unwrap(), "ok");
+    cleanup_db(&db);
 }
 
 #[tokio::test]
@@ -130,6 +399,7 @@ async fn scheduler_fires_exactly_once_under_race() {
         .unwrap();
     assert_eq!(n, 3);
     assert_eq!(a.integrity_check().await.unwrap(), "ok");
+    cleanup_db(&db);
 }
 
 #[tokio::test]
@@ -167,13 +437,79 @@ async fn busy_is_bounded_then_recovers() {
         started.elapsed() < Duration::from_secs(5),
         "retry bound too slow"
     );
+    // create_schedule follows the same bounded-retry discipline (QA P0.4).
+    assert!(matches!(
+        impatient
+            .create_schedule("blocked-sched", "crawl", "{}", 10, T0)
+            .await,
+        Err(StoreError::Busy)
+    ));
 
     sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
     drop(holder);
+    // The failed calls left no partial rows behind.
+    let partial: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE id = 'job-blocked'")
+        .fetch_one(impatient.pool())
+        .await
+        .unwrap();
+    assert_eq!(partial, 0);
     impatient
         .enqueue_job("job-blocked", "crawl", "{}", None, T0)
         .await
         .unwrap();
+    assert_eq!(impatient.integrity_check().await.unwrap(), "ok");
+    cleanup_db(&db);
+}
+
+/// QA P0.4: the exclusive lock is released mid-retry-budget; the single
+/// in-flight enqueue call then succeeds (retry-then-succeed within one
+/// call, exactly one row).
+#[tokio::test]
+async fn busy_recovers_within_single_call() {
+    let db = temp_db("busyretry");
+    let store = Store::connect(&db).await.unwrap();
+    store.init_schema().await.unwrap();
+    drop(store);
+
+    let holder_opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&db)
+        .create_if_missing(true);
+    let mut holder = sqlx::SqliteConnection::connect_with(&holder_opts)
+        .await
+        .unwrap();
+    sqlx::query("BEGIN EXCLUSIVE")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE schedules SET enabled = enabled")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+
+    // Budget: 6 attempts × 100ms + ~775ms backoff ≈ 1.4s. Release at
+    // ~300ms, well inside the budget on any CI runner.
+    let impatient = Store::connect_with(&db, 100, 5).await.unwrap();
+    let task = tokio::spawn({
+        let store = impatient.clone();
+        async move {
+            store
+                .enqueue_job("job-retry", "crawl", "{}", None, T0)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
+    drop(holder);
+
+    let job_id = task.await.unwrap().expect("enqueue recovers after release");
+    assert_eq!(job_id, "job-retry");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE id = 'job-retry'")
+        .fetch_one(impatient.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(impatient.integrity_check().await.unwrap(), "ok");
+    cleanup_db(&db);
 }
 
 #[tokio::test]
@@ -256,4 +592,5 @@ async fn kill9_resume_has_zero_duplicates() {
         "kill-9 resume duplicated items"
     );
     assert_eq!(store.integrity_check().await.unwrap(), "ok");
+    cleanup_db(&db);
 }
