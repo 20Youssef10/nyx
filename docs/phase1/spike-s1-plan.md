@@ -68,7 +68,9 @@ CI (Rust workflow, all five jobs green on each run):
 [49168632478](https://github.com/20Youssef10/nyx/actions/runs/49168632478)
 (first fully green Phase 1 run),
 [49169470575](https://github.com/20Youssef10/nyx/actions/runs/49169470575)
-(first `--locked` run with committed `Cargo.lock`).
+(first `--locked` run with committed `Cargo.lock`),
+[49172488184](https://github.com/20Youssef10/nyx/actions/runs/49172488184)
+(QA P0 gap-closer tests green on ubuntu/macos/windows).
 
 Per criterion (`crates/nyx-store/tests/spike_s1.rs`):
 
