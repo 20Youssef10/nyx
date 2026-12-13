@@ -9,6 +9,8 @@ publish.workspace = true
 description = "Nyx extraction pipeline: sanitise -> readability -> markdown, extraction ladder (Phase 1)"
 
 [dependencies]
+scraper.workspace = true
+ego-tree.workspace = true
 
 [lints]
 workspace = true

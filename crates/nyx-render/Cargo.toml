@@ -9,6 +9,9 @@ publish.workspace = true
 description = "Nyx engine-agnostic BrowserRuntime trait + Chromium/CDP reference adapter (Phase 1; Spike S3)"
 
 [dependencies]
+chromiumoxide.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

@@ -9,6 +9,7 @@ publish.workspace = true
 description = "Nyx crawl orchestration: frontier, politeness, canonicalization, SimHash dedup (Phase 1)"
 
 [dependencies]
+url.workspace = true
 
 [lints]
 workspace = true

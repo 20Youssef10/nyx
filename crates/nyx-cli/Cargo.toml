@@ -16,6 +16,8 @@ path = "src/main.rs"
 nyx-iface = { path = "../nyx-iface" }
 nyx-server = { path = "../nyx-server" }
 nyx-mcp = { path = "../nyx-mcp" }
+nyx-fetch = { path = "../nyx-fetch" }
+nyx-extract = { path = "../nyx-extract" }
 clap.workspace = true
 serde.workspace = true
 tokio.workspace = true

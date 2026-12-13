@@ -1,17 +1,16 @@
 //! The `nyx` binary: one executable, three personalities (architecture §1).
 //!
 //! Phase 0 / Spike S2 scope: the CLI is the hand-written clap projection
-//! of the `nyx-iface` operation set (architecture §6.3). Engine commands
-//! currently print the exact `nyx-iface` request they *would* submit
-//! (projection proof, `--json` for the machine-readable form) and say so
-//! plainly; `serve` already starts the real `nyx-server` router and
-//! `mcp` starts the real rmcp stdio server. Full engine wiring lands in
-//! Phases 1–2.
+//! of the `nyx-iface` operation set (architecture §6.3). Phase 1: `scrape`
+//! runs the real embedded engine (fetch + extract via `nyx_cli` library);
+//! the remaining engine commands still print the exact `nyx-iface`
+//! request they *would* submit and say so plainly. `serve` starts the real
+//! `nyx-server` router and `mcp` starts the real rmcp stdio server.
 
 use clap::{CommandFactory, Parser, Subcommand};
 use nyx_iface::{
     CacheMode, CrawlSpec, CreateSessionRequest, ExtractRequest, JobGetRequest, MapRequest,
-    OutputFormat, RenderMode, ScrapeRequest, StartCrawl,
+    OutputFormat, RenderMode, StartCrawl,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -167,22 +166,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             render,
             json,
         }) => {
-            let request = ScrapeRequest {
-                url,
-                formats: parse_format(&format),
-                render: parse_render(&render),
-                only_main_content: true,
-                include_tags: Vec::new(),
-                exclude_tags: Vec::new(),
-                wait_for: None,
-                actions: Vec::new(),
-                extract: None,
-                cache: CacheMode::Revalidate,
-                respect_robots: true,
-                timeout_ms: 20_000,
-            };
-            print_request(&request, json);
-            Ok(())
+            // Phase 1 direct personality: real fetch + extract (HTTP slice;
+            // browser rendering lands with the nyx-render wiring).
+            let render_mode = parse_render(&render);
+            let want_json = json || matches!(format.as_deref(), Some("json"));
+            match nyx_cli::scrape_url(&url, render_mode, true, false, 20_000).await {
+                Ok(result) => {
+                    if want_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        print!("{}", result.markdown.as_deref().unwrap_or(""));
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("nyx: scrape failed: {e}");
+                    // Exit 3 = target error (api-spec §5 stable exit codes).
+                    std::process::exit(3);
+                }
+            }
         }
         Some(Command::Crawl {
             seeds,

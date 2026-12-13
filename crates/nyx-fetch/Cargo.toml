@@ -9,6 +9,9 @@ publish.workspace = true
 description = "Nyx HTTP fetcher: pooling, robots.txt, conditional GET, retries, SSRF guard (Phase 1)"
 
 [dependencies]
+reqwest.workspace = true
+tokio.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true
