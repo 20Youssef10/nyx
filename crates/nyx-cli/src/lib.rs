@@ -10,25 +10,55 @@
 
 use std::time::{Duration, Instant};
 
+use nyx_fetch::{FetchError, FetchOptions, PrivateHostGrant, RobotsOverride};
 use nyx_iface::{LinksInfo, OutputFormat, PageMetadata, RenderMode, ScrapeResult, Usage};
+
+/// Cap for caller-supplied scrape timeouts (security review F-15):
+/// `timeout_ms` beyond two minutes is clamped, never honoured as-is.
+pub const MAX_SCRAPE_TIMEOUT_MS: u32 = 120_000;
+
+/// Canonical api-spec §8 error code for a fetch failure (M11).
+pub fn scrape_error_code(error: &FetchError) -> &'static str {
+    match error {
+        FetchError::SsrfBlocked(_) => "ssrf_blocked",
+        FetchError::RobotsDisallowed(_) => "robots_disallow",
+        FetchError::TooLarge { .. } => "too_large",
+        FetchError::Timeout => "timeout",
+        FetchError::TooManyRedirects => "too_many_redirects",
+        FetchError::InvalidUrl(_) => "invalid_url",
+        FetchError::Http(_) => "http_error",
+    }
+}
+
+/// Stable CLI exit code for a scrape failure (api-spec §5: 4 = policy/
+/// robots block, 3 = target error).
+pub fn scrape_exit_code(error: &FetchError) -> i32 {
+    match error {
+        FetchError::SsrfBlocked(_) | FetchError::RobotsDisallowed(_) => 4,
+        _ => 3,
+    }
+}
 
 /// Scrape one URL over HTTP and extract Markdown (Phase 1 slice).
 ///
-/// `allow_private_hosts` must only be true under an explicit grant-scoped
-/// override (the SSRF guard otherwise rejects loopback/private targets,
-/// including in tests that use a local fixture server).
+/// Private/loopback targets are reachable only under a per-host
+/// [`PrivateHostGrant`] with a recorded reason (security §10
+/// `net:private`); the shipped binary passes none by default.
+/// `timeout_ms` is clamped to [`MAX_SCRAPE_TIMEOUT_MS`].
 pub async fn scrape_url(
     url: &str,
     render: RenderMode,
     only_main_content: bool,
-    allow_private_hosts: bool,
+    private_grants: Vec<PrivateHostGrant>,
+    robots_override: Option<RobotsOverride>,
     timeout_ms: u32,
-) -> Result<ScrapeResult, Box<dyn std::error::Error>> {
+) -> Result<ScrapeResult, FetchError> {
     let started = Instant::now();
-    let opts = nyx_fetch::FetchOptions {
-        timeout: Duration::from_millis(u64::from(timeout_ms.max(1))),
-        allow_private_hosts,
-        ..nyx_fetch::FetchOptions::default()
+    let opts = FetchOptions {
+        timeout: Duration::from_millis(u64::from(timeout_ms.max(1).min(MAX_SCRAPE_TIMEOUT_MS))),
+        private_grants,
+        robots_override,
+        ..FetchOptions::default()
     };
     let outcome = nyx_fetch::fetch_url(url, &opts).await?;
     let html = String::from_utf8_lossy(&outcome.body);
@@ -155,7 +185,11 @@ mod tests {
     #[tokio::test]
     async fn scrape_url_end_to_end_on_fixture() {
         let url = serve_fixture();
-        let result = scrape_url(&url, RenderMode::Never, true, true, 5_000)
+        let grants = vec![PrivateHostGrant {
+            hosts: vec!["127.0.0.1".to_string()],
+            reason: "hermetic loopback fixture".to_string(),
+        }];
+        let result = scrape_url(&url, RenderMode::Never, true, grants, None, 5_000)
             .await
             .unwrap();
         assert_eq!(result.status, 200);
@@ -165,6 +199,35 @@ mod tests {
         assert!(markdown.contains("[next]("), "md: {markdown}");
         assert_eq!(result.source_trust, "untrusted_web_content");
         assert_eq!(result.metadata.title.as_deref(), Some("Fixture"));
+        // Usage counts include the robots.txt request (F-20).
+        assert_eq!(result.usage.requests, 2);
+    }
+
+    #[test]
+    fn scrape_errors_map_to_codes_and_exits() {
+        assert_eq!(
+            scrape_error_code(&FetchError::SsrfBlocked("x".to_string())),
+            "ssrf_blocked"
+        );
+        assert_eq!(
+            scrape_exit_code(&FetchError::SsrfBlocked("x".to_string())),
+            4
+        );
+        assert_eq!(
+            scrape_error_code(&FetchError::RobotsDisallowed("/x".to_string())),
+            "robots_disallow"
+        );
+        assert_eq!(
+            scrape_exit_code(&FetchError::RobotsDisallowed("/x".to_string())),
+            4
+        );
+        assert_eq!(scrape_error_code(&FetchError::Timeout), "timeout");
+        assert_eq!(scrape_exit_code(&FetchError::Timeout), 3);
+        assert_eq!(
+            scrape_error_code(&FetchError::TooLarge { limit: 1 }),
+            "too_large"
+        );
+        assert_eq!(scrape_exit_code(&FetchError::TooLarge { limit: 1 }), 3);
     }
 
     #[test]
