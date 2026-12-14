@@ -155,3 +155,23 @@ S4 (render settle thresholds) and S5 (memory profile → NFR-5 target) run
   [49328464182](https://github.com/20Youssef10/nyx/actions/runs/49328464182)
   green (fired by the lockfile change). Phase 1 exit is **not**
   declared.
+- 14 Dec 2026: **Batch B** — `RobotsCache` internally synchronised
+  (interior `Mutex`, clone-out reads, no lock across network fetches;
+  semantics preserved) and the crawl driver parallelised:
+  `cfg.workers` tasks share `Arc<Store>`/`Arc<RobotsCache>`/politeness
+  reservations and atomic counters seeded from the durable frontier;
+  quiescence-checked termination (fresh counts, never claim-`None`
+  alone); dataset append on every completed page
+  (`--dataset`, default job id) and CLI `--workers` with dataset stats
+  in `--json`. Proven by loopback integration tests: 30-page graph
+  exactly-once at 4 workers (server hits/pages/snapshots/dataset all
+  30, second run fetches 0), parallel resume across a `max_pages`
+  stop, politeness spacing, plus the Batch 1 sequential suite at
+  `workers=1`. A frontier-starvation bug the msrv runner exposed
+  (done-gated link enqueue truncating the graph at the boundary) was
+  fixed by gating enqueue on depth/scope only. Rust
+  [49333813126](https://github.com/20Youssef10/nyx/actions/runs/49333813126)
+  green (`--locked`, platform skipped per diet). Phase 1 exit criteria
+  2–3 (throughput/100k at scale) remain ahead — this lands the
+  concurrency those suites need, not the measurements. Exit is
+  **not** declared.
