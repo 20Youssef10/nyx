@@ -22,19 +22,28 @@ use serde::Serialize;
 pub const SCORER_VERSION: &str = "fidelity-scorer-v1";
 
 /// Per-page score components.
+///
+/// Metric-definition note (QA P1, 14 Dec 2026): heading/link/table F1
+/// components are `None` (excluded, weights renormalised) when *both*
+/// sides have none — a wholly empty extraction against a heading-less
+/// golden therefore scores via token-edit alone (0.0), never an
+/// inflated both-empty 1.0. Leakage is occurrence-counted (each
+/// marker occurrence contributes its token count), so repeating
+/// leaked boilerplate monotonically increases it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PageScore {
     /// Weighted composite in [0, 1].
     pub composite: f64,
     /// Word-level token edit similarity.
     pub token_edit: f64,
-    /// Heading (level, text) multiset F1.
-    pub heading_f1: f64,
-    /// (link text, href) pair F1.
-    pub link_f1: f64,
+    /// Heading (level, text) multiset F1; `None` when neither side has headings.
+    pub heading_f1: Option<f64>,
+    /// (link text, href) pair F1; `None` when neither side has links.
+    pub link_f1: Option<f64>,
     /// Pipe-table cell multiset F1; `None` when neither side has a table.
     pub table_f1: Option<f64>,
-    /// Fraction of produced tokens covered by boilerplate markers.
+    /// Fraction of produced tokens covered by boilerplate marker
+    /// occurrences.
     pub boilerplate_leakage: f64,
 }
 
@@ -155,9 +164,11 @@ fn table_cells(markdown: &str) -> Vec<String> {
     out
 }
 
-fn multiset_f1<T: Eq + std::hash::Hash + Clone>(golden: &[T], produced: &[T]) -> f64 {
+/// Multiset F1, or `None` when both sides are empty (component
+/// excluded from renormalisation — both-empty is not evidence).
+fn multiset_f1<T: Eq + std::hash::Hash + Clone>(golden: &[T], produced: &[T]) -> Option<f64> {
     if golden.is_empty() && produced.is_empty() {
-        return 1.0;
+        return None;
     }
     let mut counts: HashMap<&T, usize> = HashMap::new();
     for g in golden {
@@ -174,11 +185,11 @@ fn multiset_f1<T: Eq + std::hash::Hash + Clone>(golden: &[T], produced: &[T]) ->
         }
     }
     if matched == 0 {
-        return 0.0;
+        return Some(0.0);
     }
     let precision = matched as f64 / produced.len() as f64;
     let recall = matched as f64 / golden.len() as f64;
-    2.0 * precision * recall / (precision + recall)
+    Some(2.0 * precision * recall / (precision + recall))
 }
 
 /// Score produced markdown against a golden (both normalised first).
@@ -203,22 +214,24 @@ pub fn score_page(
     let link_f1 = multiset_f1(&links(&golden_n), &links(&produced_n));
     let g_cells = table_cells(&golden_n);
     let p_cells = table_cells(&produced_n);
-    let table_f1 = if g_cells.is_empty() && p_cells.is_empty() {
-        None
-    } else {
-        Some(multiset_f1(&g_cells, &p_cells))
-    };
-    let mut weighted = 0.50 * token_edit + 0.20 * heading_f1 + 0.20 * link_f1;
-    let mut weight_sum = 0.90;
-    if let Some(t) = table_f1 {
-        weighted += 0.10 * t;
-        weight_sum += 0.10;
+    let table_f1 = multiset_f1(&g_cells, &p_cells);
+    // Renormalise over present components only.
+    let mut weighted = 0.50 * token_edit;
+    let mut weight_sum = 0.50;
+    for (weight, component) in [(0.20, heading_f1), (0.20, link_f1), (0.10, table_f1)] {
+        if let Some(v) = component {
+            weighted += weight * v;
+            weight_sum += weight;
+        }
     }
     let composite = weighted / weight_sum;
+    // Occurrence-counted leakage: every marker occurrence contributes
+    // its token count, so repeating leaked boilerplate monotonically
+    // increases leakage (QA P1 fix; presence-counting dropped ×3
+    // repeats from 0.071 to 0.024).
     let leaked: usize = boilerplate_markers
         .iter()
-        .filter(|m| produced_n.contains(m.as_str()))
-        .map(|m| m.split_whitespace().count())
+        .map(|m| produced_n.match_indices(m.as_str()).count() * m.split_whitespace().count())
         .sum();
     let boilerplate_leakage = if p_tokens.is_empty() {
         0.0
@@ -272,13 +285,52 @@ mod tests {
     }
 
     #[test]
+    fn leakage_is_monotonic_under_repetition() {
+        // QA P1: presence-counting dropped leakage 0.071 -> 0.024 when
+        // the leaked paragraph repeated x3. Occurrence-counting must
+        // strictly increase.
+        let markers = ["Copyright boilerplate".to_string()];
+        let once = format!("{GOLDEN}\nCopyright boilerplate line here.\n");
+        let thrice = format!(
+            "{GOLDEN}\nCopyright boilerplate line here.\nCopyright boilerplate line here.\nCopyright boilerplate line here.\n"
+        );
+        let s1 = score_page(GOLDEN, &once, &markers, None);
+        let s3 = score_page(GOLDEN, &thrice, &markers, None);
+        assert!(
+            s3.boilerplate_leakage > s1.boilerplate_leakage,
+            "leakage must be monotonic: x1={} x3={}",
+            s1.boilerplate_leakage,
+            s3.boilerplate_leakage
+        );
+    }
+
+    #[test]
+    fn empty_produced_scores_zero_not_midrange() {
+        // QA P1: both-empty heading/link components used to score 1.0
+        // and inflate a wholly empty extraction to 0.444.
+        let s = score_page(
+            "Just a paragraph with no headings or links.\n",
+            "",
+            &[],
+            None,
+        );
+        assert!(s.heading_f1.is_none(), "heading={:?}", s.heading_f1);
+        assert!(s.link_f1.is_none(), "link={:?}", s.link_f1);
+        assert_eq!(s.composite, 0.0, "composite={}", s.composite);
+    }
+
+    #[test]
     fn heading_level_flip_hurts_heading_f1() {
         let produced = GOLDEN.replace("## Section", "### Section");
         let s = score_page(GOLDEN, &produced, &[], None);
-        assert!(s.heading_f1 < 1.0, "heading_f1={}", s.heading_f1);
         assert!(
-            (s.heading_f1 - 0.5).abs() < 1e-9,
-            "heading_f1={}",
+            s.heading_f1.is_some_and(|f| f < 1.0),
+            "heading_f1={:?}",
+            s.heading_f1
+        );
+        assert!(
+            s.heading_f1.is_some_and(|f| (f - 0.5).abs() < 1e-9),
+            "heading_f1={:?}",
             s.heading_f1
         );
     }
@@ -300,7 +352,7 @@ mod tests {
     fn link_target_corruption_hurts_link_f1() {
         let produced = GOLDEN.replace("https://x.test/a", "https://x.test/other");
         let s = score_page(GOLDEN, &produced, &[], None);
-        assert_eq!(s.link_f1, 0.0, "link_f1={}", s.link_f1);
+        assert_eq!(s.link_f1, Some(0.0), "link_f1={:?}", s.link_f1);
     }
 
     #[test]

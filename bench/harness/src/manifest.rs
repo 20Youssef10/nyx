@@ -60,7 +60,10 @@ pub struct LedgerFile {
     pub entries: Vec<LedgerEntry>,
 }
 
-/// One rights-ledger entry.
+/// One rights-ledger entry. All §2.4 fields are required keys in the
+/// JSON (serde rejects a missing key at load); `captured_at` may be
+/// JSON `null` for authored/synthetic artefacts but the key must be
+/// present. Non-blank values are validated in [`validate`].
 #[derive(Debug, Clone, Deserialize)]
 pub struct LedgerEntry {
     /// Entry id referenced by manifest pages.
@@ -68,13 +71,24 @@ pub struct LedgerEntry {
     /// Artefact path (`bench/corpora/…` or corpora-relative).
     pub artefact: String,
     /// `hand-authored|synthetic-generated|…`.
-    #[serde(default)]
     pub source_type: String,
+    /// Origin description.
+    pub origin: String,
+    /// Licence (never inferred from robots status).
+    pub licence: String,
+    /// Permission basis.
+    pub permission_basis: String,
+    /// Capture date, or `null` for authored/generated artefacts.
+    pub captured_at: Option<serde_json::Value>,
+    /// Robots status recorded at capture.
+    pub robots_status_at_capture: String,
     /// `allowed|hash-only|internal-only`.
     pub redistribution: String,
     /// sha256 hex of artefact bytes, when bytes are committed.
     #[serde(default)]
     pub sha256: Option<String>,
+    /// Takedown path.
+    pub takedown: String,
 }
 
 /// sha256 hex of `bytes`.
@@ -114,6 +128,27 @@ pub fn validate(
     ledger: &LedgerFile,
 ) -> Result<(), Vec<String>> {
     let mut errors: Vec<String> = Vec::new();
+    // Required-field presence (testing §3.1.4): licence, permission
+    // basis, origin, robots status and takedown must be non-blank on
+    // every entry — a missing key already fails deserialisation, an
+    // empty value fails here.
+    for entry in &ledger.entries {
+        for (field, value) in [
+            ("source_type", &entry.source_type),
+            ("origin", &entry.origin),
+            ("licence", &entry.licence),
+            ("permission_basis", &entry.permission_basis),
+            ("robots_status_at_capture", &entry.robots_status_at_capture),
+            ("takedown", &entry.takedown),
+        ] {
+            if value.trim().is_empty() {
+                errors.push(format!(
+                    "ledger {}: required field {field} is empty",
+                    entry.id
+                ));
+            }
+        }
+    }
     // Every ledger entry with a committed-bytes hash must match its file
     // (covers golden artefacts, which no page references directly).
     for entry in &ledger.entries {

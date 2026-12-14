@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use serde::Deserialize;
 
-use crate::manifest::{load_ledger, load_manifest, sha256_hex, validate};
+use crate::manifest::{load_ledger, sha256_hex, validate};
 use crate::results::{run_id, taxonomy_counts, write_run, Gate, PageResult, RunRecord};
 use crate::score::{score_page, SCORER_VERSION};
 use crate::taxonomy::Taxonomy;
@@ -27,9 +27,12 @@ pub struct Baselines {
     /// Overall scored mean; `None` = report-only (no gate yet).
     #[serde(default)]
     pub overall_mean: Option<f64>,
-    /// Per-class means (informational in v0).
+    /// Per-class scored means (compared per class, QA P1).
     #[serde(default)]
     pub per_class: BTreeMap<String, f64>,
+    /// Held-out subset mean (compared with the same bands).
+    #[serde(default)]
+    pub held_out_mean: Option<f64>,
 }
 
 fn git_sha() -> String {
@@ -205,7 +208,28 @@ pub fn run_fidelity(
         scored_values.iter().filter(|v| **v >= 0.90).count() as f64 / scored_values.len() as f64
     };
 
-    let (gate, failed) = regression_gate(baselines.as_ref(), overall);
+    let (mut gates, failed) = regression_gates(
+        baselines.as_ref(),
+        overall,
+        &per_class_mean,
+        mean(&held_out_values),
+    );
+    // Boilerplate-leakage gate row (QA P1 / plan §3.2): warning-tier,
+    // per-class leakage is listed in methodology via per-page rows.
+    let (pages_with_leakage, max_leakage) = leakage_summary(&pages);
+    gates.push(Gate {
+        criterion: "boilerplate-leakage".to_string(),
+        suite: "fidelity-replay".to_string(),
+        threshold: "0 scored pages with leakage > 0".to_string(),
+        observed: format!("{pages_with_leakage} pages leaked, max {max_leakage:.4}"),
+        tier: "warning".to_string(),
+        verdict: if pages_with_leakage > 0 {
+            "warn"
+        } else {
+            "pass"
+        }
+        .to_string(),
+    });
     let record = RunRecord {
         schema: "nyxbench-result-v1",
         run_id: run_id("fidelity-replay", started),
@@ -222,9 +246,11 @@ pub fn run_fidelity(
             "held_out_mean": mean(&held_out_values),
             "tuning_mean": mean(&tuning_values),
             "pct_at_or_above_0_90": pct_ge_090,
+            "pages_with_leakage": pages_with_leakage,
+            "max_boilerplate_leakage": max_leakage,
         }),
         failure_taxonomy: taxonomy_counts(&pages),
-        gates: vec![gate],
+        gates,
         fairness_notes: vec![
             "Replay reads committed bytes from disk (no server in the loop); goldens are intent-authored references, never engine snapshots.".to_string(),
             "Synthetic/hand-authored corpus only: no external-validity claim to the public web.".to_string(),
@@ -239,37 +265,150 @@ pub fn run_fidelity(
     Ok(if failed { 1 } else { 0 })
 }
 
-fn regression_gate(baselines: Option<&Baselines>, overall: Option<f64>) -> (Gate, bool) {
-    let observed = overall
-        .map(|v| format!("{v:.4}"))
-        .unwrap_or_else(|| "no scored pages".to_string());
-    match baselines.and_then(|b| b.overall_mean) {
-        Some(baseline) => {
-            let pass = overall.is_some_and(|mean_now| mean_now >= baseline);
-            (
-                Gate {
-                    criterion: "regression".to_string(),
-                    suite: "fidelity-replay".to_string(),
-                    threshold: format!("mean >= baseline {baseline:.4}"),
-                    observed,
-                    tier: "blocking".to_string(),
-                    verdict: if pass { "pass" } else { "fail" }.to_string(),
-                },
-                !pass,
-            )
+/// (scored pages with leakage > 0, max leakage) over page results.
+fn leakage_summary(pages: &[PageResult]) -> (usize, f64) {
+    let mut count = 0usize;
+    let mut max = 0.0f64;
+    for page in pages {
+        if let Some(score) = &page.score {
+            if score.boilerplate_leakage > 0.0 {
+                count += 1;
+                max = max.max(score.boilerplate_leakage);
+            }
         }
+    }
+    (count, max)
+}
+
+/// One banded comparison row: drop ≤ 0 passes, drop ≤ `warn_drop`
+/// warns, drop ≤ `block_drop` warns (sign-off band), beyond blocks
+/// (plan §3.1: >0.02 warn, >0.05 block for overall/held-out).
+/// Returns the gate row and whether it blocks.
+fn band_gate(
+    criterion: &str,
+    baseline: f64,
+    now: Option<f64>,
+    warn_drop: f64,
+    block_drop: f64,
+    blocking_tier: bool,
+) -> (Gate, bool) {
+    let observed = now
+        .map(|v| format!("{v:.4}"))
+        .unwrap_or_else(|| "no current value".to_string());
+    let threshold = format!(
+        "drop <= {warn_drop:.2} pass, <= {block_drop:.2} warn, > {block_drop:.2} block (baseline {baseline:.4})"
+    );
+    match now {
         None => (
             Gate {
-                criterion: "regression".to_string(),
+                criterion: criterion.to_string(),
                 suite: "fidelity-replay".to_string(),
-                threshold: "report-only (no committed baseline yet)".to_string(),
+                threshold,
                 observed,
                 tier: "warning".to_string(),
                 verdict: "warn".to_string(),
             },
             false,
         ),
+        Some(value) => {
+            let drop = baseline - value;
+            let (verdict, tier, blocks) = if drop <= warn_drop {
+                (
+                    "pass",
+                    if blocking_tier { "blocking" } else { "warning" },
+                    false,
+                )
+            } else if drop <= block_drop {
+                ("warn", "warning", false)
+            } else {
+                ("fail", "blocking", true)
+            };
+            (
+                Gate {
+                    criterion: criterion.to_string(),
+                    suite: "fidelity-replay".to_string(),
+                    threshold,
+                    observed,
+                    tier: tier.to_string(),
+                    verdict: verdict.to_string(),
+                },
+                blocks,
+            )
+        }
     }
+}
+
+/// Regression gates vs committed baselines (QA P1 bands): overall and
+/// held-out means banded at 0.02/0.05 (blocking tier), per-class means
+/// banded at warn-on-any-drop / block > 0.10 (warning tier unless
+/// blocking). No baseline at all → single report-only warn row.
+/// Returns (rows, any_blocking_failed).
+fn regression_gates(
+    baselines: Option<&Baselines>,
+    overall: Option<f64>,
+    per_class_mean: &BTreeMap<String, f64>,
+    held_out_mean: Option<f64>,
+) -> (Vec<Gate>, bool) {
+    let mut gates = Vec::new();
+    let mut blocked = false;
+    let Some(baselines) = baselines else {
+        gates.push(Gate {
+            criterion: "regression".to_string(),
+            suite: "fidelity-replay".to_string(),
+            threshold: "report-only (no committed baseline yet)".to_string(),
+            observed: overall
+                .map(|v| format!("{v:.4}"))
+                .unwrap_or_else(|| "no scored pages".to_string()),
+            tier: "warning".to_string(),
+            verdict: "warn".to_string(),
+        });
+        return (gates, blocked);
+    };
+    if let Some(baseline) = baselines.overall_mean {
+        // Plan §3.1 bands: any drop warns (sign-off beyond 0.02),
+        // drop > 0.05 blocks.
+        let (gate, blocks) = band_gate("regression", baseline, overall, 0.0, 0.05, true);
+        blocked |= blocks;
+        gates.push(gate);
+    }
+    if let Some(baseline) = baselines.held_out_mean {
+        let (gate, blocks) = band_gate(
+            "regression-held-out",
+            baseline,
+            held_out_mean,
+            0.0,
+            0.05,
+            true,
+        );
+        blocked |= blocks;
+        gates.push(gate);
+    }
+    for (class, baseline) in &baselines.per_class {
+        let now = per_class_mean.get(class).copied();
+        let (gate, blocks) = band_gate(
+            &format!("regression-class:{class}"),
+            *baseline,
+            now,
+            0.0,
+            0.10,
+            false,
+        );
+        blocked |= blocks;
+        gates.push(gate);
+    }
+    if gates.is_empty() {
+        gates.push(Gate {
+            criterion: "regression".to_string(),
+            suite: "fidelity-replay".to_string(),
+            threshold: "report-only (baseline file has no means yet)".to_string(),
+            observed: overall
+                .map(|v| format!("{v:.4}"))
+                .unwrap_or_else(|| "no scored pages".to_string()),
+            tier: "warning".to_string(),
+            verdict: "warn".to_string(),
+        });
+    }
+    (gates, blocked)
 }
 
 /// CLI scrape-smoke suite: drives the real `nyx scrape --json`
