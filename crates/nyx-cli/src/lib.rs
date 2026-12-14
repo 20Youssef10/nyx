@@ -437,11 +437,15 @@ pub fn find_on_path(names: &[&str], path_var: Option<&std::ffi::OsStr>) -> Vec<S
     let mut found = Vec::new();
     for name in names {
         for dir in std::env::split_paths(path_var) {
-            let mut candidates = vec![dir.join(name)];
+            let plain = dir.join(name);
             #[cfg(windows)]
-            candidates.push(dir.join(format!("{name}.exe")));
-            if let Some(hit) = candidates.iter().find(|p| p.is_file()) {
-                found.push(hit.display().to_string());
+            let plain = if plain.is_file() {
+                plain
+            } else {
+                dir.join(format!("{name}.exe"))
+            };
+            if plain.is_file() {
+                found.push(plain.display().to_string());
                 break;
             }
         }
