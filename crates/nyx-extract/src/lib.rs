@@ -1541,8 +1541,12 @@ mod tests {
         assert_eq!(record.validation, "coerced");
         assert_eq!(record.provenance.strategy, "css");
         assert_eq!(record.provenance.confidence, 1.0);
-        // First matched field alphabetically (price) names provenance.
-        assert_eq!(record.provenance.selector.as_deref(), Some(".price"));
+        // First matched field in schema order (title declared first)
+        // names provenance.
+        assert_eq!(
+            record.provenance.selector.as_deref(),
+            Some("div.product h1")
+        );
     }
 
     #[test]
