@@ -1327,7 +1327,7 @@ impl ChromiumCdpRuntime {
         if let Some(page) = self.page.take() {
             let _ = page.close().await;
         }
-        if let Some(browser) = self.browser.take() {
+        if let Some(mut browser) = self.browser.take() {
             browser
                 .close()
                 .await
@@ -2688,8 +2688,7 @@ mod tests {
         {
             let dir = std::env::temp_dir().join(format!("nyx-profile-leg-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
-            let make_cfg = |dir: &PathBuf| nyx_render_cfg(exe.clone(), no_sandbox, dir, good_port);
-            let mut rt_p1 = make_cfg(&dir).await;
+            let mut rt_p1 = nyx_render_cfg(exe.clone(), no_sandbox, &dir, good_port).await;
             rt_p1.navigate(&base).await.unwrap();
             let p1 = rt_p1.page.clone().expect("profile page");
             let _ = eval_string(
@@ -2700,7 +2699,7 @@ mod tests {
             drop(p1);
             rt_p1.close().await.unwrap();
             drop(rt_p1);
-            let mut rt_p2 = make_cfg(&dir).await;
+            let mut rt_p2 = nyx_render_cfg(exe.clone(), no_sandbox, &dir, good_port).await;
             rt_p2.navigate(&base).await.unwrap();
             let p2 = rt_p2.page.clone().expect("profile page 2");
             let stored = eval_string(&p2, "localStorage.getItem('nyx-profile')").await;
