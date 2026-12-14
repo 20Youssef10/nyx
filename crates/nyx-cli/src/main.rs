@@ -68,9 +68,12 @@ enum Command {
         /// Maximum link depth (seeds are depth 0).
         #[arg(long)]
         depth: Option<u32>,
-        /// Dataset name to record pages under (accepted; not yet wired).
+        /// Dataset name to record pages under (defaults to the job id).
         #[arg(long)]
         dataset: Option<String>,
+        /// Concurrent crawl workers (default 4).
+        #[arg(long)]
+        workers: Option<u32>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -393,20 +396,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_pages,
             depth,
             dataset,
+            workers,
             json,
         }) => {
             let cfg = nyx_cli::CrawlConfig {
                 max_pages: max_pages.map(|n| n as usize).unwrap_or(100),
                 max_depth: depth.map(|n| n as usize).unwrap_or(3),
+                workers: workers.map(|n| n as usize).unwrap_or(4),
+                dataset: dataset.clone(),
                 ..nyx_cli::CrawlConfig::default()
             };
-            if let Some(ds) = &dataset {
-                eprintln!(
-                    "note: --dataset {ds} is not wired in the v0 crawl; pages persist in the store"
-                );
-            }
             let db_path = nyx_cli::default_db_path();
             let job_id = format!("cli-crawl-{}-{}", nyx_store::now_unix(), std::process::id());
+            let dataset_name = cfg.dataset.clone().unwrap_or_else(|| job_id.clone());
             match nyx_cli::crawl_seeds(&db_path, &job_id, &seeds, &cfg).await {
                 Ok(stats) => {
                     if json {
@@ -417,15 +419,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "pages_done": stats.pages_done,
                                 "pages_failed": stats.pages_failed,
                                 "urls_enqueued": stats.urls_enqueued,
+                                "dataset": dataset_name,
+                                "dataset_items": stats.dataset_items,
                                 "db_path": db_path.display().to_string(),
                             })
                         );
                     } else {
                         println!(
-                            "crawl {job_id}: {} pages done, {} failed, {} urls enqueued (store: {})",
+                            "crawl {job_id}: {} pages done, {} failed, {} urls enqueued, {} dataset items in {dataset_name} (store: {})",
                             stats.pages_done,
                             stats.pages_failed,
                             stats.urls_enqueued,
+                            stats.dataset_items,
                             db_path.display()
                         );
                     }
