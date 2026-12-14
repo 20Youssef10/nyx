@@ -115,8 +115,8 @@ S4 (render settle thresholds) and S5 (memory profile → NFR-5 target) run
   with QA P0/P1 fixes, fixture server v1, 14-scored-page corpus +
   ledger, nightly fidelity-replay + scrape-smoke, committed baselines)
   and the render-path **Gate A filtering proxy** (resolve-once +
-  pinned-IP enforcement for all browser egress, dynamic navigate
-  capability, audit callback; Fetch interception removed as
+  pinned-IP enforcement for all TCP/HTTP(S) browser egress, dynamic
+  navigate capability, audit callback; Fetch interception removed as
   superseded), proven on pinned Chrome-for-Testing 159.0.8154.59 in
   the `s3-spike` workflow
   [49281713186](https://github.com/20Youssef10/nyx/actions/runs/49281713186)
@@ -124,3 +124,18 @@ S4 (render settle thresholds) and S5 (memory profile → NFR-5 target) run
   worker/WebSocket probes). Security verdict + Gate A/B lists recorded
   in `spike-s3-inventory.md`; Gate B (M-E…M-I) remains before Phase 1
   exit. Phase 1 exit is **not** declared.
+- 14 Dec 2026: **Closeout sign-offs** — security Gate A closeout
+  (`reviews/security-gatea-closeout.md`): Gate A closed enough;
+  `navigate=true` acceptable behind the `nyx-render` library boundary
+  (no production callers), with exactly six wiring blockers before
+  CLI/server/MCP use (§6 of that report: audit persistence, per-
+  navigation grants, robots+contexts, deadlines+accounting, coverage
+  probes incl. hostname-DNS and counting-UDP, config gating +
+  sandbox-on cell). QA closeout (`reviews/qa-closeout-review.md`):
+  bench slice signed as honest partial nightly and spike evidence
+  signed as documented, residuals recorded. Residual fixes landed:
+  loopback-only proxy bind, mandatory audit incl. navigate-refusal
+  events, WebRTC switches (effectiveness unproven, documented),
+  strengthened spike assertions (run
+  [49292002887](https://github.com/20Youssef10/nyx/actions/runs/49292002887)
+  green). Phase 1 exit is **not** declared.
