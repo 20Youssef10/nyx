@@ -376,7 +376,22 @@ async fn parallel_resume_completes_exactly_once() {
     let s2 = run_crawl(&store, "jobr", &seeds, &cfg2, "driver-a")
         .await
         .unwrap();
-    assert_eq!(s1.pages_done + s2.pages_done, GRAPH_PAGES + 1);
+    let dbg_counts = store.frontier_counts("jobr").await.unwrap();
+    let dbg_hits: i64 = (0..GRAPH_PAGES)
+        .map(|i| hit(&hits, &format!("/p/{i}")))
+        .sum();
+    assert_eq!(
+        s1.pages_done + s2.pages_done,
+        GRAPH_PAGES + 1,
+        "s1={} s2={} counts_done={} queued={} fetching={} failed={} graph_hits={}",
+        s1.pages_done,
+        s2.pages_done,
+        dbg_counts.done,
+        dbg_counts.queued,
+        dbg_counts.fetching,
+        dbg_counts.failed,
+        dbg_hits
+    );
     assert_eq!(hit(&hits, "/"), 1);
     for i in 0..GRAPH_PAGES {
         assert_eq!(
