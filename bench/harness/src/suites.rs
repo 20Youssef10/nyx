@@ -35,7 +35,7 @@ pub struct Baselines {
     pub held_out_mean: Option<f64>,
 }
 
-fn git_sha() -> String {
+pub(crate) fn git_sha() -> String {
     std::env::var("NYX_GIT_SHA").unwrap_or_else(|_| "unknown".to_string())
 }
 
@@ -49,7 +49,7 @@ fn mean(values: &[f64]) -> Option<f64> {
 
 /// Load manifest + ledger and validate the corpus on disk.
 /// `Err` means the run is invalid (exit 3), never an engine verdict.
-fn load_validated(
+pub(crate) fn load_validated(
     manifest_path: &Path,
     ledger_path: Option<&Path>,
 ) -> Result<(crate::manifest::Manifest, PathBuf, String), String> {
@@ -238,6 +238,7 @@ pub fn run_fidelity(
         duration_secs: suite_started.elapsed().as_secs_f64(),
         git_sha: git_sha(),
         scorer: SCORER_VERSION,
+        host: crate::results::host_info(),
         corpus_manifest_sha256: Some(manifest_sha),
         aggregates: serde_json::json!({
             "pages_scored": scored_values.len(),
@@ -470,6 +471,7 @@ pub fn run_scrape_smoke(
         duration_secs: suite_started.elapsed().as_secs_f64(),
         git_sha: git_sha(),
         scorer: SCORER_VERSION,
+        host: crate::results::host_info(),
         corpus_manifest_sha256: Some(manifest_sha),
         aggregates: serde_json::json!({
             "pages_attempted": targets.len(),

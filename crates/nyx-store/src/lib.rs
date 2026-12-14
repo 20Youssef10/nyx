@@ -986,6 +986,25 @@ impl Store {
             .collect())
     }
 
+    /// Failed page URLs for a job with their `error_kind`, ordered by
+    /// URL (bench per-page taxonomy rows need url+kind pairs).
+    pub async fn sorted_failed_page_urls(
+        &self,
+        job_id: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT url, error_kind FROM pages \
+             WHERE job_id = ?1 AND error_kind IS NOT NULL ORDER BY url ASC",
+        )
+        .bind(job_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| (r.get::<String, _>("url"), r.get::<String, _>("error_kind")))
+            .collect())
+    }
+
     /// Append a durable `job_events` row (per-job monotonic `seq`).
     pub async fn record_event(
         &self,

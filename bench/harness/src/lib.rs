@@ -6,6 +6,7 @@
 //! `scrape-smoke` suites. Throughput/crawl/soak/competitor suites are
 //! later slices (§4.4 of the plan) and deliberately absent.
 
+pub mod bench_suites;
 pub mod manifest;
 pub mod results;
 pub mod score;

@@ -71,6 +71,22 @@ impl Taxonomy {
         }
     }
 
+    /// Map a store `pages.error_kind` / driver failure kind
+    /// (`timeout`, `transport`, `http_503`, …) to the taxonomy.
+    pub fn from_error_kind(kind: &str) -> Self {
+        match kind {
+            "timeout" => Taxonomy::Timeout,
+            "transport" | "network" => Taxonomy::Network,
+            "ssrf_blocked" => Taxonomy::SsrfBlocked,
+            "robots_disallowed" | "robots_block" => Taxonomy::RobotsBlock,
+            "too_large" => Taxonomy::TooLarge,
+            "too_many_redirects" => Taxonomy::TooManyRedirects,
+            "invalid_url" => Taxonomy::InvalidUrl,
+            _ if kind.starts_with("http_") => Taxonomy::HttpError,
+            _ => Taxonomy::HttpError,
+        }
+    }
+
     /// Map an api-spec §8 code (as printed by the CLI in `[code]`
     /// brackets on failure) to the taxonomy.
     pub fn from_scrape_code(code: &str) -> Self {

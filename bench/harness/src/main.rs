@@ -36,6 +36,110 @@ enum Cmd {
         #[arg(long)]
         exclude_held_out: bool,
     },
+    /// 100k crawl completion (+ optional kill-at restart) via the real
+    /// `nyx crawl` CLI subprocess against the generated fixture.
+    Crawl100k {
+        /// Generated-corpus page count (default 100000).
+        #[arg(long, default_value_t = 100_000)]
+        pages: usize,
+        /// Generated-corpus host count (path-segment hosts, default 20).
+        #[arg(long, default_value_t = 20)]
+        hosts: usize,
+        /// SIGKILL the crawl child after this many dataset items, then
+        /// restart identically (kill-9 resume proof).
+        #[arg(long = "kill-at")]
+        kill_at: Option<usize>,
+        /// Path to the built `nyx` binary (default: ./target/release/nyx).
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// Path to bench/fixture-server/server.py.
+        #[arg(long = "server-py", default_value = "bench/fixture-server/server.py")]
+        server_py: PathBuf,
+        /// Committed fixture100k.expected.json to validate the set hash against.
+        #[arg(long)]
+        expected: Option<PathBuf>,
+        /// Concurrent crawl workers (default 8).
+        #[arg(long, default_value_t = 8)]
+        workers: usize,
+        /// Overall completion deadline in seconds (0 = none; CI job
+        /// timeout still bounds the run).
+        #[arg(long = "timeout-secs", default_value_t = 0)]
+        timeout_secs: u64,
+        /// Run output directory.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// In-process crawl throughput probe (duration-bounded window,
+    /// median of reps) over the generated fixture.
+    Throughput {
+        /// Measured window per rep in seconds (default 60 nightly probe).
+        #[arg(long = "duration-secs", default_value_t = 60)]
+        duration_secs: u64,
+        /// Discarded warmup window per rep in seconds (default 0;
+        /// nightly workflow passes 30 per plan §3.3).
+        #[arg(long = "warmup-secs", default_value_t = 0)]
+        warmup_secs: u64,
+        /// Repetitions, each on a fresh temp store (exit: 3 for median-of-3).
+        #[arg(long, default_value_t = 1)]
+        reps: usize,
+        /// Generated-corpus page count (default 100000).
+        #[arg(long, default_value_t = 100_000)]
+        pages: usize,
+        /// Generated-corpus host count (default 20).
+        #[arg(long, default_value_t = 20)]
+        hosts: usize,
+        /// Concurrent crawl workers (default 8).
+        #[arg(long, default_value_t = 8)]
+        workers: usize,
+        /// Exit mode: median below 40 pps is a blocking failure
+        /// (default is the warning-tier nightly probe).
+        #[arg(long = "exit-mode")]
+        exit_mode: bool,
+        /// Path to bench/fixture-server/server.py.
+        #[arg(long = "server-py", default_value = "bench/fixture-server/server.py")]
+        server_py: PathBuf,
+        /// Run output directory.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Repeated crawl-lite soak with RSS sampling (dispatch-only;
+    /// leak verdict per published SOAK_* constants).
+    Soak {
+        /// Total duration in seconds (default 3600).
+        #[arg(long = "duration-secs", default_value_t = 3600)]
+        duration_secs: u64,
+        /// Generated-corpus page count (default 2000).
+        #[arg(long, default_value_t = 2_000)]
+        pages: usize,
+        /// Generated-corpus host count (default 20).
+        #[arg(long, default_value_t = 20)]
+        hosts: usize,
+        /// Path to bench/fixture-server/server.py.
+        #[arg(long = "server-py", default_value = "bench/fixture-server/server.py")]
+        server_py: PathBuf,
+        /// Run output directory.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Paired Nyx-vs-competitor comparison over a competitor JSONL
+    /// (`{url, markdown, error}` per line) with the shared scorer.
+    Compete {
+        /// Competitor JSONL produced by bench/competitors/crawl4ai_run.py.
+        #[arg(long = "competitor-jsonl")]
+        competitor_jsonl: PathBuf,
+        /// Path to bench/corpora/manifest.json.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Rights-ledger path (default: sibling of the manifest).
+        #[arg(long)]
+        ledger: Option<PathBuf>,
+        /// Fixture server base URL (e.g. http://127.0.0.1:PORT).
+        #[arg(long)]
+        base: String,
+        /// Run output directory.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// CLI scrape smoke against a running fixture server.
     ScrapeSmoke {
         /// Fixture server base URL (e.g. http://127.0.0.1:PORT).
@@ -56,7 +160,8 @@ enum Cmd {
     },
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let cli = Cli::parse();
     let result: Result<i32, String> = match cli.cmd {
         Cmd::Fidelity {
@@ -81,6 +186,87 @@ fn main() -> ExitCode {
         } => {
             let binary = binary.unwrap_or_else(|| PathBuf::from("target/release/nyx"));
             nyx_bench::suites::run_scrape_smoke(&base, &manifest, ledger.as_deref(), &binary, &out)
+        }
+        Cmd::Crawl100k {
+            pages,
+            hosts,
+            kill_at,
+            binary,
+            server_py,
+            expected,
+            workers,
+            timeout_secs,
+            out,
+        } => {
+            let binary = binary.unwrap_or_else(|| PathBuf::from("target/release/nyx"));
+            nyx_bench::bench_suites::run_crawl100k(&nyx_bench::bench_suites::Crawl100kParams {
+                pages,
+                hosts,
+                kill_at,
+                binary,
+                server_py,
+                expected,
+                out,
+                workers,
+                timeout_secs,
+            })
+            .await
+        }
+        Cmd::Throughput {
+            duration_secs,
+            warmup_secs,
+            reps,
+            pages,
+            hosts,
+            workers,
+            exit_mode,
+            server_py,
+            out,
+        } => {
+            nyx_bench::bench_suites::run_throughput(&nyx_bench::bench_suites::ThroughputParams {
+                duration_secs,
+                warmup_secs,
+                reps,
+                pages,
+                hosts,
+                workers,
+                exit_mode,
+                server_py,
+                out,
+            })
+            .await
+        }
+        Cmd::Soak {
+            duration_secs,
+            pages,
+            hosts,
+            server_py,
+            out,
+        } => {
+            nyx_bench::bench_suites::run_soak(&nyx_bench::bench_suites::SoakParams {
+                duration_secs,
+                pages,
+                hosts,
+                server_py,
+                out,
+            })
+            .await
+        }
+        Cmd::Compete {
+            competitor_jsonl,
+            manifest,
+            ledger,
+            base,
+            out,
+        } => {
+            nyx_bench::bench_suites::run_compete(&nyx_bench::bench_suites::CompeteParams {
+                competitor_jsonl,
+                manifest,
+                ledger,
+                base,
+                out,
+            })
+            .await
         }
     };
     match result {
