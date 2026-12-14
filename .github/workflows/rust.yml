@@ -107,16 +107,50 @@ jobs:
 
   # Weekly/dispatch platform cells (macOS 10x, Windows 2x minutes):
   # Phase 1 exit evidence, deliberately not a per-push merge gate.
+  # Labels are explicit cells (Batch C1): every leg builds, runs the
+  # workspace tests, then proves the shipped binary on an executed
+  # scrape-smoke against the fixture server. Runner labels verified
+  # against GitHub's hosted-runners reference on 2026-12-14:
+  # ubuntu-24.04-arm = Linux arm64; macos-latest = macOS arm64 (M1);
+  # macos-15-intel = macOS Intel x86_64 (still offered, executed here
+  # rather than build-only); windows-latest = Windows x64.
   test-platform:
-    name: test-platform (${{ matrix.os }})
+    name: test-platform (${{ matrix.label }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+          - label: macos-arm64
+            os: macos-latest
+          - label: macos-x86_64
+            os: macos-15-intel
+          - label: windows-x86_64
+            os: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      # First step after checkout: the clean-machine clock for the
+      # Phase 1 criterion-4 "<5 min checkout→scrape" evidence (queue
+      # time before checkout is excluded by definition here).
+      - name: Record checkout-end timestamp
+        shell: bash
+        run: |
+          ts=$(date +%s)
+          echo "NYX_CHECKOUT_EPOCH=$ts" >> "$GITHUB_ENV"
+          {
+            echo "### platform cell ${{ matrix.label }} (${{ matrix.os }})"
+            echo "- checkout-end epoch: $ts"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Workspace tests
         shell: bash
@@ -127,6 +161,172 @@ jobs:
             echo "::warning::Cargo.lock not committed yet - resolving fresh."
             cargo test --workspace
           fi
+
+      - name: Build nyx (debug, locked)
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo build --locked -p nyx-cli
+          else
+            echo "::warning::Cargo.lock not committed yet - resolving fresh."
+            cargo build -p nyx-cli
+          fi
+
+      - name: Scrape smoke (executed binary vs fixture server)
+        shell: bash
+        run: |
+          set -u
+          if [ -f target/debug/nyx.exe ]; then BIN=./target/debug/nyx.exe; else BIN=./target/debug/nyx; fi
+          PY=""
+          for c in python3 python py; do
+            if command -v "$c" >/dev/null 2>&1 && "$c" --version >/dev/null 2>&1; then PY="$c"; break; fi
+          done
+          if [ -z "$PY" ]; then
+            echo "::error::no working python interpreter found for fixture server"
+            exit 1
+          fi
+          "$PY" bench/fixture-server/server.py > /tmp/fixture.out 2> /tmp/fixture.err &
+          echo $! > /tmp/fixture.pid
+          port=""
+          deadline=$((SECONDS + 30))
+          while [ -z "$port" ] && [ "$SECONDS" -lt "$deadline" ]; do
+            port=$(sed -n 's/.*NYX_FIXTURE_PORT=\([0-9]*\).*/\1/p' /tmp/fixture.out 2>/dev/null | head -n 1)
+            [ -z "$port" ] && sleep 0.5
+          done
+          if [ -z "$port" ]; then
+            echo "::error::fixture server did not publish NYX_FIXTURE_PORT within 30s"
+            cat /tmp/fixture.err || true
+            exit 1
+          fi
+          healthy=""
+          deadline=$((SECONDS + 30))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            if curl -fsS "http://127.0.0.1:$port/__healthz" > /dev/null 2>&1; then
+              healthy=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ -z "$healthy" ]; then
+            echo "::error::fixture /__healthz never became healthy within 30s"
+            cat /tmp/fixture.err || true
+            exit 1
+          fi
+          t0=$(date +%s)
+          set +e
+          "$BIN" scrape "http://127.0.0.1:$port/" --json \
+            --allow-private-host 127.0.0.1 \
+            --allow-private-reason ci-platform-smoke > /tmp/scrape.json 2> /tmp/scrape.err
+          rc=$?
+          set -e
+          t1=$(date +%s)
+          echo "NYX_SCRAPE_END_EPOCH=$t1" >> "$GITHUB_ENV"
+          echo "NYX_SCRAPE_SECS=$((t1 - t0))" >> "$GITHUB_ENV"
+          kill "$(cat /tmp/fixture.pid)" 2>/dev/null || true
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::nyx scrape exited $rc"
+            cat /tmp/scrape.err || true
+            exit 1
+          fi
+          if ! grep -q '"status": *200' /tmp/scrape.json; then
+            echo "::error::scrape JSON missing status 200"
+            head -c 2000 /tmp/scrape.json || true
+            exit 1
+          fi
+          if ! grep -q "Nyx Fixture Home" /tmp/scrape.json; then
+            echo "::error::scrape JSON missing fixture marker 'Nyx Fixture Home'"
+            head -c 2000 /tmp/scrape.json || true
+            exit 1
+          fi
+          echo "scrape-smoke ok (${{ matrix.label }}): marker + status 200 in $((t1 - t0))s"
+
+      - name: Platform cell summary (checkout→scrape evidence)
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "- cell: ${{ matrix.label }} on ${{ matrix.os }}"
+            if [ -n "${NYX_SCRAPE_END_EPOCH:-}" ] && [ -n "${NYX_CHECKOUT_EPOCH:-}" ]; then
+              echo "- checkout→scrape wall time: $((NYX_SCRAPE_END_EPOCH - NYX_CHECKOUT_EPOCH))s (criterion-4 clean-machine clock starts at first step after checkout)"
+              echo "- scrape step duration: ${NYX_SCRAPE_SECS:-?}s"
+            else
+              echo "- checkout→scrape wall time: n/a (cell failed before scrape completed; see job log)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # WSL2 probe (dispatch only, Batch C1): if a distro already exists on
+  # the windows-latest runner, build + scrape-smoke inside it; if none
+  # exists, fail loudly with a marker (never silently) so C2 can word
+  # the criterion from evidence. Timeboxed by timeout-minutes.
+  wsl2-smoke:
+    name: wsl2-smoke (WSL2 Ubuntu probe, dispatch only)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Probe WSL distro (fail loudly if absent)
+        shell: pwsh
+        run: |
+          wsl --status
+          $distros = @(wsl --list --quiet | Where-Object { $_ -ne "" })
+          Write-Host "distros: $distros"
+          if ($distros.Count -eq 0) {
+            Write-Host "::error::WSL2-DISTRO-ABSENT: no WSL distribution is registered on this runner; the C1 probe cannot run (installing one exceeds this probe's timebox; C2 decides criterion wording)"
+            exit 1
+          }
+          $distro = $distros | Where-Object { $_ -like "Ubuntu*" } | Select-Object -First 1
+          if (-not $distro) { $distro = $distros[0] }
+          Write-Host "using distro: $distro"
+          echo "WSL_DISTRO=$distro" >> $env:GITHUB_ENV
+
+      - name: Build + scrape-smoke inside WSL2
+        shell: pwsh
+        run: |
+          $script = @'
+          #!/usr/bin/env bash
+          set -u
+          WSROOT=$(wslpath -a "$1")
+          echo "WSL2-SMOKE: workspace in distro: $WSROOT"
+          cd "$WSROOT" || { echo "WSL2-SMOKE-BLOCKED: cannot cd to workspace"; exit 1; }
+          if ! command -v cargo >/dev/null 2>&1; then
+            echo "WSL2-SMOKE: installing rustup (minimal profile)"
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/tmp/rustup.log 2>&1 \
+              || { echo "WSL2-SMOKE-BLOCKED: rustup install failed"; tail -20 /tmp/rustup.log; exit 1; }
+            . "$HOME/.cargo/env"
+          fi
+          cargo --version || { echo "WSL2-SMOKE-BLOCKED: cargo unavailable after bootstrap"; exit 1; }
+          cargo build -p nyx-cli || { echo "WSL2-SMOKE-BLOCKED: cargo build failed"; exit 1; }
+          PY=""
+          for c in python3 python; do
+            if command -v "$c" >/dev/null 2>&1; then PY="$c"; break; fi
+          done
+          if [ -z "$PY" ]; then echo "WSL2-SMOKE-BLOCKED: no python3 in distro"; exit 1; fi
+          "$PY" bench/fixture-server/server.py > /tmp/fixture.out 2> /tmp/fixture.err &
+          PID=$!
+          PORT=""
+          for _ in $(seq 1 60); do
+            PORT=$(sed -n 's/.*NYX_FIXTURE_PORT=\([0-9]*\).*/\1/p' /tmp/fixture.out 2>/dev/null | head -n 1)
+            [ -n "$PORT" ] && break
+            sleep 0.5
+          done
+          if [ -z "$PORT" ]; then echo "WSL2-SMOKE-BLOCKED: fixture server published no port"; cat /tmp/fixture.err || true; exit 1; fi
+          ./target/debug/nyx scrape "http://127.0.0.1:$PORT/" --json \
+            --allow-private-host 127.0.0.1 \
+            --allow-private-reason ci-wsl2-smoke > /tmp/scrape.json 2> /tmp/scrape.err
+          RC=$?
+          kill $PID 2>/dev/null || true
+          if [ "$RC" -ne 0 ]; then echo "WSL2-SMOKE-BLOCKED: nyx scrape exited $RC"; cat /tmp/scrape.err || true; exit 1; fi
+          grep -q "Nyx Fixture Home" /tmp/scrape.json || { echo "WSL2-SMOKE-BLOCKED: fixture marker missing"; exit 1; }
+          echo "WSL2-SMOKE-OK: built and scraped inside WSL2 distro"
+          '@
+          $script = $script -replace "`r`n", "`n"
+          [IO.File]::WriteAllText("$env:GITHUB_WORKSPACE\wsl-smoke.sh", $script)
+          $mnt = (wsl -d $env:WSL_DISTRO -- wslpath -a "$env:GITHUB_WORKSPACE").Trim()
+          Write-Host "distro workspace path: $mnt"
+          wsl -d $env:WSL_DISTRO -- bash -lc "tr -d '\r' < $mnt/wsl-smoke.sh | bash -s -- '$env:GITHUB_WORKSPACE'"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   gen:
     name: gen (OpenAPI/MCP/SDK artefacts clean)
