@@ -286,10 +286,13 @@ const SCHEMA_V2: [&str; 4] = [
 /// on the hot write path, plus a claim-covering index. Counters are
 /// backfilled from existing `MAX(seq)` values in `init_schema` when a
 /// v2 database upgrades, so pre-existing rows keep monotonic seqs.
-const SCHEMA_V3: [&str; 2] = [
+const SCHEMA_V3: [&str; 3] = [
     "CREATE TABLE IF NOT EXISTS seq_counters (\
          scope TEXT PRIMARY KEY, next INTEGER NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_frontier_claim2 ON frontier(job_id, state, next_attempt_at, lease_until, depth, created_at)",
+    // Order-matching variant: the claim query's ORDER BY depth/created_at
+    // is index-served (no temp B-tree sort per claim).
+    "CREATE INDEX IF NOT EXISTS idx_frontier_claim_order ON frontier(job_id, depth, created_at, url, state, next_attempt_at, lease_until)",
 ];
 
 /// Snapshot-row parameters for [`Store::complete_page`]: the blob

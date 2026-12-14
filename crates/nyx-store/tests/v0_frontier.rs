@@ -292,10 +292,15 @@ async fn claim_query_plan_uses_claim_index() {
     .unwrap();
     let details: Vec<String> = rows.iter().map(|r| r.get::<String, _>("detail")).collect();
     assert!(
+        details.iter().any(|d| d.contains("SCAN frontier")
+            && !d.contains("USING INDEX")),
+        "claim query must not full-scan frontier, got: {details:?}"
+    );
+    assert!(
         details
             .iter()
-            .any(|d| d.contains("SEARCH") && d.contains("INDEX idx_frontier_claim")),
-        "claim query must SEARCH via a claim index, got: {details:?}"
+            .any(|d| d.contains("SEARCH") && d.contains("INDEX idx_frontier_claim_order")),
+        "claim query must SEARCH via idx_frontier_claim_order (no temp sort), got: {details:?}"
     );
     cleanup_db(&db);
 }
