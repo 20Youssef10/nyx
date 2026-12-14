@@ -573,6 +573,15 @@ impl ChromiumCdpRuntime {
         Self::launch_inner(executable, true, grants, None).await
     }
 
+    /// Containerised launch with grants and an audit callback.
+    pub async fn launch_no_sandbox_with_policy_and_audit(
+        executable: Option<&Path>,
+        grants: Vec<RenderGrant>,
+        audit: PolicyAudit,
+    ) -> Result<Self, RenderError> {
+        Self::launch_inner(executable, true, grants, Some(audit)).await
+    }
+
     async fn launch_inner(
         executable: Option<&Path>,
         no_sandbox: bool,
@@ -602,21 +611,24 @@ impl ChromiumCdpRuntime {
         // bypass) and disable DoH/browser-internal resolvers so the
         // proxy's resolve-once + pin is the only resolution that
         // matters. Flags are inert if a given build ignores one.
-        builder = builder
-            .arg(format!("--proxy-server=http://127.0.0.1:{proxy_port}"))
-            .arg("--proxy-bypass-list=<-loopback>")
-            .arg("--disable-features=DnsOverHttps,AsyncDns,BuiltInDnsClient")
-            .arg("--disable-dns-over-https")
-            // Unique profile dir per launch (proxy port is unique):
-            // chromiumoxide's shared default collides when two
-            // runtimes coexist (SingletonLock, observed in spike run
-            // 49277773459). Profiles are not persisted by design (v0).
-            .arg(format!(
+        // Single .args(vec) setter (not chained .arg pushes, whose
+        // accumulation semantics may not survive — spike run
+        // 49278527344 suggested earlier flags were lost). Unique
+        // profile dir per launch (proxy port is unique):
+        // chromiumoxide's shared default collides when two runtimes
+        // coexist (SingletonLock). Profiles are not persisted (v0).
+        builder = builder.args(vec![
+            format!("--proxy-server=http://127.0.0.1:{proxy_port}"),
+            "--proxy-bypass-list=<-loopback>".to_string(),
+            "--disable-features=DnsOverHttps,AsyncDns,BuiltInDnsClient".to_string(),
+            "--disable-dns-over-https".to_string(),
+            format!(
                 "--user-data-dir={}",
                 std::env::temp_dir()
                     .join(format!("nyx-chromium-{}-{proxy_port}", std::process::id()))
                     .display()
-            ));
+            ),
+        ]);
         let config = builder
             .build()
             .map_err(|e| RenderError::BrowserGone(format!("browser config: {e}")))?;
@@ -1166,14 +1178,30 @@ mod tests {
         // every denied-origin attempt (img, script, worker, websocket)
         // is failed at the proxy before connecting.
         let hits_before = evil_hits.load(Ordering::SeqCst);
-        let mut rt = launch(vec![rgrant(
+        let (denied_decisions, denied_audit) = capturing_audit();
+        let denied_grants = vec![rgrant(
             "http",
             "127.0.0.1",
             Some(good_port),
             "s3 fixture page",
-        )])
-        .await
-        .unwrap();
+        )];
+        let mut rt = if no_sandbox {
+            ChromiumCdpRuntime::launch_no_sandbox_with_policy_and_audit(
+                exe.as_deref(),
+                denied_grants,
+                denied_audit,
+            )
+            .await
+            .unwrap()
+        } else {
+            ChromiumCdpRuntime::launch_with_policy_and_audit(
+                exe.as_deref(),
+                denied_grants,
+                denied_audit,
+            )
+            .await
+            .unwrap()
+        };
         rt.navigate(&base).await.unwrap();
         let html = rt.page_content().await.unwrap();
         assert!(
@@ -1201,18 +1229,23 @@ mod tests {
             settled.is_some(),
             "worker/ws probes never settled (expected denied errors)"
         );
+        // Hits first (with the audit trail in the failure message):
+        // any delta means some request class bypassed the proxy.
+        assert_eq!(
+            evil_hits.load(Ordering::SeqCst),
+            hits_before,
+            "denied subresources/worker/ws reached the network; audit decisions: {:?}",
+            denied_decisions.lock().unwrap()
+        );
         // The same-origin worker script itself loaded (it ran and
         // reported), but its fetch to the denied host was blocked at
         // the proxy — attribution: script load ≠ egress success.
         let (worker_outcome, _ws_outcome) = settled.clone().unwrap();
         assert_eq!(
-            worker_outcome, "fetch-error",
-            "denied worker fetch should fail at the proxy, got {worker_outcome}"
-        );
-        assert_eq!(
-            evil_hits.load(Ordering::SeqCst),
-            hits_before,
-            "denied subresources/worker/ws reached the network"
+            worker_outcome,
+            "fetch-error",
+            "denied worker fetch should fail at the proxy, got {worker_outcome}; audit: {:?}",
+            denied_decisions.lock().unwrap()
         );
         assert!(
             rt.capabilities().navigate,
