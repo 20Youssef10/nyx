@@ -243,6 +243,16 @@ impl ChromiumCdpRuntime {
         Self::launch_inner(executable, true, Vec::new()).await
     }
 
+    /// Containerised-deployment launch with per-host policy grants
+    /// (see [`ChromiumCdpRuntime::launch_no_sandbox`] for the sandbox
+    /// risk acceptance; Fetch interception policy applies identically).
+    pub async fn launch_no_sandbox_with_policy(
+        executable: Option<&Path>,
+        grants: Vec<PrivateHostGrant>,
+    ) -> Result<Self, RenderError> {
+        Self::launch_inner(executable, true, grants).await
+    }
+
     async fn launch_inner(
         executable: Option<&Path>,
         no_sandbox: bool,
@@ -547,9 +557,19 @@ mod tests {
     async fn launch_and_navigate_real_chromium() {
         let exe = std::env::var_os("NYX_CHROMIUM_PATH").map(PathBuf::from);
         let base = serve_s3_fixture();
-        let mut rt = ChromiumCdpRuntime::launch_with_policy(exe.as_deref(), grant("127.0.0.1"))
-            .await
-            .unwrap();
+        // Containerised spike runners (GitHub Actions) have no usable
+        // Chromium sandbox (zygote exits 134); the workflow opts in via
+        // NYX_CHROMIUM_NO_SANDBOX=1 — the documented container-only
+        // risk acceptance, scoped to the throwaway spike cell.
+        let mut rt = if std::env::var("NYX_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1") {
+            ChromiumCdpRuntime::launch_no_sandbox_with_policy(exe.as_deref(), grant("127.0.0.1"))
+                .await
+                .unwrap()
+        } else {
+            ChromiumCdpRuntime::launch_with_policy(exe.as_deref(), grant("127.0.0.1"))
+                .await
+                .unwrap()
+        };
         // M1: navigate is claimed only behind Fetch interception; every
         // other capability stays unprobed/false.
         assert!(rt.capabilities().navigate);

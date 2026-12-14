@@ -41,5 +41,10 @@ jobs:
       - name: Run S3 real-Chromium test (ignored locally, run here)
         shell: bash
         run: |
+          # NYX_CHROMIUM_NO_SANDBOX=1: GH container runners have no usable
+          # Chromium sandbox (zygote exits 134 without it — observed in
+          # run 49261432170). Container-only risk acceptance, scoped to
+          # this throwaway spike cell; Fetch policy still applies.
           NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
+          NYX_CHROMIUM_NO_SANDBOX=1 \
             cargo test -p nyx-render launch_and_navigate_real_chromium -- --ignored --nocapture
