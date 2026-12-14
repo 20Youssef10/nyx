@@ -447,54 +447,36 @@ fn method_is_connect(forward_line: &str) -> bool {
     forward_line.starts_with("CONNECT ")
 }
 
-/// Best local non-loopback IPv4 (via a UDP connect probe; no traffic
-/// is sent). Chromium implicitly bypasses proxies for loopback
-/// targets (`<-loopback>` notwithstanding in spike run 49279648693:
-/// zero proxy decisions while denied hits landed), so the proxy is
-/// bound to this address instead. Falls back to 127.0.0.1.
-fn local_proxy_host() -> String {
-    let fallback = || "127.0.0.1".to_string();
-    let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") else {
-        return fallback();
-    };
-    if socket.connect("8.8.8.8:80").is_err() {
-        return fallback();
-    }
-    match socket.local_addr() {
-        Ok(addr) => {
-            let ip = addr.ip();
-            if ip.is_loopback() || ip.is_unspecified() {
-                fallback()
-            } else {
-                ip.to_string()
-            }
-        }
-        Err(_) => fallback(),
-    }
-}
-
-/// Start the filtering proxy on an ephemeral port bound to the
-/// machine's non-loopback local IP (see `local_proxy_host`). Returns
-/// (host, port, accept-loop task). Binding happens before the browser
-/// launches, so there is no readiness race: Chromium is pointed at
-/// the proxy from its first byte.
+/// Start the filtering proxy on an ephemeral **loopback** port
+/// (G-01: never a LAN bind — an unauthenticated listener reachable
+/// from the network would be an open proxy with this runtime's
+/// grants). Chromium's implicit loopback bypass is removed via
+/// `--proxy-bypass-list=<-loopback>` (kept as defence in depth), and
+/// the accept loop additionally drops any non-loopback peer.
+/// Returns (host, port, accept-loop task). Binding happens before the
+/// browser launches, so there is no readiness race: Chromium is
+/// pointed at the proxy from its first byte.
 async fn start_filtering_proxy(
     grants: Vec<RenderGrant>,
     audit: Option<PolicyAudit>,
 ) -> Result<(String, u16, tokio::task::JoinHandle<()>), RenderError> {
-    let host = local_proxy_host();
-    let listener = tokio::net::TcpListener::bind((host.as_str(), 0))
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| RenderError::BrowserGone(format!("render proxy bind: {e}")))?;
-    let port = listener
+    let local = listener
         .local_addr()
-        .map_err(|e| RenderError::BrowserGone(format!("render proxy addr: {e}")))?
-        .port();
+        .map_err(|e| RenderError::BrowserGone(format!("render proxy addr: {e}")))?;
+    let (host, port) = (local.ip().to_string(), local.port());
     let grants = Arc::new(grants);
     let task = tokio::spawn(async move {
         loop {
             match listener.accept().await {
-                Ok((stream, _)) => {
+                Ok((stream, peer)) => {
+                    // Defence in depth (G-01): loopback bind already
+                    // restricts reachability; drop anything else.
+                    if !peer.ip().is_loopback() {
+                        continue;
+                    }
                     let grants = Arc::clone(&grants);
                     let audit = audit.clone();
                     tokio::spawn(async move {
@@ -510,12 +492,15 @@ async fn start_filtering_proxy(
 
 /// Chromium-family adapter over raw CDP via chromiumoxide (pinned `=0.9.1`).
 ///
-/// Gate A enforcement (security review R-01/R-02): all browser egress
-/// is forced through a local Nyx filtering proxy (`--proxy-server`),
-/// which resolves each target host once, classifies it with the
-/// shared SSRF classifier + this runtime's grants, and connects only
-/// to a pinned validated IP — Chromium never resolves targets freely,
-/// and workers/WebSockets/popups/OOPIFs traverse the same proxy.
+/// Gate A enforcement (security review R-01/R-02): all **TCP/HTTP(S)**
+/// browser egress is forced through a local Nyx filtering proxy
+/// (`--proxy-server`), which resolves each target host once,
+/// classifies it with the shared SSRF classifier + this runtime's
+/// grants, and connects only to a pinned validated IP — Chromium
+/// never resolves proxied targets freely, and workers/WebSockets/
+/// popups/OOPIFs traverse the same proxy for their TCP traffic.
+/// Non-TCP egress (WebRTC/WebTransport UDP) is addressed by launch
+/// switches (M-K) with residual limits documented in the inventory.
 /// `capabilities.navigate` is dynamic: it reports `true` only while
 /// the proxy task is alive. `--no-sandbox` remains an explicit
 /// container-only opt-in, audited at startup. All other capabilities
@@ -927,6 +912,13 @@ mod tests {
         let (proxy_host, proxy_port, _task) = start_filtering_proxy(Vec::new(), Some(audit))
             .await
             .unwrap();
+        // G-01: the proxy must bind loopback only, never a LAN address.
+        assert!(
+            proxy_host
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()),
+            "proxy must bind loopback only, got {proxy_host}"
+        );
         let mut client = tokio::net::TcpStream::connect((proxy_host.as_str(), proxy_port))
             .await
             .unwrap();
