@@ -10,8 +10,7 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use nyx_fetch::{PrivateHostGrant, RobotsOverride};
 use nyx_iface::{
-    CacheMode, CrawlSpec, CreateSessionRequest, ExtractRequest, JobGetRequest, MapRequest,
-    OutputFormat, RenderMode, StartCrawl,
+    CreateSessionRequest, ExtractRequest, JobGetRequest, MapRequest, OutputFormat, RenderMode,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -60,14 +59,20 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Start a site crawl (Phase 0: prints the request).
+    /// Start (or resume) a site crawl on the real engine.
     Crawl {
         /// Seed URLs.
         #[arg(required = true, num_args = 1..)]
         seeds: Vec<String>,
-        /// Maximum pages to fetch.
+        /// Maximum pages to complete for the job.
         #[arg(long = "max-pages")]
         max_pages: Option<u32>,
+        /// Maximum link depth (seeds are depth 0).
+        #[arg(long)]
+        depth: Option<u32>,
+        /// Dataset name to record pages under (accepted; not yet wired).
+        #[arg(long)]
+        dataset: Option<String>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -302,26 +307,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Command::Crawl {
             seeds,
             max_pages,
+            depth,
+            dataset,
             json,
         }) => {
-            let request = StartCrawl {
-                spec: CrawlSpec {
-                    seeds,
-                    include: Vec::new(),
-                    exclude: Vec::new(),
-                    max_pages,
-                    depth: None,
-                    dataset: None,
-                    follow_sitemap: false,
-                    render: RenderMode::Auto,
-                    formats: vec![OutputFormat::Markdown],
-                    cache: CacheMode::Revalidate,
-                    respect_robots: true,
-                },
-                schedule: None,
+            let cfg = nyx_cli::CrawlConfig {
+                max_pages: max_pages.map(|n| n as usize).unwrap_or(100),
+                max_depth: depth.map(|n| n as usize).unwrap_or(3),
+                ..nyx_cli::CrawlConfig::default()
             };
-            print_request(&request, json);
-            Ok(())
+            if let Some(ds) = &dataset {
+                eprintln!(
+                    "note: --dataset {ds} is not wired in the v0 crawl; pages persist in the store"
+                );
+            }
+            let db_path = nyx_cli::default_db_path();
+            let job_id = format!("cli-crawl-{}-{}", nyx_store::now_unix(), std::process::id());
+            match nyx_cli::crawl_seeds(&db_path, &job_id, &seeds, &cfg).await {
+                Ok(stats) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "job_id": job_id,
+                                "pages_done": stats.pages_done,
+                                "pages_failed": stats.pages_failed,
+                                "urls_enqueued": stats.urls_enqueued,
+                                "db_path": db_path.display().to_string(),
+                            })
+                        );
+                    } else {
+                        println!(
+                            "crawl {job_id}: {} pages done, {} failed, {} urls enqueued (store: {})",
+                            stats.pages_done,
+                            stats.pages_failed,
+                            stats.urls_enqueued,
+                            db_path.display()
+                        );
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("nyx: crawl failed: {e}");
+                    // Exit 5 = storage (api-spec §5 stable exit codes).
+                    std::process::exit(5);
+                }
+            }
         }
         Some(Command::Map { url, json }) => {
             let request = MapRequest {
@@ -427,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_crawl_projection() {
+    fn parses_crawl_args() {
         let cli = Cli::try_parse_from([
             "nyx",
             "crawl",

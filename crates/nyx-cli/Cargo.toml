@@ -18,6 +18,8 @@ nyx-server = { path = "../nyx-server" }
 nyx-mcp = { path = "../nyx-mcp" }
 nyx-fetch = { path = "../nyx-fetch" }
 nyx-extract = { path = "../nyx-extract" }
+nyx-crawl = { path = "../nyx-crawl" }
+nyx-store = { path = "../nyx-store" }
 clap.workspace = true
 serde.workspace = true
 tokio.workspace = true

@@ -8,10 +8,13 @@
 //! HTTP slice reports that honestly in `usage.render_reason` instead of
 //! pretending to render.
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub use nyx_crawl::driver::{CrawlConfig, CrawlError, CrawlStats};
 use nyx_fetch::{FetchError, FetchOptions, PrivateHostGrant, RobotsOverride};
 use nyx_iface::{LinksInfo, OutputFormat, PageMetadata, RenderMode, ScrapeResult, Usage};
+use nyx_store::Store;
 
 /// Cap for caller-supplied scrape timeouts (security review F-15):
 /// `timeout_ms` beyond two minutes is clamped, never honoured as-is.
@@ -121,6 +124,43 @@ pub async fn scrape_url(
             token_estimate: markdown_chars / 4,
         },
     })
+}
+
+/// Default on-disk store path for the direct `crawl` personality:
+/// `$NYX_DB` when set, else `~/.nyx/nyx.db` (relative `.nyx/nyx.db`
+/// fallback when `$HOME` is unset).
+pub fn default_db_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("NYX_DB") {
+        return PathBuf::from(path);
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".nyx").join("nyx.db"),
+        None => PathBuf::from(".nyx/nyx.db"),
+    }
+}
+
+/// Run (or resume) a crawl against the store at `store_path`
+/// (Phase 1 batch 1): opens/creates the DB + blob dir, applies schema
+/// migrations, and drives the durable frontier via
+/// `nyx_crawl::driver::run_crawl`. Re-invoking with the same `job_id`
+/// resumes where the frontier left off.
+pub async fn crawl_seeds(
+    store_path: &Path,
+    job_id: &str,
+    seeds: &[String],
+    cfg: &CrawlConfig,
+) -> Result<CrawlStats, CrawlError> {
+    if let Some(parent) = store_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(nyx_store::StoreError::Io)?;
+        }
+    }
+    let store = Store::connect(store_path).await?;
+    store.init_schema().await?;
+    let owner = format!("cli-{}", std::process::id());
+    nyx_crawl::driver::run_crawl(&store, job_id, seeds, cfg, &owner).await
 }
 
 /// Host portion of an absolute URL (small local helper; the crawl crate
