@@ -51,6 +51,9 @@ ALLOWED: dict[str, set[str]] = {
         "nyx-crawl",
         "nyx-store",
     },
+    # nyx-bench is a top-of-tree test surface (bench-v0-plan §1.1): it may
+    # link engine crates directly for embedded replay measurement.
+    "nyx-bench": {"nyx-iface", "nyx-extract", "nyx-fetch", "nyx-crawl", "nyx-store"},
 }
 
 IFACE_DEFAULT_ALLOWED_EXTERNAL = {"serde", "serde_json", "schemars"}

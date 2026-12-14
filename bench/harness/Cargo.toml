@@ -1,0 +1,27 @@
+[package]
+name = "nyx-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "NyxBench v0 harness: fidelity scorer, corpus validation, nightly suites (Phase 1)"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "nyx-bench"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+nyx-extract = { path = "../../crates/nyx-extract" }
+nyx-fetch = { path = "../../crates/nyx-fetch" }
+
+[lints]
+workspace = true

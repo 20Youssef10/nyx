@@ -5,6 +5,7 @@ resolver = "2"
 # artefact (ADR-0008) and nyx-plugin-runtime is the v2 WASM host (ADR-0009);
 # both exist as source stubs whose types live in nyx-plugin-api for v1.
 members = [
+    "bench/harness",
     "crates/nyx-iface",
     "crates/nyx-fetch",
     "crates/nyx-render",
