@@ -22,9 +22,11 @@ jobs:
       # Pinned Chrome-for-Testing build (Stable channel, verified
       # 14 Dec 2026 via last-known-good-versions.json). The distribution
       # publishes no .sha256 companion for this artifact (HTTP 404 on
-      # chrome-linux64.zip.sha256 at verification time), so the pin is
-      # version+URL; the zip's identity is the version in the URL.
+      # chrome-linux64.zip.sha256 at verification time), so the expected
+      # digest below is the value observed from the first download
+      # (spike run 49262816387 log) and is ASSERTED, not just printed.
       CFT_VERSION: "159.0.8154.59"
+      CFT_SHA256: "90a50ae501264dcba9ebacf3986475a8ca4fc42c455d06e431da85bea4cca423"
     steps:
       - uses: actions/checkout@v4
 
@@ -34,7 +36,7 @@ jobs:
           url="https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/linux64/chrome-linux64.zip"
           echo "Downloading $url"
           curl -fsSL -o chrome-linux64.zip "$url"
-          sha256sum chrome-linux64.zip
+          echo "$CFT_SHA256  chrome-linux64.zip" | sha256sum -c -
           unzip -q chrome-linux64.zip
           ./chrome-linux64/chrome --version
 

@@ -87,121 +87,426 @@ pub trait BrowserRuntime {
 }
 
 // ---------------------------------------------------------------------------
-// Chromium/CDP reference adapter (v1; Spike S3 skeleton)
+// Render-path filtering proxy (Gate A, security review R-01/R-02)
 // ---------------------------------------------------------------------------
 
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-use chromiumoxide::cdp::browser_protocol::fetch::{
-    ContinueRequestParams, EnableParams, EventRequestPaused, FailRequestParams, RequestPattern,
-};
-use chromiumoxide::cdp::browser_protocol::network::ErrorReason;
 use chromiumoxide::{Browser, BrowserConfig};
 use futures_util::StreamExt;
 use nyx_fetch::PrivateHostGrant;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Render-path policy verdict for one intercepted request URL
-/// (navigation, redirect target, or subresource — all are classified
-/// identically, security review M1).
+/// Render-path policy verdict for one proxied request (navigation,
+/// redirect, subresource, worker, WebSocket — all browser egress
+/// traverses the filtering proxy, so all are classified here).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyDecision {
-    /// Request may proceed.
+    /// Request may proceed (to a pinned resolved IP).
     Allow,
-    /// Request must fail closed; carries the deny reason.
+    /// Request was failed closed; carries the deny reason.
     Deny(String),
 }
 
-/// Pure policy decision: scheme allow-list (http/https only), then the
-/// `nyx-fetch` SSRF classifier over the resolved addresses — mixed
-/// answers and always-denied ranges reject outright, grantable-denied
-/// (private/loopback/link-local) addresses need a [`PrivateHostGrant`]
-/// for this exact host. Hermetically testable: callers resolve once
-/// and pass the answers in.
-pub fn policy_decision(
-    url: &str,
-    resolved_ips: &[IpAddr],
-    grants: &[PrivateHostGrant],
-) -> PolicyDecision {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return PolicyDecision::Deny(format!("unparseable URL: {url}"));
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return PolicyDecision::Deny(format!(
-            "scheme not allowed (http/https only): {}",
-            parsed.scheme()
-        ));
+/// Audit callback invoked for every proxy policy decision (allow and
+/// deny), and for the sandbox-downgrade startup warning. Default is
+/// no-op (`None`); surfaces/tests install a capturing callback.
+pub type PolicyAudit = Arc<dyn Fn(PolicyDecision) + Send + Sync>;
+
+/// Per-runtime render grant: exact scheme + host + optional port, with
+/// a recorded reason (security §10). Blank reason = no grant. A grant
+/// for one origin never covers another host, scheme, or port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderGrant {
+    /// `http` or `https` (`CONNECT` tunnels count as `https`).
+    pub scheme: String,
+    /// Exact host (ASCII/punycode; case/trailing-dot normalised).
+    pub host: String,
+    /// Exact port, or `None` for any port on the host/scheme.
+    pub port: Option<u16>,
+    /// Recorded reason (required, non-blank).
+    pub reason: String,
+}
+
+fn normalise_render_host(host: &str) -> String {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let lowered = trimmed.to_lowercase();
+    lowered.strip_suffix('.').unwrap_or(&lowered).to_string()
+}
+
+impl RenderGrant {
+    /// Whether this grant covers (scheme, host, port) with a reason.
+    pub fn allows(&self, scheme: &str, host: &str, port: u16) -> bool {
+        !self.reason.trim().is_empty()
+            && self.scheme.eq_ignore_ascii_case(scheme)
+            && normalise_render_host(&self.host) == normalise_render_host(host)
+            && self.port.is_none_or(|p| p == port)
     }
-    let Some(host) = parsed.host_str() else {
-        return PolicyDecision::Deny(format!("no host in URL: {url}"));
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    match nyx_fetch::check_resolved_ips(host, resolved_ips, grants) {
+}
+
+/// Pure proxy policy decision: scheme allow-list, then the shared
+/// `nyx-fetch` SSRF classifier over the resolved addresses, with
+/// grants filtered to this exact (scheme, host, port) first. Callers
+/// resolve once and pass the answers in; the proxy then connects to a
+/// pinned address from that same set (never re-resolves).
+pub fn proxy_policy_decision(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    resolved_ips: &[IpAddr],
+    grants: &[RenderGrant],
+) -> PolicyDecision {
+    if !matches!(scheme.to_lowercase().as_str(), "http" | "https") {
+        return PolicyDecision::Deny(format!("scheme not allowed (http/https only): {scheme}"));
+    }
+    let fetch_grants: Vec<PrivateHostGrant> = grants
+        .iter()
+        .filter(|g| g.allows(scheme, host, port))
+        .map(|g| PrivateHostGrant {
+            hosts: vec![host.to_string()],
+            reason: g.reason.clone(),
+        })
+        .collect();
+    match nyx_fetch::check_resolved_ips(host, resolved_ips, &fetch_grants) {
         Ok(()) => PolicyDecision::Allow,
         Err(e) => PolicyDecision::Deny(e.to_string()),
     }
 }
 
-/// Resolve a URL's host once for the policy decision (typed IPs pass
-/// through; names go through the system resolver under a 5s budget).
-/// Returns the bare host and its addresses, or a deny reason string.
-async fn resolve_for_policy(url: &str) -> Result<(String, Vec<IpAddr>), String> {
-    let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
-    let raw = parsed.host_str().ok_or("no host")?;
-    if raw.contains('%') {
-        return Err(format!("zone identifiers are not supported: {raw}"));
+fn emit_audit(audit: &Option<PolicyAudit>, decision: PolicyDecision) {
+    if let Some(callback) = audit {
+        callback(decision);
     }
-    let host = raw
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_string();
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok((host, vec![ip]));
+}
+
+/// Resolve a proxy target host once (typed IPs pass through). Returns
+/// the bare host and its addresses, or a deny-reason string.
+async fn resolve_proxy_host(host: &str) -> Result<Vec<IpAddr>, String> {
+    if host.contains('%') {
+        return Err(format!("zone identifiers are not supported: {host}"));
     }
-    let port = parsed.port_or_known_default().unwrap_or(80);
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(vec![ip]);
+    }
     let addrs = tokio::time::timeout(
         Duration::from_secs(5),
-        tokio::net::lookup_host((host.as_str(), port)),
+        tokio::net::lookup_host((bare, 0u16)),
     )
     .await
-    .map_err(|_| "dns lookup timed out".to_string())?
-    .map_err(|e| format!("dns lookup for {host}: {e}"))?;
+    .map_err(|_| format!("dns lookup for {bare} timed out"))?
+    .map_err(|e| format!("dns lookup for {bare}: {e}"))?;
     let ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
     if ips.is_empty() {
-        return Err(format!("no addresses resolved for {host}"));
+        return Err(format!("no addresses resolved for {bare}"));
     }
-    Ok((host, ips))
+    Ok(ips)
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_host_port(hostport: &str) -> Option<(String, u16)> {
+    let hostport = hostport.trim();
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port_str = tail.strip_prefix(':')?;
+        return Some((host.to_string(), port_str.parse().ok()?));
+    }
+    match hostport.rsplit_once(':') {
+        Some((host, port_str)) => Some((host.to_string(), port_str.parse().ok()?)),
+        None => None,
+    }
+}
+
+/// Handle one proxied connection: read the request head, classify
+/// (resolve-once → `proxy_policy_decision` → audit), then either deny
+/// (403, close, never connect) or connect to a pinned IP and tunnel
+/// (CONNECT) / forward (absolute-URI HTTP rewritten to origin-form).
+async fn handle_proxy_conn(
+    mut client: tokio::net::TcpStream,
+    grants: Arc<Vec<RenderGrant>>,
+    audit: Option<PolicyAudit>,
+) {
+    // Read the request head (bounded, timed out).
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        match tokio::time::timeout(Duration::from_secs(10), client.read(&mut chunk)).await {
+            Ok(Ok(0)) => return,
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if buf.len() > 16 * 1024 {
+                    let _ = client
+                        .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+            }
+            _ => return,
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let leftover = buf[header_end..].to_vec();
+    let mut lines = head.lines();
+    let request_line = lines.next().unwrap_or_default();
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        emit_audit(
+            &audit,
+            PolicyDecision::Deny(format!("unparseable request line: {request_line:?}")),
+        );
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return;
+    }
+    let (method, target) = (parts[0], parts[1]);
+    // Determine (scheme, host, port, forward-head) for this request.
+    let parsed_target: Option<(String, String, u16, String)> = if method == "CONNECT" {
+        parse_host_port(target).map(|(h, p)| {
+            (
+                "https".to_string(),
+                h,
+                p,
+                format!("CONNECT {target} HTTP/1.1"),
+            )
+        })
+    } else if target.to_lowercase().starts_with("http://") {
+        url::Url::parse(target).ok().map(|u| {
+            let host = u
+                .host_str()
+                .unwrap_or_default()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
+            let port = u.port_or_known_default().unwrap_or(80);
+            let mut origin = u.path().to_string();
+            if origin.is_empty() {
+                origin = "/".to_string();
+            }
+            if let Some(q) = u.query() {
+                origin.push('?');
+                origin.push_str(q);
+            }
+            (
+                "http".to_string(),
+                host,
+                port,
+                format!("{method} {origin} HTTP/1.1"),
+            )
+        })
+    } else if target.starts_with('/') {
+        // Origin-form with Host header (proxies should receive
+        // absolute-form, but be liberal and still classify).
+        let host_line = head
+            .lines()
+            .find(|l| l.to_lowercase().starts_with("host:"))
+            .map(|l| l[5..].trim().to_string());
+        host_line.and_then(|hp| match parse_host_port(&hp) {
+            Some((h, p)) => Some((
+                "http".to_string(),
+                h,
+                p,
+                format!("{method} {target} HTTP/1.1"),
+            )),
+            None => Some((
+                "http".to_string(),
+                hp.trim_end_matches(']').to_string(),
+                80,
+                format!("{method} {target} HTTP/1.1"),
+            )),
+        })
+    } else {
+        None
+    };
+    let Some((scheme, host, port, forward_line)) = parsed_target else {
+        emit_audit(
+            &audit,
+            PolicyDecision::Deny(format!("unsupported proxy target: {target}")),
+        );
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return;
+    };
+    let decision = match resolve_proxy_host(&host).await {
+        Ok(ips) => {
+            let decision = proxy_policy_decision(&scheme, &host, port, &ips, &grants);
+            if decision == PolicyDecision::Allow {
+                // Connect to a pinned validated IP (never re-resolve).
+                match connect_pinned(&ips, port).await {
+                    Ok(mut upstream) => {
+                        emit_audit(&audit, PolicyDecision::Allow);
+                        forward_and_tunnel(
+                            &mut client,
+                            &mut upstream,
+                            leftover,
+                            &forward_line,
+                            if method == "CONNECT" {
+                                Some(b"HTTP/1.1 200 Connection Established\r\n\r\n".to_vec())
+                            } else {
+                                let rest: Vec<&str> = head.lines().skip(1).collect();
+                                let mut out = format!("{forward_line}\r\n").into_bytes();
+                                for line in rest {
+                                    out.extend_from_slice(line.as_bytes());
+                                    out.extend_from_slice(b"\r\n");
+                                }
+                                out.extend_from_slice(b"\r\n");
+                                Some(out)
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                    Err(_e) => PolicyDecision::Deny(format!(
+                        "connect to {host}:{port} failed (pinned addresses {ips:?})"
+                    )),
+                }
+            } else {
+                decision
+            }
+        }
+        Err(reason) => PolicyDecision::Deny(reason),
+    };
+    emit_audit(&audit, decision.clone());
+    if let PolicyDecision::Deny(_reason) = decision {
+        let _ = client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+    }
+}
+
+async fn connect_pinned(ips: &[IpAddr], port: u16) -> std::io::Result<tokio::net::TcpStream> {
+    let mut last_err: Option<std::io::Error> = None;
+    for ip in ips {
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::TcpStream::connect((*ip, port)),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => last_err = Some(e),
+            Err(elapsed) => {
+                last_err = Some(std::io::Error::new(std::io::ErrorKind::TimedOut, elapsed))
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "no resolved addresses")
+    }))
+}
+
+/// Write the initial response/forward bytes, then tunnel both ways.
+async fn forward_and_tunnel(
+    client: &mut tokio::net::TcpStream,
+    upstream: &mut tokio::net::TcpStream,
+    leftover: Vec<u8>,
+    _forward_line: &str,
+    initial_to_upstream: Option<Vec<u8>>,
+) {
+    if method_is_connect(_forward_line) {
+        // initial bytes go to the client (200 response), leftover to upstream.
+        if let Some(bytes) = &initial_to_upstream {
+            if client.write_all(bytes).await.is_err() {
+                return;
+            }
+        }
+        if !leftover.is_empty() && upstream.write_all(&leftover).await.is_err() {
+            return;
+        }
+    } else {
+        if let Some(bytes) = &initial_to_upstream {
+            if upstream.write_all(bytes).await.is_err() {
+                return;
+            }
+        }
+        if !leftover.is_empty() && upstream.write_all(&leftover).await.is_err() {
+            return;
+        }
+    }
+    let _ = tokio::io::copy_bidirectional(client, upstream).await;
+}
+
+fn method_is_connect(forward_line: &str) -> bool {
+    forward_line.starts_with("CONNECT ")
+}
+
+/// Start the filtering proxy on an ephemeral loopback port. Returns
+/// (port, accept-loop task). Binding happens before the browser
+/// launches, so there is no readiness race: Chromium is pointed at
+/// the proxy from its first byte.
+async fn start_filtering_proxy(
+    grants: Vec<RenderGrant>,
+    audit: Option<PolicyAudit>,
+) -> Result<(u16, tokio::task::JoinHandle<()>), RenderError> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| RenderError::BrowserGone(format!("render proxy bind: {e}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| RenderError::BrowserGone(format!("render proxy addr: {e}")))?
+        .port();
+    let grants = Arc::new(grants);
+    let task = tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let grants = Arc::clone(&grants);
+                    let audit = audit.clone();
+                    tokio::spawn(async move {
+                        handle_proxy_conn(stream, grants, audit).await;
+                    });
+                }
+                Err(_) => continue,
+            }
+        }
+    });
+    Ok((port, task))
 }
 
 /// Chromium-family adapter over raw CDP via chromiumoxide (pinned `=0.9.1`).
 ///
-/// **Capability status (security review, 14 Dec 2026): `navigate` is
-/// `false` on every launch path pending Gate A proxy pinning.**
-/// The CDP Fetch interception mechanism below exists and was proven
-/// for the owned Page session's main-document and img/script
-/// subresource requests at spike time (s3-spike run 49262816387), but
-/// it does **not** make navigation safe to claim: Chromium re-resolves
-/// hosts freely after `Fetch.continueRequest` (DNS-rebinding TOCTOU —
-/// the policy decision is made on *our* resolver answer, the browser
-/// connects on *its own*), DoH is untouched, and workers, service
-/// workers, WebSockets, popups/new targets, prerender and OOPIFs are
-/// separate CDP targets that page-session Fetch interception does not
-/// cover. `navigate()` therefore refuses with
-/// `UnsupportedCapability` while the capability is `false`, however
-/// the runtime was launched (grants included). The retained
-/// interception code is the starting point Gate A replaces/augments
-/// with a pinning filtering proxy. All other capabilities also stay
-/// `false` until probed (docs/phase1/spike-s3-inventory.md).
-/// `--no-sandbox` is available only through the explicit container
-/// opt-in ([`ChromiumCdpRuntime::launch_no_sandbox`]), never by
-/// default.
+/// Gate A enforcement (security review R-01/R-02): all browser egress
+/// is forced through a local Nyx filtering proxy (`--proxy-server`),
+/// which resolves each target host once, classifies it with the
+/// shared SSRF classifier + this runtime's grants, and connects only
+/// to a pinned validated IP — Chromium never resolves targets freely,
+/// and workers/WebSockets/popups/OOPIFs traverse the same proxy.
+/// `capabilities.navigate` is dynamic: it reports `true` only while
+/// the proxy task is alive. `--no-sandbox` remains an explicit
+/// container-only opt-in, audited at startup. All other capabilities
+/// stay `false` until probed (docs/phase1/spike-s3-inventory.md).
 pub struct ChromiumCdpRuntime {
     browser: Option<Browser>,
     page: Option<chromiumoxide::Page>,
     capabilities: Capabilities,
-    policy_grants: Vec<PrivateHostGrant>,
-    intercept_task: Option<tokio::task::JoinHandle<()>>,
+    policy_grants: Vec<RenderGrant>,
+    audit: Option<PolicyAudit>,
+    proxy_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ChromiumCdpRuntime {
+    fn drop(&mut self) {
+        if let Some(task) = &self.proxy_task {
+            task.abort();
+        }
+    }
 }
 
 impl ChromiumCdpRuntime {
@@ -213,60 +518,80 @@ impl ChromiumCdpRuntime {
             page: None,
             capabilities: Capabilities::default(),
             policy_grants: Vec::new(),
-            intercept_task: None,
+            audit: None,
+            proxy_task: None,
         }
     }
 
-    /// Launch a Chromium-family browser (headless, sandbox on) with no
-    /// private-host grants (private/loopback render targets denied).
-    /// `executable` points at a specific Chrome/Chromium binary
-    /// (managed runtime or system install, resolved by upper layers);
-    /// `None` uses chromiumoxide's own detection. Downloading a browser
-    /// is never mandatory at this layer — callers decide
-    /// managed/system/remote (`nyx doctor`).
-    ///
-    /// `capabilities.navigate` is `false` on every launch path until
-    /// Gate A (proxy pinning, security review R-01) lands — launch
-    /// grants do not enable navigation. See the struct docs.
-    pub async fn launch(executable: Option<&Path>) -> Result<Self, RenderError> {
-        Self::launch_inner(executable, false, Vec::new()).await
+    /// Whether the filtering proxy task is still running.
+    fn proxy_alive(&self) -> bool {
+        self.proxy_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
     }
 
-    /// Launch with per-host private-target grants for the render policy
-    /// (security §10 `net:private`: exact hosts + recorded reasons,
-    /// re-checked per intercepted request).
+    /// Launch a Chromium-family browser (headless, sandbox on) with no
+    /// private-host grants and no audit callback. `executable` points
+    /// at a specific binary (managed/system, resolved by upper layers);
+    /// `None` uses chromiumoxide's detection. Downloading a browser is
+    /// never mandatory at this layer.
+    pub async fn launch(executable: Option<&Path>) -> Result<Self, RenderError> {
+        Self::launch_inner(executable, false, Vec::new(), None).await
+    }
+
+    /// Launch with per-host render grants (exact scheme/host/port +
+    /// reason; security §10 `net:private` applied at the proxy).
     pub async fn launch_with_policy(
         executable: Option<&Path>,
-        grants: Vec<PrivateHostGrant>,
+        grants: Vec<RenderGrant>,
     ) -> Result<Self, RenderError> {
-        Self::launch_inner(executable, false, grants).await
+        Self::launch_inner(executable, false, grants, None).await
+    }
+
+    /// Launch with grants and a policy audit callback (every proxy
+    /// decision, allow and deny, is emitted; sandbox downgrade warns
+    /// through the same callback at startup).
+    pub async fn launch_with_policy_and_audit(
+        executable: Option<&Path>,
+        grants: Vec<RenderGrant>,
+        audit: PolicyAudit,
+    ) -> Result<Self, RenderError> {
+        Self::launch_inner(executable, false, grants, Some(audit)).await
     }
 
     /// Launch with Chromium's sandbox disabled — **containerised
-    /// deployments only**, where the sandbox cannot run. This is an
-    /// explicit risk acceptance by the caller (a browser exploit then
-    /// reaches the container boundary directly), never the default and
-    /// never presented as safe for untrusted rendering. The Fetch
-    /// interception policy applies identically.
+    /// deployments only**, where the sandbox cannot run. Explicit risk
+    /// acceptance by the caller, never the default. Proxy enforcement
+    /// applies identically.
     pub async fn launch_no_sandbox(executable: Option<&Path>) -> Result<Self, RenderError> {
-        Self::launch_inner(executable, true, Vec::new()).await
+        Self::launch_inner(executable, true, Vec::new(), None).await
     }
 
-    /// Containerised-deployment launch with per-host policy grants
-    /// (see [`ChromiumCdpRuntime::launch_no_sandbox`] for the sandbox
-    /// risk acceptance; Fetch interception policy applies identically).
+    /// Containerised launch with grants (see `launch_no_sandbox`).
     pub async fn launch_no_sandbox_with_policy(
         executable: Option<&Path>,
-        grants: Vec<PrivateHostGrant>,
+        grants: Vec<RenderGrant>,
     ) -> Result<Self, RenderError> {
-        Self::launch_inner(executable, true, grants).await
+        Self::launch_inner(executable, true, grants, None).await
     }
 
     async fn launch_inner(
         executable: Option<&Path>,
         no_sandbox: bool,
-        grants: Vec<PrivateHostGrant>,
+        grants: Vec<RenderGrant>,
+        audit: Option<PolicyAudit>,
     ) -> Result<Self, RenderError> {
+        if no_sandbox {
+            emit_audit(
+                &audit,
+                PolicyDecision::Deny(
+                    "sandbox disabled via container opt-in (risk acceptance)".to_string(),
+                ),
+            );
+        }
+        // Proxy first: bind + spawn before Chromium starts, so the
+        // browser's first byte already traverses enforcement.
+        let (proxy_port, proxy_task) = start_filtering_proxy(grants.clone(), audit.clone()).await?;
         let mut builder = BrowserConfig::builder();
         if no_sandbox {
             builder = builder.no_sandbox();
@@ -274,21 +599,39 @@ impl ChromiumCdpRuntime {
         if let Some(path) = executable {
             builder = builder.chrome_executable(path);
         }
+        // Force ALL browser egress through the filtering proxy (incl.
+        // loopback: `<-loopback` removes Chromium's implicit loopback
+        // bypass) and disable DoH/browser-internal resolvers so the
+        // proxy's resolve-once + pin is the only resolution that
+        // matters. Flags are inert if a given build ignores one.
+        builder = builder
+            .arg(format!("--proxy-server=http://127.0.0.1:{proxy_port}"))
+            .arg("--proxy-bypass-list=<-loopback>")
+            .arg("--disable-features=DnsOverHttps,AsyncDns,BuiltInDnsClient")
+            .arg("--disable-dns-over-https");
         let config = builder
             .build()
             .map_err(|e| RenderError::BrowserGone(format!("browser config: {e}")))?;
-        let (browser, mut handler) = Browser::launch(config)
-            .await
-            .map_err(|e| RenderError::BrowserGone(format!("browser launch: {e}")))?;
+        let (browser, mut handler) = match Browser::launch(config).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                proxy_task.abort();
+                return Err(RenderError::BrowserGone(format!("browser launch: {e}")));
+            }
+        };
         tokio::spawn(async move { while let Some(_event) = handler.next().await {} });
         Ok(ChromiumCdpRuntime {
             browser: Some(browser),
             page: None,
-            // Containment (security review): navigate stays false on
-            // every launch path until Gate A proxy pinning lands.
-            capabilities: Capabilities::default(),
+            // Claimed only while the proxy task is alive (see
+            // `capabilities()`); everything else stays unprobed/false.
+            capabilities: Capabilities {
+                navigate: true,
+                ..Capabilities::default()
+            },
             policy_grants: grants,
-            intercept_task: None,
+            audit,
+            proxy_task: Some(proxy_task),
         })
     }
 
@@ -311,61 +654,18 @@ fn is_navigation_scheme_allowed(url: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-/// Spawn the per-page Fetch interception loop: every paused request
-/// on this Page session is resolved once, policy-checked, and
-/// continued or failed (fail-closed on deny, DNS failure, or policy
-/// error). Runs until aborted (next navigation) or the page's event
-/// stream ends.
-///
-/// Scope limits (Gate A motivation): this gates only the owned Page
-/// target's requests. Chromium re-resolves hosts after
-/// `Fetch.continueRequest` (no IP pinning — rebinding TOCTOU remains
-/// until the Gate A proxy), and workers/service workers/WebSockets/
-/// popups/prerender/OOPIFs are separate targets this loop never sees.
-fn spawn_interception(
-    page: chromiumoxide::Page,
-    grants: Vec<PrivateHostGrant>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut events = match page.event_listener::<EventRequestPaused>().await {
-            Ok(events) => events,
-            Err(_) => return,
-        };
-        while let Some(event) = events.next().await {
-            let decision = match resolve_for_policy(&event.request.url).await {
-                Ok((_host, ips)) => policy_decision(&event.request.url, &ips, &grants),
-                Err(reason) => PolicyDecision::Deny(reason),
-            };
-            match decision {
-                PolicyDecision::Allow => {
-                    if let Ok(cmd) = ContinueRequestParams::builder()
-                        .request_id(event.request_id.clone())
-                        .build()
-                    {
-                        let _ = page.execute(cmd).await;
-                    }
-                }
-                PolicyDecision::Deny(_reason) => {
-                    if let Ok(cmd) = FailRequestParams::builder()
-                        .request_id(event.request_id.clone())
-                        .error_reason(ErrorReason::BlockedByClient)
-                        .build()
-                    {
-                        let _ = page.execute(cmd).await;
-                    }
-                }
-            }
-        }
-    })
-}
-
 impl BrowserRuntime for ChromiumCdpRuntime {
     fn kind(&self) -> BrowserKind {
         BrowserKind::ChromiumCdp
     }
 
     fn capabilities(&self) -> Capabilities {
-        self.capabilities
+        // Dynamic health: a dead proxy means navigation is no longer
+        // enforced, so the claim drops immediately (Gate A M-C).
+        Capabilities {
+            navigate: self.capabilities.navigate && self.proxy_alive(),
+            ..self.capabilities
+        }
     }
 
     fn navigate(
@@ -383,50 +683,36 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                     "navigation scheme not allowed (http/https only): {url}"
                 )));
             }
-            // Containment gate (security review R-01/R-02): until the
-            // Gate A pinning proxy lands, navigation is refused on
-            // every launch path, grants included. The interception
-            // flow below is retained for Gate A to build on.
             if !self.capabilities.navigate {
                 return Err(RenderError::UnsupportedCapability(
                     "navigate disabled pending Gate A proxy pinning (security review M1/R-01)",
                 ));
             }
-            // Pre-check the main URL before the browser touches it
-            // (defence in depth; interception below re-checks every
-            // request including this one).
-            let main_decision = match resolve_for_policy(&url).await {
-                Ok((_host, ips)) => policy_decision(&url, &ips, &self.policy_grants),
-                Err(reason) => PolicyDecision::Deny(reason),
-            };
-            if let PolicyDecision::Deny(reason) = main_decision {
-                return Err(RenderError::NavigationFailed(format!(
-                    "blocked by render policy: {reason}"
-                )));
+            if !self.proxy_alive() {
+                return Err(RenderError::NavigationFailed(
+                    "render proxy unavailable (enforcement down)".to_string(),
+                ));
             }
-            // Fresh blank page, Fetch interception on, listener task
-            // running — only then navigate. Scope: this Page session's
-            // requests only; Chromium still re-resolves after continue
-            // (TOCTOU) and child targets are not covered (Gate A).
+            // Close the superseded page explicitly (no leaked pages
+            // holding paused sockets/DOM), then load fresh. All egress
+            // from `goto` traverses the filtering proxy.
+            if let Some(old) = self.page.take() {
+                let _ = old.close().await;
+            }
             let page = browser
                 .new_page("about:blank")
                 .await
                 .map_err(|e| RenderError::NavigationFailed(format!("new page: {e}")))?;
-            let pattern = RequestPattern::builder().url_pattern("*").build();
-            let enable = EnableParams::builder().patterns(vec![pattern]).build();
-            page.execute(enable)
-                .await
-                .map_err(|e| RenderError::NavigationFailed(format!("fetch enable: {e}")))?;
-            if let Some(old) = self.intercept_task.take() {
-                old.abort();
+            match page.goto(url.as_str()).await {
+                Ok(_) => {
+                    self.page = Some(page);
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = page.close().await;
+                    Err(RenderError::NavigationFailed(format!("goto {url}: {e}")))
+                }
             }
-            self.intercept_task =
-                Some(spawn_interception(page.clone(), self.policy_grants.clone()));
-            page.goto(url.as_str())
-                .await
-                .map_err(|e| RenderError::NavigationFailed(format!("goto {url}: {e}")))?;
-            self.page = Some(page);
-            Ok(())
         }
     }
 }
@@ -434,6 +720,9 @@ impl BrowserRuntime for ChromiumCdpRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn unlaunched_claims_nothing() {
@@ -458,119 +747,447 @@ mod tests {
         assert!(!is_navigation_scheme_allowed("data:text/html,hi"));
     }
 
-    fn grant(host: &str) -> Vec<PrivateHostGrant> {
-        vec![PrivateHostGrant {
-            hosts: vec![host.to_string()],
-            reason: "hermetic policy test".to_string(),
-        }]
+    fn rgrant(scheme: &str, host: &str, port: Option<u16>, reason: &str) -> RenderGrant {
+        RenderGrant {
+            scheme: scheme.to_string(),
+            host: host.to_string(),
+            port,
+            reason: reason.to_string(),
+        }
     }
 
     #[test]
-    fn policy_decision_public_and_grants() {
+    fn proxy_policy_grant_matching() {
         let public: IpAddr = "8.8.8.8".parse().unwrap();
-        assert_eq!(
-            policy_decision("https://example.com/a", &[public], &[]),
-            PolicyDecision::Allow
-        );
-        // Private needs the exact-host grant.
         let private: IpAddr = "10.0.0.1".parse().unwrap();
-        assert!(matches!(
-            policy_decision("http://10.0.0.1/x", &[private], &[]),
-            PolicyDecision::Deny(_)
-        ));
+        // Public without grant.
         assert_eq!(
-            policy_decision("http://10.0.0.1/x", &[private], &grant("10.0.0.1")),
+            proxy_policy_decision("https", "example.com", 443, &[public], &[]),
             PolicyDecision::Allow
         );
+        // Private needs exact scheme+host+port grant.
+        let g = vec![rgrant("http", "10.0.0.1", Some(8080), "internal fixture")];
+        assert_eq!(
+            proxy_policy_decision("http", "10.0.0.1", 8080, &[private], &g),
+            PolicyDecision::Allow
+        );
+        // Port mismatch denies.
         assert!(matches!(
-            policy_decision("http://10.0.0.1/x", &[private], &grant("example.com")),
+            proxy_policy_decision("http", "10.0.0.1", 9090, &[private], &g),
             PolicyDecision::Deny(_)
         ));
-        // Always-denied wins even under a grant.
-        let this_network: IpAddr = "0.0.0.1".parse().unwrap();
+        // Scheme mismatch denies (CONNECT is https).
         assert!(matches!(
-            policy_decision("http://0.0.0.1/x", &[this_network], &grant("0.0.0.1")),
+            proxy_policy_decision("https", "10.0.0.1", 8080, &[private], &g),
             PolicyDecision::Deny(_)
         ));
-        // Mixed answers reject (resolve-once rule).
+        // Blank reason grants nothing.
+        let blank = vec![rgrant("http", "10.0.0.1", Some(8080), "  ")];
+        assert!(matches!(
+            proxy_policy_decision("http", "10.0.0.1", 8080, &[private], &blank),
+            PolicyDecision::Deny(_)
+        ));
+        // Non-http(s) schemes deny outright.
+        assert!(matches!(
+            proxy_policy_decision("ftp", "example.com", 21, &[public], &[]),
+            PolicyDecision::Deny(_)
+        ));
+        // Always-denied wins even under a matching grant.
+        let always: IpAddr = "0.0.0.1".parse().unwrap();
+        let g0 = vec![rgrant("http", "0.0.0.1", None, "even this?")];
+        assert!(matches!(
+            proxy_policy_decision("http", "0.0.0.1", 80, &[always], &g0),
+            PolicyDecision::Deny(_)
+        ));
+        // Mixed answers reject (resolve-once rule via classifier).
         let loopback: IpAddr = "127.0.0.1".parse().unwrap();
         assert!(matches!(
-            policy_decision("https://example.com/", &[public, loopback], &[]),
+            proxy_policy_decision("https", "example.com", 443, &[public, loopback], &[]),
             PolicyDecision::Deny(_)
         ));
     }
 
-    #[test]
-    fn policy_decision_schemes_and_targets() {
-        let public: IpAddr = "8.8.8.8".parse().unwrap();
-        for url in [
-            "file:///etc/passwd",
-            "data:text/html,hi",
-            "ws://example.com/socket",
-            "ftp://example.com/x",
-        ] {
-            assert!(
-                matches!(
-                    policy_decision(url, &[public], &[]),
-                    PolicyDecision::Deny(_)
-                ),
-                "{url} must be denied"
-            );
+    /// Counting TCP server for proxy integration tests: accepts,
+    /// counts, then echoes one fixed HTTP response (or raw echo for
+    /// CONNECT tunnels when `echo` is set).
+    fn serve_counting(host: &str, body: &'static str) -> (u16, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind((host, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_thread = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                hits_thread.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if req.starts_with("CONNECT") || req.starts_with("ping") {
+                        // Tunnel echo mode: reflect bytes back.
+                        let _ = stream.write_all(&buf[..n]);
+                        let mut b2 = [0u8; 4096];
+                        if let Ok(n2) = stream.read(&mut b2) {
+                            let _ = stream.write_all(&b2[..n2]);
+                        }
+                    } else {
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    let _ = stream.flush();
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    type Decisions = Arc<std::sync::Mutex<Vec<PolicyDecision>>>;
+
+    fn capturing_audit() -> (Decisions, PolicyAudit) {
+        let decisions: Decisions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&decisions);
+        (
+            decisions,
+            Arc::new(move |d: PolicyDecision| sink.lock().unwrap().push(d)),
+        )
+    }
+
+    async fn read_until_close(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buf = [0u8; 4096];
+        let mut out = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
         }
-        // Redirect/subresource-shaped targets are classified by their
-        // own URL + addresses, never by the referrer: a grant for the
-        // origin host does not cover a link-local redirect target.
-        let metadata: IpAddr = "169.254.169.254".parse().unwrap();
-        assert!(matches!(
-            policy_decision(
-                "http://169.254.169.254/latest/meta-data/",
-                &[metadata],
-                &grant("example.com")
-            ),
-            PolicyDecision::Deny(_)
-        ));
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[tokio::test]
+    async fn proxy_denies_connect_without_connecting() {
+        let (evil_port, evil_hits) = serve_counting("127.0.0.2", "EVIL");
+        let (decisions, audit) = capturing_audit();
+        let (proxy_port, _task) = start_filtering_proxy(Vec::new(), Some(audit))
+            .await
+            .unwrap();
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+            .await
+            .unwrap();
+        client
+            .write_all(
+                format!(
+                    "CONNECT 127.0.0.2:{evil_port} HTTP/1.1\r\nHost: 127.0.0.2:{evil_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let response = read_until_close(&mut client).await;
+        assert!(
+            response.contains("403"),
+            "expected 403 deny, got: {response}"
+        );
         assert_eq!(
-            policy_decision(
-                "http://169.254.169.254/latest/meta-data/",
-                &[metadata],
-                &grant("169.254.169.254")
-            ),
-            PolicyDecision::Allow
+            evil_hits.load(Ordering::SeqCst),
+            0,
+            "denied target was connected"
+        );
+        let seen = decisions.lock().unwrap();
+        assert!(
+            seen.iter().any(|d| matches!(d, PolicyDecision::Deny(_))),
+            "audit should record the deny: {seen:?}"
         );
     }
 
-    /// S3 inventory execution point: `NYX_CHROMIUM_PATH=/path/to/chrome
-    /// cargo test -p nyx-render -- --ignored` (the s3-spike CI workflow
-    /// downloads a pinned Chrome-for-Testing build and runs exactly
-    /// this; see docs/phase1/spike-s3-inventory.md).
+    #[tokio::test]
+    async fn proxy_allows_granted_connect_and_absolute_get() {
+        let (good_port, good_hits) = serve_counting("127.0.0.1", "GOOD-BODY");
+        let grants = vec![
+            rgrant("https", "127.0.0.1", Some(good_port), "tunnel fixture"),
+            rgrant("http", "127.0.0.1", Some(good_port), "http fixture"),
+        ];
+        let (decisions, audit) = capturing_audit();
+        let (proxy_port, _task) = start_filtering_proxy(grants, Some(audit)).await.unwrap();
+
+        // CONNECT tunnel: 200, then bytes round-trip through the tunnel.
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+            .await
+            .unwrap();
+        client
+            .write_all(
+                format!(
+                    "CONNECT 127.0.0.1:{good_port} HTTP/1.1\r\nHost: 127.0.0.1:{good_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut head = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(3), client.read(&mut head))
+            .await
+            .unwrap()
+            .unwrap();
+        let head = String::from_utf8_lossy(&head[..n]).into_owned();
+        assert!(head.contains("200"), "expected 200 tunnel, got: {head}");
+        client.write_all(b"ping").await.unwrap();
+        let mut echo = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut echo))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&echo, b"ping");
+
+        // Absolute-URI GET forwarded to the pinned server.
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+            .await
+            .unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://127.0.0.1:{good_port}/page HTTP/1.1\r\nHost: 127.0.0.1:{good_port}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let response = read_until_close(&mut client).await;
+        assert!(response.contains("GOOD-BODY"), "response: {response}");
+        assert!(
+            good_hits.load(Ordering::SeqCst) >= 2,
+            "positive control: server must be hit"
+        );
+        let seen = decisions.lock().unwrap();
+        assert!(
+            seen.iter().filter(|d| **d == PolicyDecision::Allow).count() >= 2,
+            "audit should record allows: {seen:?}"
+        );
+    }
+
+    /// Loopback fixture pair for the S3 execution test: the good page
+    /// (127.0.0.1, granted in the enforced launch) references denied
+    /// subresources on 127.0.0.2 (counting server). Zero hits there is
+    /// the honest pre-connection block observable; a positive control
+    /// run with an evil-host grant proves the counter works and the
+    /// block is attributable to policy, not fixture breakage.
+    fn serve_s3_fixture() -> (String, u16, String, u16, Arc<AtomicUsize>) {
+        let respond = |mut stream: std::net::TcpStream, body: &str, ctype: &str| {
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let _ = path;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        };
+
+        // Denied-target server (127.0.0.2) with hit counting; serves a
+        // worker script at /w.js.
+        let evil_hits = Arc::new(AtomicUsize::new(0));
+        let evil_listener = TcpListener::bind("127.0.0.2:0").unwrap();
+        let evil_port = evil_listener.local_addr().unwrap().port();
+        let evil_thread = Arc::clone(&evil_hits);
+        std::thread::spawn(move || {
+            for stream in evil_listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                evil_thread.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    respond(
+                        stream,
+                        "postMessage('from-worker')",
+                        "application/javascript",
+                    )
+                });
+            }
+        });
+        let evil_base = format!("http://127.0.0.2:{evil_port}/");
+
+        // Good page server (127.0.0.1) referencing denied subresources.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = format!(
+            "<html><head><title>S3 fixture</title></head><body>\
+             <h1>NyxS3Fixture</h1>\
+             <img src=\"{evil_base}evil.png\">\
+             <script src=\"{evil_base}evil.js\"></script>\
+             <script>window.__nyxWorker='pending'; try {{ const w=new Worker('{evil_base}w.js'); \
+             w.onmessage=()=>window.__nyxWorker='loaded'; w.onerror=()=>window.__nyxWorker='error'; }} \
+             catch(e) {{ window.__nyxWorker='error'; }} \
+             window.__nyxWs='pending'; try {{ const s=new WebSocket('ws://127.0.0.2:{evil_port}/ws'); \
+             s.onopen=()=>window.__nyxWs='open'; s.onerror=()=>window.__nyxWs='error'; }} \
+             catch(e) {{ window.__nyxWs='error'; }}</script>\
+             </body></html>"
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let body = body.clone();
+                std::thread::spawn(move || respond(stream, &body, "text/html"));
+            }
+        });
+        (
+            format!("http://127.0.0.1:{port}/"),
+            port,
+            evil_base,
+            evil_port,
+            evil_hits,
+        )
+    }
+
+    async fn eval_string(page: &chromiumoxide::Page, expr: &str) -> Option<String> {
+        let result = page.evaluate(expr).await.ok()?;
+        result.into_value::<String>().ok()
+    }
+
+    async fn poll_until<Fut, FutOut>(
+        mut fut: impl FnMut() -> Fut,
+        timeout: Duration,
+    ) -> Option<FutOut>
+    where
+        Fut: std::future::Future<Output = Option<FutOut>>,
+    {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(value) = fut().await {
+                return Some(value);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// S3 inventory execution point (Gate A strengthened): positive
+    /// control first (granted denied-host → hits > 0 + worker loads),
+    /// then the enforced launch: granted page loads, denied
+    /// subresources/worker/WebSocket produce zero hits on the denied
+    /// counting server, direct denied navigation is refused
+    /// pre-connect, and `navigate` capability is asserted only after
+    /// the positive control passes. Run by the s3-spike workflow.
     #[tokio::test]
     #[ignore = "requires a Chromium binary; set NYX_CHROMIUM_PATH"]
     async fn launch_and_navigate_real_chromium() {
         let exe = std::env::var_os("NYX_CHROMIUM_PATH").map(PathBuf::from);
-        // Containerised spike runners (GitHub Actions) have no usable
-        // Chromium sandbox (zygote exits 134); the workflow opts in via
-        // NYX_CHROMIUM_NO_SANDBOX=1 — the documented container-only
-        // risk acceptance, scoped to the throwaway spike cell.
-        let mut rt = if std::env::var("NYX_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1") {
-            ChromiumCdpRuntime::launch_no_sandbox_with_policy(exe.as_deref(), grant("127.0.0.1"))
-                .await
-                .unwrap()
-        } else {
-            ChromiumCdpRuntime::launch_with_policy(exe.as_deref(), grant("127.0.0.1"))
-                .await
-                .unwrap()
+        let (base, good_port, evil_base, evil_port, evil_hits) = serve_s3_fixture();
+        let no_sandbox = std::env::var("NYX_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1");
+        let launch = |grants: Vec<RenderGrant>| {
+            let exe = exe.clone();
+            async move {
+                if no_sandbox {
+                    ChromiumCdpRuntime::launch_no_sandbox_with_policy(exe.as_deref(), grants).await
+                } else {
+                    ChromiumCdpRuntime::launch_with_policy(exe.as_deref(), grants).await
+                }
+            }
         };
-        // Containment (security review): navigate is NOT claimed on any
-        // launch path until Gate A proxy pinning lands; grants do not
-        // enable it, and navigate() refuses honestly.
-        assert!(!rt.capabilities().navigate);
-        assert!(!rt.capabilities().screenshot);
-        assert!(!rt.capabilities().input);
-        let err = rt.navigate("https://example.com").await.unwrap_err();
+
+        // Positive control: granting the denied host lets the worker
+        // script through — the counting server registers hits and the
+        // worker reports loaded. Without this, zero-hit assertions
+        // below would prove nothing.
+        let mut control = launch(vec![
+            rgrant("http", "127.0.0.1", Some(good_port), "s3 fixture page"),
+            rgrant("http", "127.0.0.2", Some(evil_port), "s3 positive control"),
+        ])
+        .await
+        .unwrap();
+        control.navigate(&base).await.unwrap();
         assert!(
-            matches!(err, RenderError::UnsupportedCapability(_)),
+            control.capabilities().navigate,
+            "enforced launch must claim navigate"
+        );
+        assert!(!control.capabilities().screenshot);
+        let control_page = control.page.clone().expect("page loaded");
+        let worker_state = poll_until(
+            || async {
+                let state = eval_string(&control_page, "window.__nyxWorker").await;
+                match state.as_deref() {
+                    Some("loaded") | Some("error") => state,
+                    _ => None,
+                }
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(
+            worker_state.as_deref(),
+            Some("loaded"),
+            "positive control worker should load when granted (hits so far: {})",
+            evil_hits.load(Ordering::SeqCst)
+        );
+        assert!(
+            evil_hits.load(Ordering::SeqCst) > 0,
+            "positive control: denied-host server must register hits when granted"
+        );
+
+        // Enforced launch (no grant for the denied host): page loads,
+        // every denied-origin attempt (img, script, worker, websocket)
+        // is failed at the proxy before connecting.
+        let hits_before = evil_hits.load(Ordering::SeqCst);
+        let mut rt = launch(vec![rgrant(
+            "http",
+            "127.0.0.1",
+            Some(good_port),
+            "s3 fixture page",
+        )])
+        .await
+        .unwrap();
+        rt.navigate(&base).await.unwrap();
+        let html = rt.page_content().await.unwrap();
+        assert!(
+            html.contains("NyxS3Fixture"),
+            "fixture page did not load: {html}"
+        );
+        let page = rt.page.clone().expect("page loaded");
+        // Deterministic completion: wait until both async probes settle
+        // (error expected under denial), bounded by deadline.
+        let settled = poll_until(
+            || async {
+                let worker = eval_string(&page, "window.__nyxWorker").await;
+                let ws = eval_string(&page, "window.__nyxWs").await;
+                match (worker.as_deref(), ws.as_deref()) {
+                    (Some(w), Some(s)) if w != "pending" && s != "pending" => {
+                        Some((w.to_string(), s.to_string()))
+                    }
+                    _ => None,
+                }
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(
+            settled.is_some(),
+            "worker/ws probes never settled (expected denied errors)"
+        );
+        assert_eq!(
+            evil_hits.load(Ordering::SeqCst),
+            hits_before,
+            "denied subresources/worker/ws reached the network"
+        );
+        assert!(
+            rt.capabilities().navigate,
+            "proxy alive: navigate stays claimed"
+        );
+
+        // Direct navigation to the denied host is refused at the proxy
+        // with zero new connections.
+        let err = rt.navigate(&evil_base).await.unwrap_err();
+        assert!(
+            matches!(err, RenderError::NavigationFailed(_)),
             "got {err:?}"
         );
+        assert_eq!(evil_hits.load(Ordering::SeqCst), hits_before);
     }
 
     use std::path::PathBuf;
