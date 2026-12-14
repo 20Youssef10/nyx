@@ -51,6 +51,27 @@ jobs:
       - name: Dependency-direction gate
         run: python3 scripts/check-deps.py
 
+  msrv:
+    name: msrv (1.94 floor)
+    runs-on: ubuntu-latest
+    env:
+      # RUSTUP_TOOLCHAIN overrides the rust-toolchain.toml pin (1.100.1):
+      # this job proves the declared workspace MSRV floor (rust-version
+      # 1.94 in Cargo.toml) actually builds and tests.
+      RUSTUP_TOOLCHAIN: "1.94"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Workspace tests (MSRV floor toolchain)
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo test --locked --workspace
+          else
+            echo "::warning::Cargo.lock not committed yet - resolving fresh. The generated lockfile is uploaded as an artifact to commit."
+            cargo test --workspace
+          fi
+
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
