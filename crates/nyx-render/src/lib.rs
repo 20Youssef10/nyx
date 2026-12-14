@@ -517,35 +517,68 @@ mod tests {
         );
     }
 
-    /// Loopback fixture page for the S3 execution test: carries a
-    /// marker plus denied subresources (link-local img, private script).
-    fn serve_s3_fixture() -> String {
+    /// Loopback fixture pair for the S3 execution test: the good page
+    /// (127.0.0.1, granted) references a subresource on 127.0.0.2 (NOT
+    /// granted — a different exact host), whose server counts hits.
+    /// Zero hits on the denied server is the honest observable that
+    /// Fetch interception failed the request before any connection:
+    /// `page_content()` alone cannot prove it, because the serialised
+    /// DOM still contains the blocked tag's own markup (observed in
+    /// spike run 49262087271).
+    fn serve_s3_fixture() -> (
+        String,
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let respond = |mut stream: std::net::TcpStream, body: &str| {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        };
+
+        // Denied-target server first so the good page can reference it.
+        let evil_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let evil_listener = TcpListener::bind("127.0.0.2:0").unwrap();
+        let evil_port = evil_listener.local_addr().unwrap().port();
+        let evil_hits_thread = std::sync::Arc::clone(&evil_hits);
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
+            for stream in evil_listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                evil_hits_thread.fetch_add(1, Ordering::SeqCst);
                 std::thread::spawn(move || {
-                    let mut buf = [0u8; 4096];
-                    let _ = stream.read(&mut buf);
-                    let body = "<html><head><title>S3 fixture</title></head><body>\
-                                <h1>NyxS3Fixture</h1>\
-                                <img src=\"http://169.254.169.254/latest/meta-data/\">\
-                                <script src=\"http://10.0.0.1/evil.js\"></script>\
-                                </body></html>";
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = stream.write_all(response.as_bytes());
-                    let _ = stream.flush();
+                    respond(stream, "<html><body>EVIL-SHOULD-NOT-LOAD</body></html>")
                 });
             }
         });
-        format!("http://127.0.0.1:{port}/")
+        let evil_base = format!("http://127.0.0.2:{evil_port}/");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = format!(
+            "<html><head><title>S3 fixture</title></head><body>\
+             <h1>NyxS3Fixture</h1>\
+             <img src=\"{evil_base}evil.png\">\
+             <script src=\"{evil_base}evil.js\"></script>\
+             </body></html>"
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let body = body.clone();
+                std::thread::spawn(move || respond(stream, &body));
+            }
+        });
+        (format!("http://127.0.0.1:{port}/"), evil_base, evil_hits)
     }
 
     /// S3 inventory execution point: `NYX_CHROMIUM_PATH=/path/to/chrome
@@ -556,7 +589,7 @@ mod tests {
     #[ignore = "requires a Chromium binary; set NYX_CHROMIUM_PATH"]
     async fn launch_and_navigate_real_chromium() {
         let exe = std::env::var_os("NYX_CHROMIUM_PATH").map(PathBuf::from);
-        let base = serve_s3_fixture();
+        let (base, evil_base, evil_hits) = serve_s3_fixture();
         // Containerised spike runners (GitHub Actions) have no usable
         // Chromium sandbox (zygote exits 134); the workflow opts in via
         // NYX_CHROMIUM_NO_SANDBOX=1 — the documented container-only
@@ -575,25 +608,25 @@ mod tests {
         assert!(rt.capabilities().navigate);
         assert!(!rt.capabilities().screenshot);
         assert!(!rt.capabilities().input);
-        // Loopback fixture page loads under its grant, with the denied
-        // subresources (link-local img, private script) failed closed
-        // by interception — the marker proves the page itself loaded.
+        // Loopback fixture page loads under its grant; its denied
+        // subresources (127.0.0.2 img+script) are failed closed by
+        // interception before any connection — the counting server
+        // must see zero hits, and the page marker proves loading.
         rt.navigate(&base).await.unwrap();
         let html = rt.page_content().await.unwrap();
         assert!(
             html.contains("NyxS3Fixture"),
             "fixture page did not load: {html}"
         );
-        assert!(
-            !html.contains("meta-data"),
-            "denied subresource content leaked into the page"
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            evil_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "denied subresource reached the network (interception did not fail it closed)"
         );
         // Direct navigation to a denied private target is refused
         // before the browser fetches it, and the previous page stays.
-        let err = rt
-            .navigate("http://169.254.169.254/latest/meta-data/")
-            .await
-            .unwrap_err();
+        let err = rt.navigate(&evil_base).await.unwrap_err();
         assert!(
             matches!(err, RenderError::NavigationFailed(_)),
             "got {err:?}"
