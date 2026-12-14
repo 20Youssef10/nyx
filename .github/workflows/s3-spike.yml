@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   s3:
-    name: s3 (real Chromium + Fetch interception)
+    name: s3 (real Chromium + filtering proxy)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:

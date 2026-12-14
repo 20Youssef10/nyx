@@ -33,9 +33,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The audit needs a committed Cargo.lock. Until the first CI run
-      # generates and commits it (Phase 0 bootstrap), this step is skipped
-      # with a visible notice rather than failed or hidden.
+      # The audit needs a committed Cargo.lock (landed): this guard
+      # only fires on a lockfile-less tree, skipping with a visible
+      # notice rather than failing.
       - name: Audit dependencies
         if: hashFiles('Cargo.lock') != ''
         uses: rustsec/audit-check@v2
