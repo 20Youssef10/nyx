@@ -176,17 +176,26 @@ async fn resolve_for_policy(url: &str) -> Result<(String, Vec<IpAddr>), String> 
 
 /// Chromium-family adapter over raw CDP via chromiumoxide (pinned `=0.9.1`).
 ///
-/// Navigation is enforceable only through the CDP Fetch interception
-/// installed by `navigate` (security review M1): every request the
-/// browser makes — main navigation, redirects, subresources, workers —
-/// is paused, policy-checked via [`policy_decision`] (fail-closed:
-/// block on deny, DNS failure, or policy error), and only then
-/// continued or failed. There is no navigation path that bypasses
-/// interception, which is what makes `capabilities.navigate = true`
-/// honest. All other capabilities stay `false` until probed
-/// (docs/phase1/spike-s3-inventory.md). `--no-sandbox` is available
-/// only through the explicit container opt-in
-/// ([`ChromiumCdpRuntime::launch_no_sandbox`]), never by default.
+/// **Capability status (security review, 14 Dec 2026): `navigate` is
+/// `false` on every launch path pending Gate A proxy pinning.**
+/// The CDP Fetch interception mechanism below exists and was proven
+/// for the owned Page session's main-document and img/script
+/// subresource requests at spike time (s3-spike run 49262816387), but
+/// it does **not** make navigation safe to claim: Chromium re-resolves
+/// hosts freely after `Fetch.continueRequest` (DNS-rebinding TOCTOU —
+/// the policy decision is made on *our* resolver answer, the browser
+/// connects on *its own*), DoH is untouched, and workers, service
+/// workers, WebSockets, popups/new targets, prerender and OOPIFs are
+/// separate CDP targets that page-session Fetch interception does not
+/// cover. `navigate()` therefore refuses with
+/// `UnsupportedCapability` while the capability is `false`, however
+/// the runtime was launched (grants included). The retained
+/// interception code is the starting point Gate A replaces/augments
+/// with a pinning filtering proxy. All other capabilities also stay
+/// `false` until probed (docs/phase1/spike-s3-inventory.md).
+/// `--no-sandbox` is available only through the explicit container
+/// opt-in ([`ChromiumCdpRuntime::launch_no_sandbox`]), never by
+/// default.
 pub struct ChromiumCdpRuntime {
     browser: Option<Browser>,
     page: Option<chromiumoxide::Page>,
@@ -216,9 +225,9 @@ impl ChromiumCdpRuntime {
     /// is never mandatory at this layer — callers decide
     /// managed/system/remote (`nyx doctor`).
     ///
-    /// `capabilities.navigate` is `true` because navigation exists only
-    /// behind the Fetch interception policy in `navigate`; every other
-    /// capability remains `false` until probed.
+    /// `capabilities.navigate` is `false` on every launch path until
+    /// Gate A (proxy pinning, security review R-01) lands — launch
+    /// grants do not enable navigation. See the struct docs.
     pub async fn launch(executable: Option<&Path>) -> Result<Self, RenderError> {
         Self::launch_inner(executable, false, Vec::new()).await
     }
@@ -275,13 +284,9 @@ impl ChromiumCdpRuntime {
         Ok(ChromiumCdpRuntime {
             browser: Some(browser),
             page: None,
-            // navigate is claimed only because navigate() installs
-            // fail-closed Fetch interception before any navigation;
-            // everything else stays unprobed/false (M1/S3).
-            capabilities: Capabilities {
-                navigate: true,
-                ..Capabilities::default()
-            },
+            // Containment (security review): navigate stays false on
+            // every launch path until Gate A proxy pinning lands.
+            capabilities: Capabilities::default(),
             policy_grants: grants,
             intercept_task: None,
         })
@@ -306,10 +311,17 @@ fn is_navigation_scheme_allowed(url: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-/// Spawn the per-page Fetch interception loop: every paused request is
-/// resolved once, policy-checked, and continued or failed (fail-closed
-/// on deny, DNS failure, or policy error). Runs until aborted (next
-/// navigation) or the page's event stream ends.
+/// Spawn the per-page Fetch interception loop: every paused request
+/// on this Page session is resolved once, policy-checked, and
+/// continued or failed (fail-closed on deny, DNS failure, or policy
+/// error). Runs until aborted (next navigation) or the page's event
+/// stream ends.
+///
+/// Scope limits (Gate A motivation): this gates only the owned Page
+/// target's requests. Chromium re-resolves hosts after
+/// `Fetch.continueRequest` (no IP pinning — rebinding TOCTOU remains
+/// until the Gate A proxy), and workers/service workers/WebSockets/
+/// popups/prerender/OOPIFs are separate targets this loop never sees.
 fn spawn_interception(
     page: chromiumoxide::Page,
     grants: Vec<PrivateHostGrant>,
@@ -371,6 +383,15 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                     "navigation scheme not allowed (http/https only): {url}"
                 )));
             }
+            // Containment gate (security review R-01/R-02): until the
+            // Gate A pinning proxy lands, navigation is refused on
+            // every launch path, grants included. The interception
+            // flow below is retained for Gate A to build on.
+            if !self.capabilities.navigate {
+                return Err(RenderError::UnsupportedCapability(
+                    "navigate disabled pending Gate A proxy pinning (security review M1/R-01)",
+                ));
+            }
             // Pre-check the main URL before the browser touches it
             // (defence in depth; interception below re-checks every
             // request including this one).
@@ -384,8 +405,9 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                 )));
             }
             // Fresh blank page, Fetch interception on, listener task
-            // running — only then navigate, so no request (main,
-            // redirect, subresource, worker) can escape classification.
+            // running — only then navigate. Scope: this Page session's
+            // requests only; Chromium still re-resolves after continue
+            // (TOCTOU) and child targets are not covered (Gate A).
             let page = browser
                 .new_page("about:blank")
                 .await
@@ -517,70 +539,6 @@ mod tests {
         );
     }
 
-    /// Loopback fixture pair for the S3 execution test: the good page
-    /// (127.0.0.1, granted) references a subresource on 127.0.0.2 (NOT
-    /// granted — a different exact host), whose server counts hits.
-    /// Zero hits on the denied server is the honest observable that
-    /// Fetch interception failed the request before any connection:
-    /// `page_content()` alone cannot prove it, because the serialised
-    /// DOM still contains the blocked tag's own markup (observed in
-    /// spike run 49262087271).
-    fn serve_s3_fixture() -> (
-        String,
-        String,
-        std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    ) {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let respond = |mut stream: std::net::TcpStream, body: &str| {
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-        };
-
-        // Denied-target server first so the good page can reference it.
-        let evil_hits = std::sync::Arc::new(AtomicUsize::new(0));
-        let evil_listener = TcpListener::bind("127.0.0.2:0").unwrap();
-        let evil_port = evil_listener.local_addr().unwrap().port();
-        let evil_hits_thread = std::sync::Arc::clone(&evil_hits);
-        std::thread::spawn(move || {
-            for stream in evil_listener.incoming() {
-                let Ok(stream) = stream else { continue };
-                evil_hits_thread.fetch_add(1, Ordering::SeqCst);
-                std::thread::spawn(move || {
-                    respond(stream, "<html><body>EVIL-SHOULD-NOT-LOAD</body></html>")
-                });
-            }
-        });
-        let evil_base = format!("http://127.0.0.2:{evil_port}/");
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let body = format!(
-            "<html><head><title>S3 fixture</title></head><body>\
-             <h1>NyxS3Fixture</h1>\
-             <img src=\"{evil_base}evil.png\">\
-             <script src=\"{evil_base}evil.js\"></script>\
-             </body></html>"
-        );
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { continue };
-                let body = body.clone();
-                std::thread::spawn(move || respond(stream, &body));
-            }
-        });
-        (format!("http://127.0.0.1:{port}/"), evil_base, evil_hits)
-    }
-
     /// S3 inventory execution point: `NYX_CHROMIUM_PATH=/path/to/chrome
     /// cargo test -p nyx-render -- --ignored` (the s3-spike CI workflow
     /// downloads a pinned Chrome-for-Testing build and runs exactly
@@ -589,7 +547,6 @@ mod tests {
     #[ignore = "requires a Chromium binary; set NYX_CHROMIUM_PATH"]
     async fn launch_and_navigate_real_chromium() {
         let exe = std::env::var_os("NYX_CHROMIUM_PATH").map(PathBuf::from);
-        let (base, evil_base, evil_hits) = serve_s3_fixture();
         // Containerised spike runners (GitHub Actions) have no usable
         // Chromium sandbox (zygote exits 134); the workflow opts in via
         // NYX_CHROMIUM_NO_SANDBOX=1 — the documented container-only
@@ -603,38 +560,16 @@ mod tests {
                 .await
                 .unwrap()
         };
-        // M1: navigate is claimed only behind Fetch interception; every
-        // other capability stays unprobed/false.
-        assert!(rt.capabilities().navigate);
+        // Containment (security review): navigate is NOT claimed on any
+        // launch path until Gate A proxy pinning lands; grants do not
+        // enable it, and navigate() refuses honestly.
+        assert!(!rt.capabilities().navigate);
         assert!(!rt.capabilities().screenshot);
         assert!(!rt.capabilities().input);
-        // Loopback fixture page loads under its grant; its denied
-        // subresources (127.0.0.2 img+script) are failed closed by
-        // interception before any connection — the counting server
-        // must see zero hits, and the page marker proves loading.
-        rt.navigate(&base).await.unwrap();
-        let html = rt.page_content().await.unwrap();
+        let err = rt.navigate("https://example.com").await.unwrap_err();
         assert!(
-            html.contains("NyxS3Fixture"),
-            "fixture page did not load: {html}"
-        );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(
-            evil_hits.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "denied subresource reached the network (interception did not fail it closed)"
-        );
-        // Direct navigation to a denied private target is refused
-        // before the browser fetches it, and the previous page stays.
-        let err = rt.navigate(&evil_base).await.unwrap_err();
-        assert!(
-            matches!(err, RenderError::NavigationFailed(_)),
+            matches!(err, RenderError::UnsupportedCapability(_)),
             "got {err:?}"
-        );
-        let html = rt.page_content().await.unwrap();
-        assert!(
-            html.contains("NyxS3Fixture"),
-            "previous page should survive a denied navigation"
         );
     }
 
