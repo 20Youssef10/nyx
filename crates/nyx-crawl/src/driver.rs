@@ -213,7 +213,7 @@ pub async fn run_crawl(
         .enqueue_frontier(job_id, &canonical_seeds, 0, now_unix())
         .await?;
 
-    let mut cache = RobotsCache::new();
+    let cache = RobotsCache::new();
     let mut last_fetch_by_host: HashMap<String, i64> = HashMap::new();
     let mut delay_floor_by_host: HashMap<String, i64> = HashMap::new();
 
@@ -240,7 +240,7 @@ pub async fn run_crawl(
             }
         }
 
-        let outcome = fetch_url_with_cache(&claim.url, &cfg.fetch, &mut cache).await;
+        let outcome = fetch_url_with_cache(&claim.url, &cfg.fetch, &cache).await;
         last_fetch_by_host.insert(host.clone(), now_unix());
         match outcome {
             Ok(fetched) => {

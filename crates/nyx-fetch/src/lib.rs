@@ -576,9 +576,15 @@ fn ua_token(user_agent: &str) -> String {
 /// negative TTL for transient failures — data-model §6, F-10/F-14).
 /// Keys are origin + user-agent token: rules parsed for one agent are
 /// never reused for another.
+///
+/// Internally synchronised (`std::sync::Mutex`): safe to share across
+/// concurrent fetch tasks via `Arc`. The lock is held only for brief
+/// lookup/insert critical sections — never across the robots network
+/// fetch — so concurrent duplicate robots fetches for one host are
+/// benign (last insert wins) and semantics are unchanged.
 #[derive(Debug, Default)]
 pub struct RobotsCache {
-    entries: HashMap<String, (RobotsRules, Instant, Duration)>,
+    entries: std::sync::Mutex<HashMap<String, (RobotsRules, Instant, Duration)>>,
 }
 
 impl RobotsCache {
@@ -591,18 +597,29 @@ impl RobotsCache {
         format!("{origin}\n{}", ua_token(user_agent))
     }
 
-    fn fresh(&self, key: &str) -> Option<&RobotsRules> {
+    fn lock_entries(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, (RobotsRules, Instant, Duration)>> {
+        // Poison-tolerant: a panicked holder must not wedge the cache.
         self.entries
-            .get(key)
-            .filter(|(_, at, ttl)| at.elapsed() < *ttl)
-            .map(|(rules, _, _)| rules)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn insert(&mut self, key: String, rules: RobotsRules, ttl: Duration) {
+    fn fresh(&self, key: &str) -> Option<RobotsRules> {
+        let entries = self.lock_entries();
+        entries
+            .get(key)
+            .filter(|(_, at, ttl)| at.elapsed() < *ttl)
+            .map(|(rules, _, _)| rules.clone())
+    }
+
+    fn insert(&self, key: String, rules: RobotsRules, ttl: Duration) {
+        let mut entries = self.lock_entries();
         // Evict expired entries on insert so attacker-chosen unique
         // origins cannot grow the map without bound (F-14).
-        self.entries.retain(|_, (_, at, ttl)| at.elapsed() < *ttl);
-        self.entries.insert(key, (rules, Instant::now(), ttl));
+        entries.retain(|_, (_, at, ttl)| at.elapsed() < *ttl);
+        entries.insert(key, (rules, Instant::now(), ttl));
     }
 
     /// Cached `Crawl-delay` for `origin` + agent, when a fresh entry
@@ -610,7 +627,7 @@ impl RobotsCache {
     /// the frontier delay floor (F-13).
     pub fn crawl_delay_secs(&self, origin: &str, user_agent: &str) -> Option<u64> {
         self.fresh(&Self::key(origin, user_agent))
-            .and_then(RobotsRules::crawl_delay_secs)
+            .and_then(|rules| rules.crawl_delay_secs())
     }
 }
 
@@ -727,7 +744,7 @@ fn verify_peer(resp: &reqwest::Response, ips: &[IpAddr], host: &str) -> Result<(
 /// resolve-once/check/pin/peer-verify discipline as the main fetch.
 /// The only error propagated is `Timeout` (the shared deadline).
 async fn fetch_robots(
-    cache: &mut RobotsCache,
+    cache: &RobotsCache,
     origin: &reqwest::Url,
     opts: &FetchOptions,
     deadline: Instant,
@@ -738,7 +755,7 @@ async fn fetch_robots(
         return Ok(rules.clone());
     }
     let negative_key = key.clone();
-    let negative = move |cache: &mut RobotsCache| {
+    let negative = move |cache: &RobotsCache| {
         let rules = RobotsRules::default();
         cache.insert(negative_key.clone(), rules.clone(), ROBOTS_NEGATIVE_TTL);
         rules
@@ -844,8 +861,8 @@ async fn fetch_robots(
 /// revalidation, and the size guard. Thin wrapper over
 /// [`fetch_url_with_cache`] with a throwaway robots cache.
 pub async fn fetch_url(url: &str, opts: &FetchOptions) -> Result<FetchOutcome, FetchError> {
-    let mut cache = RobotsCache::new();
-    fetch_url_with_cache(url, opts, &mut cache).await
+    let cache = RobotsCache::new();
+    fetch_url_with_cache(url, opts, &cache).await
 }
 
 /// Fetch one URL, reusing `cache` for robots.txt across calls (one fetch
@@ -853,7 +870,7 @@ pub async fn fetch_url(url: &str, opts: &FetchOptions) -> Result<FetchOutcome, F
 pub async fn fetch_url_with_cache(
     url: &str,
     opts: &FetchOptions,
-    cache: &mut RobotsCache,
+    cache: &RobotsCache,
 ) -> Result<FetchOutcome, FetchError> {
     let mut current =
         reqwest::Url::parse(url).map_err(|e| FetchError::InvalidUrl(format!("{url}: {e}")))?;
@@ -1354,9 +1371,9 @@ Disallow: /
                 (200, None, "page".to_string())
             }
         });
-        let mut cache = RobotsCache::new();
+        let cache = RobotsCache::new();
         for _ in 0..2 {
-            let out = fetch_url_with_cache(&format!("{base}/page"), &fixture_opts(), &mut cache)
+            let out = fetch_url_with_cache(&format!("{base}/page"), &fixture_opts(), &cache)
                 .await
                 .unwrap();
             assert_eq!(out.status, 200);
@@ -1364,6 +1381,47 @@ Disallow: /
         // One (failed) robots fetch, negatively cached; never allow-all 6h.
         assert_eq!(count_seen(&seen, "/robots.txt"), 1);
         assert_eq!(count_seen(&seen, "/page"), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_fetches_share_robots_cache() {
+        // Batch B step 1: RobotsCache is internally synchronised;
+        // concurrent duplicate robots fetches are benign (last insert
+        // wins), and afterwards the shared cache serves hits.
+        let (base, seen) = serve_fixture(|path, _| {
+            if path == "/robots.txt" {
+                (200, None, "User-agent: *\nAllow: /\n".to_string())
+            } else {
+                (200, None, "page".to_string())
+            }
+        });
+        let cache = std::sync::Arc::new(RobotsCache::new());
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cache = std::sync::Arc::clone(&cache);
+            let url = format!("{base}/page");
+            handles.push(tokio::spawn(async move {
+                fetch_url_with_cache(&url, &fixture_opts(), &cache).await
+            }));
+        }
+        for handle in handles {
+            let out = handle.await.unwrap().unwrap();
+            assert_eq!(out.status, 200);
+        }
+        let robots_before = count_seen(&seen, "/robots.txt");
+        assert!(
+            robots_before >= 1,
+            "robots must have been fetched at least once"
+        );
+        let out = fetch_url_with_cache(&format!("{base}/page"), &fixture_opts(), &cache)
+            .await
+            .unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(
+            count_seen(&seen, "/robots.txt"),
+            robots_before,
+            "settled cache must serve the follow-up fetch without refetching robots"
+        );
     }
 
     #[tokio::test]
@@ -1379,8 +1437,8 @@ Disallow: /
                 (200, None, "page".to_string())
             }
         });
-        let mut cache = RobotsCache::new();
-        let out = fetch_url_with_cache(&format!("{base}/page"), &fixture_opts(), &mut cache)
+        let cache = RobotsCache::new();
+        let out = fetch_url_with_cache(&format!("{base}/page"), &fixture_opts(), &cache)
             .await
             .unwrap();
         assert_eq!(out.crawl_delay_secs, Some(7));

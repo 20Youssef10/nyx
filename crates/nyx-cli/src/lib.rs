@@ -312,8 +312,8 @@ pub async fn fetch_page(
     timeout_ms: u32,
 ) -> Result<(String, String), FetchError> {
     let opts = fetch_options(timeout_ms, private_grants, robots_override);
-    let mut cache = nyx_fetch::RobotsCache::new();
-    let outcome = nyx_fetch::fetch_url_with_cache(url, &opts, &mut cache).await?;
+    let cache = nyx_fetch::RobotsCache::new();
+    let outcome = nyx_fetch::fetch_url_with_cache(url, &opts, &cache).await?;
     Ok((
         String::from_utf8_lossy(&outcome.body).into_owned(),
         outcome.final_url,
