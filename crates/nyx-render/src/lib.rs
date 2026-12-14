@@ -1172,6 +1172,21 @@ mod tests {
         .await
         .unwrap();
         control.navigate(&base).await.unwrap();
+        // Diagnostic (spike run 49280717730: zero proxy decisions —
+        // flags apparently not reaching Chrome): dump the actual
+        // chrome command lines from /proc so the next run log shows
+        // exactly which switches the process received.
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let cmdline = entry.path().join("cmdline");
+                if let Ok(bytes) = std::fs::read(&cmdline) {
+                    let text = String::from_utf8_lossy(&bytes).replace('\0', " ");
+                    if text.contains("chrome-linux64/chrome") && !text.contains("--type=") {
+                        eprintln!("CHROME_CMDLINE: {text}");
+                    }
+                }
+            }
+        }
         assert!(
             control.capabilities().navigate,
             "enforced launch must claim navigate"
