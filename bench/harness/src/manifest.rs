@@ -61,9 +61,11 @@ pub struct LedgerFile {
 }
 
 /// One rights-ledger entry. All §2.4 fields are required keys in the
-/// JSON (serde rejects a missing key at load); `captured_at` may be
-/// JSON `null` for authored/synthetic artefacts but the key must be
-/// present. Non-blank values are validated in [`validate`].
+/// JSON (serde rejects a missing key at load) except `captured_at`,
+/// whose `Option` type makes a missing key parse as `None` exactly
+/// like explicit JSON `null` (tolerated: authored artefacts have no
+/// capture date either way). Non-blank values are validated in
+/// [`validate`].
 #[derive(Debug, Clone, Deserialize)]
 pub struct LedgerEntry {
     /// Entry id referenced by manifest pages.
@@ -79,6 +81,11 @@ pub struct LedgerEntry {
     /// Permission basis.
     pub permission_basis: String,
     /// Capture date, or `null` for authored/generated artefacts.
+    /// Serde treats `Option` fields as implicitly optional: a missing
+    /// key parses as `None` exactly like an explicit `null`, so key
+    /// presence is **not** enforced for this field (all other fields
+    /// above are required keys). Tolerated deliberately: authored
+    /// fixtures have no capture date either way.
     pub captured_at: Option<serde_json::Value>,
     /// Robots status recorded at capture.
     pub robots_status_at_capture: String,
@@ -260,5 +267,90 @@ mod tests {
             sha256_hex(b"hello"),
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    fn entry_json(captured_at: Option<serde_json::Value>) -> String {
+        let mut entry = serde_json::json!({
+            "id": "e1",
+            "artefact": "fixture-site/x.html",
+            "source_type": "hand-authored",
+            "origin": "in-repo",
+            "licence": "Apache-2.0",
+            "permission_basis": "project-authored",
+            "robots_status_at_capture": "n/a",
+            "redistribution": "allowed",
+            "takedown": "open issue",
+        });
+        if let Some(value) = captured_at {
+            entry["captured_at"] = value;
+        }
+        serde_json::to_string(&serde_json::json!({"entries": [entry]})).unwrap()
+    }
+
+    #[test]
+    fn captured_at_null_and_missing_both_parse() {
+        // QA §B5: serde Option fields default missing -> None, exactly
+        // like explicit null (tolerated for authored artefacts).
+        let null_case = entry_json(Some(serde_json::Value::Null));
+        let missing_case = entry_json(None);
+        assert!(
+            serde_json::from_str::<LedgerFile>(&null_case).is_ok(),
+            "captured_at null should parse"
+        );
+        assert!(
+            serde_json::from_str::<LedgerFile>(&missing_case).is_ok(),
+            "captured_at missing should parse as None (Option default)"
+        );
+    }
+
+    #[test]
+    fn missing_licence_key_fails_load() {
+        // Entry JSON without the licence key at all must not parse.
+        let json = r#"{"entries":[{"id":"e1","artefact":"fixture-site/x.html","source_type":"hand-authored","origin":"in-repo","permission_basis":"project-authored","robots_status_at_capture":"n/a","redistribution":"allowed","takedown":"open issue"}]}"#;
+        assert!(
+            serde_json::from_str::<LedgerFile>(json).is_err(),
+            "missing licence key must fail deserialisation"
+        );
+    }
+
+    #[test]
+    fn blank_required_fields_fail_validation() {
+        let dir =
+            std::env::temp_dir().join(format!("nyx-bench-ledger-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = Manifest {
+            corpus: None,
+            scorer: None,
+            pages: Vec::new(),
+        };
+        for field in ["licence", "permission_basis", "takedown"] {
+            let mut entry = LedgerEntry {
+                id: "e1".to_string(),
+                artefact: "fixture-site/x.html".to_string(),
+                source_type: "hand-authored".to_string(),
+                origin: "in-repo".to_string(),
+                licence: "Apache-2.0".to_string(),
+                permission_basis: "project-authored".to_string(),
+                captured_at: None,
+                robots_status_at_capture: "n/a".to_string(),
+                redistribution: "allowed".to_string(),
+                sha256: None,
+                takedown: "open issue".to_string(),
+            };
+            match field {
+                "licence" => entry.licence = String::new(),
+                "permission_basis" => entry.permission_basis = "  ".to_string(),
+                _ => entry.takedown = String::new(),
+            }
+            let ledger = LedgerFile {
+                entries: vec![entry],
+            };
+            let errors = validate(&dir, &manifest, &ledger).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.contains(field)),
+                "blank {field} should fail validation, got: {errors:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
