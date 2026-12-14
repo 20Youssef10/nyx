@@ -646,13 +646,17 @@ impl ChromiumCdpRuntime {
         // profile dir per launch (proxy port is unique):
         // chromiumoxide's shared default collides when two runtimes
         // coexist (SingletonLock). Profiles are not persisted (v0).
+        // NOTE: chromiumoxide prepends "--" to every config arg
+        // (observed in spike run 49281207742's /proc cmdline dump:
+        // our "--proxy-server=…" arrived as "----proxy-server=…"
+        // and was inert). Pass bare `name=value` switch bodies.
         builder = builder.args(vec![
-            format!("--proxy-server=http://{proxy_host}:{proxy_port}"),
-            "--proxy-bypass-list=<-loopback>".to_string(),
-            "--disable-features=DnsOverHttps,AsyncDns,BuiltInDnsClient".to_string(),
-            "--disable-dns-over-https".to_string(),
+            format!("proxy-server=http://{proxy_host}:{proxy_port}"),
+            "proxy-bypass-list=<-loopback>".to_string(),
+            "disable-features=DnsOverHttps,AsyncDns,BuiltInDnsClient".to_string(),
+            "disable-dns-over-https".to_string(),
             format!(
-                "--user-data-dir={}",
+                "user-data-dir={}",
                 std::env::temp_dir()
                     .join(format!("nyx-chromium-{}-{proxy_port}", std::process::id()))
                     .display()
