@@ -332,6 +332,26 @@ async fn process_claim(
                 &nyx_extract::ExtractOptions::default(),
             );
             let simhash = simhash_of_text(&extraction.markdown);
+            // Append BEFORE completing the claim (Batch C2 shake-out fix):
+            // append is idempotent on (job_id, url_key), so a crash
+            // between append and complete re-fetches the page on resume
+            // and the duplicate append is ignored — no dataset loss.
+            // The reverse order loses items permanently: a kill after
+            // complete_frontier but before append leaves the page `done`
+            // (never refetched) with no dataset row (observed: 196/200
+            // dataset items with frontier done=200 after SIGKILL).
+            let appended = store
+                .append_dataset_item(
+                    job_id,
+                    &shared.dataset,
+                    &claim.url,
+                    snapshot_id.as_deref().unwrap_or_default(),
+                    now_unix(),
+                )
+                .await?;
+            if appended {
+                shared.dataset_items.fetch_add(1, Ordering::SeqCst);
+            }
             let completed = store
                 .complete_frontier(
                     claim,
@@ -363,18 +383,6 @@ async fn process_claim(
                         now_unix(),
                     )
                     .await?;
-                let appended = store
-                    .append_dataset_item(
-                        job_id,
-                        &shared.dataset,
-                        &claim.url,
-                        snapshot_id.as_deref().unwrap_or_default(),
-                        now_unix(),
-                    )
-                    .await?;
-                if appended {
-                    shared.dataset_items.fetch_add(1, Ordering::SeqCst);
-                }
                 // Enqueue is gated by depth/scope only — NOT by the
                 // done gate. Gating enqueue on done<max_pages starves
                 // the frontier at the boundary (the last completed
