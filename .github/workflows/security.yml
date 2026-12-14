@@ -1,10 +1,25 @@
 name: Security
 
+# CI diet (14 Dec 2026): cargo-audit only needs to run when the
+# lockfile (or this workflow) changes, plus a weekly sweep for new
+# advisories against the unchanged lock. Previously it compiled
+# cargo-audit from source on every push (docs/code included) and
+# burned Actions minutes for zero signal.
+
 on:
   push:
     branches: [main]
+    paths:
+      - Cargo.lock
+      - .github/workflows/security.yml
   pull_request:
     branches: [main]
+    paths:
+      - Cargo.lock
+      - .github/workflows/security.yml
+  schedule:
+    - cron: "23 5 * * 1" # Mondays 05:23 UTC: weekly advisory sweep
+  workflow_dispatch:
 
 permissions:
   contents: read
