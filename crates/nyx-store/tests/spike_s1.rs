@@ -16,7 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nyx_store::{
-    worst_case_busy_wait_ms, Store, StoreError, DEFAULT_BUSY_TIMEOUT_MS, DEFAULT_MAX_RETRIES,
+    worst_case_busy_wait_ms, JobClaim, Store, StoreError, DEFAULT_BUSY_TIMEOUT_MS,
+    DEFAULT_MAX_RETRIES,
 };
 use sqlx::Connection as _;
 
@@ -41,6 +42,70 @@ fn temp_db(tag: &str) -> PathBuf {
 }
 
 const T0: i64 = 1_700_000_000;
+
+/// Bounded test-level retry for transient `Busy` under multi-pool
+/// contention: the store surfaces `storage_busy` after its internal
+/// budget (the production contract); race tests then retry the call,
+/// as a real caller would, with a hard cap so a wedged DB fails fast.
+async fn claim_retrying_busy(
+    store: &Store,
+    owner: &str,
+    lease_ttl_secs: i64,
+    now: i64,
+) -> Option<JobClaim> {
+    for _ in 0..200 {
+        match store.claim_next_job(owner, lease_ttl_secs, now).await {
+            Ok(v) => return v,
+            Err(StoreError::Busy) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("claim failed: {e:?}"),
+        }
+    }
+    panic!("claim_next_job stayed Busy after 200 retries");
+}
+
+async fn acquire_retrying_busy(
+    store: &Store,
+    owner: &str,
+    lease_ttl_secs: i64,
+    now: i64,
+) -> Option<i64> {
+    for _ in 0..200 {
+        match store
+            .acquire_scheduler_lease(owner, lease_ttl_secs, now)
+            .await
+        {
+            Ok(v) => return v,
+            Err(StoreError::Busy) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("acquire failed: {e:?}"),
+        }
+    }
+    panic!("acquire_scheduler_lease stayed Busy after 200 retries");
+}
+
+async fn fire_retrying_busy(
+    store: &Store,
+    owner: &str,
+    fencing_token: i64,
+    max_per_schedule: usize,
+    now: i64,
+) -> Result<usize, StoreError> {
+    for _ in 0..200 {
+        match store
+            .fire_due_schedules(owner, fencing_token, max_per_schedule, now)
+            .await
+        {
+            Err(StoreError::Busy) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            other => return other,
+        }
+    }
+    panic!("fire_due_schedules stayed Busy after 200 retries");
+}
 
 #[tokio::test]
 async fn claim_race_is_exactly_once() {
@@ -213,9 +278,14 @@ async fn claim_race_multi_store_is_exactly_once() {
         handles.push(tokio::spawn(async move {
             let store = Store::connect(&db).await.unwrap();
             barrier.wait().await;
+            // Tiny deterministic stagger (0–14ms by worker) so lock
+            // acquisitions spread enough for SQLite's writer to make
+            // progress; the barrier still releases all tasks together
+            // and contention/Busy-retry is exercised via the helper.
+            tokio::time::sleep(Duration::from_millis(worker as u64 * 2)).await;
             let owner = format!("worker-{worker}");
             let mut claimed = Vec::new();
-            while let Some(claim) = store.claim_next_job(&owner, 60, T0).await.unwrap() {
+            while let Some(claim) = claim_retrying_busy(&store, &owner, 60, T0).await {
                 claimed.push(claim.job_id);
             }
             claimed
@@ -252,16 +322,11 @@ async fn scheduler_race_multi_store_fires_exactly_once() {
         handles.push(tokio::spawn(async move {
             let store = Store::connect(&db).await.unwrap();
             barrier.wait().await;
-            let token = store
-                .acquire_scheduler_lease(name, 1_000, T0)
-                .await
-                .unwrap();
+            let token = acquire_retrying_busy(&store, name, 1_000, T0).await;
             // Both tickers now fire at the same instant; only the lease
             // holder may insert.
             barrier.wait().await;
-            let fired = store
-                .fire_due_schedules(name, token.unwrap_or(0), 100, T0 + 590)
-                .await;
+            let fired = fire_retrying_busy(&store, name, token.unwrap_or(0), 100, T0 + 590).await;
             (token.is_some(), fired)
         }));
     }
