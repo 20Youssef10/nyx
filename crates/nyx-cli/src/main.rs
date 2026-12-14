@@ -74,6 +74,32 @@ enum Command {
         /// Concurrent crawl workers (default 4).
         #[arg(long)]
         workers: Option<u32>,
+        /// Stable job id (default: generated per invocation). Reusing
+        /// the same id on a later invocation resumes the same job —
+        /// the kill-9/restart contract the bench relies on.
+        #[arg(long = "job-id")]
+        job_id: Option<String>,
+        /// Minimum per-host delay between fetch starts, seconds
+        /// (default 1; 0 = no driver-imposed delay, robots
+        /// `Crawl-delay` floors still apply).
+        #[arg(long = "politeness-delay-secs")]
+        politeness_delay_secs: Option<i64>,
+        /// Grant private/loopback fetching for this exact host only
+        /// (requires --allow-private-reason; net:private grant, §10).
+        #[arg(long = "allow-private-host")]
+        allow_private_host: Vec<String>,
+        /// Recorded reason for --allow-private-host (required with it).
+        #[arg(long = "allow-private-reason")]
+        allow_private_reason: Option<String>,
+        /// Bypass robots.txt (requires --reason + --robots-attestation).
+        #[arg(long = "override-robots")]
+        override_robots: bool,
+        /// Recorded reason for --override-robots.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Target-authorisation attestation for --override-robots.
+        #[arg(long = "robots-attestation")]
+        robots_attestation: Option<String>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -397,17 +423,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             depth,
             dataset,
             workers,
+            job_id: job_id_opt,
+            politeness_delay_secs,
+            allow_private_host,
+            allow_private_reason,
+            override_robots,
+            reason,
+            robots_attestation,
             json,
         }) => {
-            let cfg = nyx_cli::CrawlConfig {
+            let (private_grants, robots_override) = build_grants(
+                &allow_private_host,
+                &allow_private_reason,
+                override_robots,
+                &reason,
+                &robots_attestation,
+            );
+            let mut cfg = nyx_cli::CrawlConfig {
                 max_pages: max_pages.map(|n| n as usize).unwrap_or(100),
                 max_depth: depth.map(|n| n as usize).unwrap_or(3),
                 workers: workers.map(|n| n as usize).unwrap_or(4),
                 dataset: dataset.clone(),
+                politeness_delay_secs: politeness_delay_secs.unwrap_or(1),
                 ..nyx_cli::CrawlConfig::default()
             };
+            cfg.fetch.private_grants = private_grants;
+            cfg.fetch.robots_override = robots_override;
             let db_path = nyx_cli::default_db_path();
-            let job_id = format!("cli-crawl-{}-{}", nyx_store::now_unix(), std::process::id());
+            let job_id = job_id_opt.unwrap_or_else(|| {
+                format!("cli-crawl-{}-{}", nyx_store::now_unix(), std::process::id())
+            });
             let dataset_name = cfg.dataset.clone().unwrap_or_else(|| job_id.clone());
             match nyx_cli::crawl_seeds(&db_path, &job_id, &seeds, &cfg).await {
                 Ok(stats) => {

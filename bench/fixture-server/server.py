@@ -18,6 +18,7 @@ by the operator. Highlights vs v0 (bench-v0-plan §2.5):
   crawl-delay} (default: serve the committed static robots.txt).
 
 Usage: python3 bench/fixture-server/server.py [port] [--robots-mode MODE]
+       [--pages N --hosts H]   (generated-corpus shape, default 100000/20)
 """
 
 from __future__ import annotations
@@ -34,9 +35,10 @@ import genmodel  # noqa: E402
 
 def gen_page(host: str, n: int) -> bytes:
     """Serve the shared-model page (bench-v0-plan §2.3): byte-identical
-    to generate_fixture.py's model for the default 100k/20 shape."""
+    to generate_fixture.py's model for this server's configured shape
+    (--pages/--hosts, default 100000/20)."""
     host_index = genmodel.host_index_from_label(host)
-    return genmodel.page_html(host_index, n)
+    return genmodel.page_html(host_index, n, Handler.gen_pages, Handler.gen_hosts)
 
 
 ROBOTS_MODES = {
@@ -51,6 +53,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "NyxFixture/1.0"
     robots_mode = "static"
+    # Generated-corpus shape served by /gen (see main() --pages/--hosts);
+    # defaults are the committed 100k/20 exit corpus (genmodel.DEFAULT_*).
+    gen_pages = genmodel.DEFAULT_PAGES
+    gen_hosts = genmodel.DEFAULT_HOSTS
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         sys.stderr.write("fixture-server: %s\n" % (format % args))
@@ -84,7 +90,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 host_index = genmodel.host_index_from_label(parts[2])
                 n = int(parts[3])
                 if n < genmodel.per_host_len(
-                    host_index, genmodel.DEFAULT_PAGES, genmodel.DEFAULT_HOSTS
+                    host_index, self.gen_pages, self.gen_hosts
                 ):
                     self._send(200, gen_page(parts[2], n), "text/html; charset=utf-8")
                 else:
@@ -163,6 +169,12 @@ def main() -> None:
     while i < len(args):
         if args[i] == "--robots-mode" and i + 1 < len(args):
             robots_mode = args[i + 1]
+            i += 2
+        elif args[i] == "--pages" and i + 1 < len(args):
+            Handler.gen_pages = int(args[i + 1])
+            i += 2
+        elif args[i] == "--hosts" and i + 1 < len(args):
+            Handler.gen_hosts = int(args[i + 1])
             i += 2
         else:
             port = int(args[i])

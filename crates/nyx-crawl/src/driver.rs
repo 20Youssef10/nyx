@@ -56,6 +56,12 @@ pub struct CrawlConfig {
     /// Dataset name appended on each completed page
     /// (`dataset_items`); defaults to the job id when `None`.
     pub dataset: Option<String>,
+    /// Cooperative stop deadline (unix seconds): workers finish the
+    /// page in flight (bounded by the fetch timeout) and then exit
+    /// without claiming more. `None` = run to quiescence/`max_pages`.
+    /// Used by the bench throughput/soak suites to bound a window
+    /// without aborting tasks mid-write.
+    pub deadline_unix_secs: Option<i64>,
     /// Fetch-layer options (SSRF grants, robots override, timeouts).
     pub fetch: FetchOptions,
 }
@@ -71,6 +77,7 @@ impl Default for CrawlConfig {
             lease_ttl_secs: 30,
             workers: 4,
             dataset: None,
+            deadline_unix_secs: None,
             fetch: FetchOptions::default(),
         }
     }
@@ -432,6 +439,13 @@ async fn process_claim(
 async fn worker_loop(shared: Arc<Shared>, index: usize) -> Result<(), CrawlError> {
     let owner = format!("{}-w{index}", shared.owner_base);
     loop {
+        if shared
+            .cfg
+            .deadline_unix_secs
+            .is_some_and(|deadline| now_unix() >= deadline)
+        {
+            return Ok(());
+        }
         if shared.done_total.load(Ordering::SeqCst) >= shared.cfg.max_pages {
             return Ok(());
         }

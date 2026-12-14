@@ -924,6 +924,68 @@ impl Store {
         Ok(row.get("n"))
     }
 
+    /// Number of dataset items appended for one (job, dataset) pair.
+    pub async fn dataset_count_for(&self, job_id: &str, dataset: &str) -> Result<i64, StoreError> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS n FROM dataset_items WHERE job_id = ?1 AND dataset = ?2",
+        )
+        .bind(job_id)
+        .bind(dataset)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get("n"))
+    }
+
+    /// All page URLs recorded for a job, sorted ascending (bench
+    /// read-back surface: set-hash assertions over crawl output).
+    pub async fn sorted_page_urls(&self, job_id: &str) -> Result<Vec<String>, StoreError> {
+        let rows = sqlx::query("SELECT url FROM pages WHERE job_id = ?1 ORDER BY url ASC")
+            .bind(job_id)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.iter().map(|r| r.get::<String, _>("url")).collect())
+    }
+
+    /// All dataset item URL keys for one (job, dataset) pair, sorted
+    /// ascending. Distinctness is structural (`(job_id, url_key)` PK);
+    /// callers assert set equality via a hash over this list.
+    pub async fn sorted_dataset_urls(
+        &self,
+        job_id: &str,
+        dataset: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT url_key FROM dataset_items \
+             WHERE job_id = ?1 AND dataset = ?2 ORDER BY url_key ASC",
+        )
+        .bind(job_id)
+        .bind(dataset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(|r| r.get::<String, _>("url_key")).collect())
+    }
+
+    /// Per-`error_kind` page counts for a job (failed pages carry a
+    /// non-null `error_kind` in `pages`), ordered by error kind for
+    /// deterministic reporting (bench failure-taxonomy rows).
+    pub async fn page_failure_counts(
+        &self,
+        job_id: &str,
+    ) -> Result<Vec<(String, i64)>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT error_kind, COUNT(*) AS n FROM pages \
+             WHERE job_id = ?1 AND error_kind IS NOT NULL \
+             GROUP BY error_kind ORDER BY error_kind ASC",
+        )
+        .bind(job_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| (r.get::<String, _>("error_kind"), r.get::<i64, _>("n")))
+            .collect())
+    }
+
     /// Append a durable `job_events` row (per-job monotonic `seq`).
     pub async fn record_event(
         &self,
