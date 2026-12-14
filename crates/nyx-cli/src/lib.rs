@@ -359,7 +359,7 @@ async fn render_scrape(
     Ok(ScrapeResult {
         url: url.to_string(),
         final_url,
-        snapshot_id: None,
+        snapshot_id: String::new(),
         status: 200,
         markdown: Some(extraction.markdown),
         links: Some(LinksInfo {
