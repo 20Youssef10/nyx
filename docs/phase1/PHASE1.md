@@ -14,7 +14,7 @@
 | Spike | Plan | Exit evidence required | Status (14 Dec 2026) |
 |---|---|---|---|
 | S1 Storage/execution | [`spike-s1-plan.md`](spike-s1-plan.md) | `serve`+stdio+CLI on one DB under `kill -9`: zero double-fired schedules, zero duplicate dataset items, bounded `SQLITE_BUSY` | Implemented. Exit criteria proven for double-fire, bounded `SQLITE_BUSY` and fencing; the kill-9 criterion is partially proven per the QA structural caveat (see [`reviews/qa-s1-review.md`](reviews/qa-s1-review.md)) — the `(job_id, url_key)` primary key makes duplicates structurally impossible, so the test proves no loss, lease reclaim and cross-process commit visibility rather than resume behaviour alone. Evidence recorded in `spike-s1-plan.md`. |
-| S3 CDP capability/profile | [`spike-s3-inventory.md`](spike-s3-inventory.md) | Capability inventory executed against a real pinned Chromium in CI; profile mechanism decided; live-view screencast ack flow proven | Adapter skeleton landed in `nyx-render`, capability-off pending the filtering proxy. Inventory execution against a real Chromium still pending. |
+| S3 CDP capability/profile | [`spike-s3-inventory.md`](spike-s3-inventory.md) | Capability inventory executed against a real pinned Chromium in CI; profile mechanism decided; live-view screencast ack flow proven | Gate A filtering proxy landed and proven on pinned Chrome-for-Testing 159.0.8154.59 (navigate claimed only while the pinning proxy lives; security re-review NO-GO → containment → Gate A, see inventory). Remaining inventory rows (input/screenshot/screencast/profiles/PDF, worker/SW/WS classes beyond those probed, sandbox-on cell) still unprobed; Gate B (M-E…M-I) remains before Phase 1 exit. |
 
 S4 (render settle thresholds) and S5 (memory profile → NFR-5 target) run
 *inside* Phase 1 per roadmap exit criteria 5.
@@ -89,8 +89,7 @@ S4 (render settle thresholds) and S5 (memory profile → NFR-5 target) run
   [49254558032](https://github.com/20Youssef10/nyx/actions/runs/49254558032)
   incl. `msrv` green (`--locked`); Security
   [49254557990](https://github.com/20Youssef10/nyx/actions/runs/49254557990) green.
-- 14 Dec 2026: **CI diet committed, verification pending quota reset**
-  (no run ids claimed): per-push/PR Rust gate is now lint + msrv +
+- 14 Dec 2026: **CI diet**: per-push/PR Rust gate is now lint + msrv +
   ubuntu test + gen; macOS (10× minutes)/Windows (2×) legs moved to a
   weekly `test-platform` job (schedule + dispatch only — platform
   cells are Phase 1 exit evidence, not per-push gates); Security
@@ -98,14 +97,16 @@ S4 (render settle thresholds) and S5 (memory profile → NFR-5 target) run
   pip caching on install jobs (npm caching skipped: no lockfile
   committed). Rationale: the 3-OS per-push matrix plus source-built
   cargo-audit exhausted the private-repo Actions quota within days.
-  Still quota-blocked at commit time: `Cargo.lock` re-commit (harvest
-  from the next green ubuntu leg), `baselines.json` population (needs
-  the first fidelity artefact), and the first bench nightly.
-  *Verified same day after quota returned:* diet run
-  [49268488355](https://github.com/20Youssef10/nyx/actions/runs/49268488355)
-  green with `test-platform` correctly skipped on push; lock harvested
-  and committed (`9cc65a1`, locked green run
-  [49272003852](https://github.com/20Youssef10/nyx/actions/runs/49272003852));
+  At commit time this was quota-blocked (`Cargo.lock` re-commit,
+  `baselines.json` population and the first bench nightly all awaited
+  a green run). *Verified same day after quota returned:* the first
+  diet run [49268488355](https://github.com/20Youssef10/nyx/actions/runs/49268488355)
+  was lint-red (unused harness import, fixed in `6c051c1`) with the
+  diet structure itself behaving (platform skipped); the diet was
+  verified green at
+  [49272003852](https://github.com/20Youssef10/nyx/actions/runs/49272003852)
+  (`--locked`, platform skipped) and again at HEAD. Lock harvested
+  and committed (`9cc65a1`);
   bench nightly [49272921198](https://github.com/20Youssef10/nyx/actions/runs/49272921198)
   green with the baseline gate armed and passing (all means 1.0 on the
   skeleton-identical slice-1 corpus — alignment evidence, not external

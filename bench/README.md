@@ -23,8 +23,10 @@ the nightly NyxBench gates (markdown fidelity, throughput floors).
   ×3, docs ×3, listing-template ×3, product-jsonld ×2, pagination ×3)
   **+ 2 render-required** (the Phase 0 JS apps). Goldens in
   `corpora/golden/` are intent-authored references, never extractor
-  snapshots. `baselines.json` starts report-only (null) until the first
-  nightly's means are committed.
+  snapshots. `baselines.json` is populated from the first fidelity run
+  (49272082702, all means 1.0) and the regression gate is armed and
+  passing (49272921198) — see the notes in that file for the
+  skeleton-corpus caveat.
 - Fixture server v1 (`fixture-server/server.py`): ephemeral port with a
   `NYX_FIXTURE_PORT=<n>` stdout line, HTTP/1.1 keep-alive, no directory
   listing, `/__healthz`, deterministic dynamic routes (`/gen/<host>/<n>`
