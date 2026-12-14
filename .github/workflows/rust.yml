@@ -354,7 +354,10 @@ jobs:
           # (a false-green job in dispatch 49405748397). pipefail + env transport
           # close both holes; WSROOT is derived inside the distro.
           $env:NYX_WIN_WS = $env:GITHUB_WORKSPACE
-          wsl -d $env:WSL_DISTRO @userArgs --env NYX_WIN_WS -- bash -lc 'WSROOT=$(wslpath -a "$NYX_WIN_WS"); echo "WSROOT=$WSROOT"; set -o pipefail; tr -d "\r" < "$WSROOT/wsl-smoke.sh" | NYX_WIN_WS="$NYX_WIN_WS" bash -s'
+          # --env is rejected by this runner's wsl.exe ("Invalid command line
+          # argument: --env", dispatch 49408950630); WSLENV is the portable transport.
+          $env:WSLENV = if ($env:WSLENV) { "$env:WSLENV`:NYX_WIN_WS" } else { "NYX_WIN_WS" }
+          wsl -d $env:WSL_DISTRO @userArgs -- bash -lc 'WSROOT=$(wslpath -a "$NYX_WIN_WS"); echo "WSROOT=$WSROOT"; set -o pipefail; tr -d "\r" < "$WSROOT/wsl-smoke.sh" | NYX_WIN_WS="$NYX_WIN_WS" bash -s'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   gen:
