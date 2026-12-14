@@ -77,3 +77,15 @@ S4 (render settle thresholds) and S5 (memory profile → NFR-5 target) run
   (including the `msrv` job) and Security
   [49199873632](https://github.com/20Youssef10/nyx/actions/runs/49199873632),
   both green.
+- 14 Dec 2026: **Batch 1** — `nyx-store` v0 (versioned schema migrations
+  v1→v2, content-addressed blob store, durable frontier
+  enqueue/claim/complete reusing the S1 lease/fencing/busy-retry
+  patterns), `nyx-crawl` sequential driver (`run_crawl`: canonicalise →
+  claim → SSRF-guarded fetch with shared robots cache → snapshot +
+  extract + SimHash → fencing-guarded completion → scoped link
+  enqueue; stop-at-`max_pages` and resume across invocations proven by
+  loopback integration tests with zero refetch), and real `nyx crawl`
+  CLI wiring (`crawl_seeds`, `$NYX_DB`/`~/.nyx/nyx.db`). Rust
+  [49254558032](https://github.com/20Youssef10/nyx/actions/runs/49254558032)
+  incl. `msrv` green (`--locked`); Security
+  [49254557990](https://github.com/20Youssef10/nyx/actions/runs/49254557990) green.
