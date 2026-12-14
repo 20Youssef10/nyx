@@ -109,12 +109,33 @@ pub enum PolicyDecision {
     Allow,
     /// Request was failed closed; carries the deny reason.
     Deny(String),
+    /// Audit-only event (never a proxy verdict): Chromium sandbox was
+    /// disabled via the container opt-in at launch.
+    SandboxDisabled,
 }
 
 /// Audit callback invoked for every proxy policy decision (allow and
-/// deny), and for the sandbox-downgrade startup warning. Default is
-/// no-op (`None`); surfaces/tests install a capturing callback.
+/// deny), header-reject paths included, and for the sandbox-downgrade
+/// startup warning. **Mandatory**: every launch constructor takes
+/// one — there is no unaudited launch path (M-L). Surfaces that truly
+/// cannot consume events may pass [`discarding_audit`] explicitly.
 pub type PolicyAudit = Arc<dyn Fn(PolicyDecision) + Send + Sync>;
+
+/// An explicitly-discarding audit sink (still mandatory to pass).
+pub fn discarding_audit() -> PolicyAudit {
+    Arc::new(|_| {})
+}
+
+/// An in-memory recording sink: returns the captured decisions
+/// (shared) plus the callback to hand to a launch constructor.
+pub fn recording_audit() -> (Arc<std::sync::Mutex<Vec<PolicyDecision>>>, PolicyAudit) {
+    let decisions = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&decisions);
+    (
+        decisions,
+        Arc::new(move |d: PolicyDecision| sink.lock().unwrap().push(d)),
+    )
+}
 
 /// Per-runtime render grant: exact scheme + host + optional port, with
 /// a recorded reason (security §10). Blank reason = no grant. A grant
@@ -176,10 +197,8 @@ pub fn proxy_policy_decision(
     }
 }
 
-fn emit_audit(audit: &Option<PolicyAudit>, decision: PolicyDecision) {
-    if let Some(callback) = audit {
-        callback(decision);
-    }
+fn emit_audit(audit: &PolicyAudit, decision: PolicyDecision) {
+    audit(decision);
 }
 
 /// Resolve a proxy target host once (typed IPs pass through). Returns
@@ -233,27 +252,43 @@ fn parse_host_port(hostport: &str) -> Option<(String, u16)> {
 async fn handle_proxy_conn(
     mut client: tokio::net::TcpStream,
     grants: Arc<Vec<RenderGrant>>,
-    audit: Option<PolicyAudit>,
+    audit: PolicyAudit,
 ) {
     // Read the request head (bounded, timed out).
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let header_end = loop {
         match tokio::time::timeout(Duration::from_secs(10), client.read(&mut chunk)).await {
-            Ok(Ok(0)) => return,
+            Ok(Ok(0)) => {
+                emit_audit(
+                    &audit,
+                    PolicyDecision::Deny("incomplete request head (eof)".to_string()),
+                );
+                return;
+            }
             Ok(Ok(n)) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") {
                     break pos + 4;
                 }
                 if buf.len() > 16 * 1024 {
+                    emit_audit(
+                        &audit,
+                        PolicyDecision::Deny("request head too large".to_string()),
+                    );
                     let _ = client
                         .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         .await;
                     return;
                 }
             }
-            _ => return,
+            _ => {
+                emit_audit(
+                    &audit,
+                    PolicyDecision::Deny("request head read timed out/failed".to_string()),
+                );
+                return;
+            }
         }
     };
     let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
@@ -285,13 +320,16 @@ async fn handle_proxy_conn(
             )
         })
     } else if target.to_lowercase().starts_with("http://") {
-        url::Url::parse(target).ok().map(|u| {
+        url::Url::parse(target).ok().and_then(|u| {
             let host = u
                 .host_str()
                 .unwrap_or_default()
                 .trim_start_matches('[')
                 .trim_end_matches(']')
                 .to_string();
+            if host.is_empty() {
+                return None;
+            }
             let port = u.port_or_known_default().unwrap_or(80);
             let mut origin = u.path().to_string();
             if origin.is_empty() {
@@ -301,35 +339,18 @@ async fn handle_proxy_conn(
                 origin.push('?');
                 origin.push_str(q);
             }
-            (
+            Some((
                 "http".to_string(),
                 host,
                 port,
                 format!("{method} {origin} HTTP/1.1"),
-            )
-        })
-    } else if target.starts_with('/') {
-        // Origin-form with Host header (proxies should receive
-        // absolute-form, but be liberal and still classify).
-        let host_line = head
-            .lines()
-            .find(|l| l.to_lowercase().starts_with("host:"))
-            .map(|l| l[5..].trim().to_string());
-        host_line.map(|hp| match parse_host_port(&hp) {
-            Some((h, p)) => (
-                "http".to_string(),
-                h,
-                p,
-                format!("{method} {target} HTTP/1.1"),
-            ),
-            None => (
-                "http".to_string(),
-                hp.trim_end_matches(']').to_string(),
-                80,
-                format!("{method} {target} HTTP/1.1"),
-            ),
+            ))
         })
     } else {
+        // Origin-form and everything else: fail closed. Browsers
+        // addressing an explicit proxy send absolute-form or CONNECT;
+        // the liberal origin-form path (classified by a client-chosen
+        // Host header) is a parser-differential risk (G-03).
         None
     };
     let Some((scheme, host, port, forward_line)) = parsed_target else {
@@ -344,6 +365,47 @@ async fn handle_proxy_conn(
             .await;
         return;
     };
+    // Host-header validation (G-03): for absolute-URI requests the
+    // forwarded Host must name the classified authority — reject
+    // duplicates/mismatches fail-closed, and rewrite Host to the
+    // classified authority before forwarding (below) so the upstream
+    // vhost cannot differ from the host we classified.
+    let authority = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    if method != "CONNECT" {
+        let host_values: Vec<String> = head
+            .lines()
+            .skip(1)
+            .filter(|l| l.to_lowercase().starts_with("host:"))
+            .map(|l| l[5..].trim().to_string())
+            .collect();
+        let mismatch = match host_values.len() {
+            0 => false,
+            1 => {
+                let (h, p) = parse_host_port(&host_values[0])
+                    .unwrap_or_else(|| (host_values[0].trim_end_matches(']').to_string(), 80));
+                !(normalise_render_host(&h) == normalise_render_host(&host) && p == port)
+            }
+            _ => true,
+        };
+        if mismatch {
+            emit_audit(
+                &audit,
+                PolicyDecision::Deny(format!(
+                    "Host header mismatch/duplicate for classified authority {authority}: {host_values:?}"
+                )),
+            );
+            let _ = client
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return;
+        }
+    }
     let decision = match resolve_proxy_host(&host).await {
         Ok(ips) => {
             let decision = proxy_policy_decision(&scheme, &host, port, &ips, &grants);
@@ -362,9 +424,24 @@ async fn handle_proxy_conn(
                             } else {
                                 let rest: Vec<&str> = head.lines().skip(1).collect();
                                 let mut out = format!("{forward_line}\r\n").into_bytes();
+                                let mut host_written = false;
                                 for line in rest {
+                                    if line.to_lowercase().starts_with("host:") {
+                                        if !host_written {
+                                            out.extend_from_slice(
+                                                format!("Host: {authority}\r\n").as_bytes(),
+                                            );
+                                            host_written = true;
+                                        }
+                                        continue;
+                                    }
                                     out.extend_from_slice(line.as_bytes());
                                     out.extend_from_slice(b"\r\n");
+                                }
+                                if !host_written {
+                                    out.extend_from_slice(
+                                        format!("Host: {authority}\r\n").as_bytes(),
+                                    );
                                 }
                                 out.extend_from_slice(b"\r\n");
                                 Some(out)
@@ -458,7 +535,7 @@ fn method_is_connect(forward_line: &str) -> bool {
 /// pointed at the proxy from its first byte.
 async fn start_filtering_proxy(
     grants: Vec<RenderGrant>,
-    audit: Option<PolicyAudit>,
+    audit: PolicyAudit,
 ) -> Result<(String, u16, tokio::task::JoinHandle<()>), RenderError> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -469,6 +546,11 @@ async fn start_filtering_proxy(
     let (host, port) = (local.ip().to_string(), local.port());
     let grants = Arc::new(grants);
     let task = tokio::spawn(async move {
+        // Connection tasks are tracked in a JoinSet: aborting this
+        // accept task (Drop / proxy death) drops the set and aborts
+        // every in-flight tunnel (G-06 — tunnels must not outlive
+        // enforcement). Finished tasks are reaped opportunistically.
+        let mut conns = tokio::task::JoinSet::new();
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) => {
@@ -477,13 +559,18 @@ async fn start_filtering_proxy(
                     if !peer.ip().is_loopback() {
                         continue;
                     }
+                    while conns.try_join_next().is_some() {}
                     let grants = Arc::clone(&grants);
                     let audit = audit.clone();
-                    tokio::spawn(async move {
+                    conns.spawn(async move {
                         handle_proxy_conn(stream, grants, audit).await;
                     });
                 }
-                Err(_) => continue,
+                Err(_) => {
+                    // Backoff instead of busy-spinning on persistent
+                    // accept errors (e.g. EMFILE under a flood).
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
             }
         }
     });
@@ -509,8 +596,10 @@ pub struct ChromiumCdpRuntime {
     browser: Option<Browser>,
     page: Option<chromiumoxide::Page>,
     capabilities: Capabilities,
-    // Grants/audit live in the proxy task (cloned at launch); the
-    // runtime itself only tracks enforcement health.
+    // Grants/audit are cloned into the proxy task at launch; the
+    // runtime keeps its own copies for the navigate() pre-check.
+    policy_grants: Vec<RenderGrant>,
+    audit: PolicyAudit,
     proxy_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -530,6 +619,8 @@ impl ChromiumCdpRuntime {
             browser: None,
             page: None,
             capabilities: Capabilities::default(),
+            policy_grants: Vec::new(),
+            audit: discarding_audit(),
             proxy_task: None,
         }
     }
@@ -542,72 +633,59 @@ impl ChromiumCdpRuntime {
     }
 
     /// Launch a Chromium-family browser (headless, sandbox on) with no
-    /// private-host grants and no audit callback. `executable` points
-    /// at a specific binary (managed/system, resolved by upper layers);
-    /// `None` uses chromiumoxide's detection. Downloading a browser is
-    /// never mandatory at this layer.
-    pub async fn launch(executable: Option<&Path>) -> Result<Self, RenderError> {
-        Self::launch_inner(executable, false, Vec::new(), None).await
+    /// private-host grants. `executable` points at a specific binary
+    /// (managed/system, resolved by upper layers); `None` uses
+    /// chromiumoxide's detection. Downloading a browser is never
+    /// mandatory at this layer. **Audit is mandatory** (M-L): pass a
+    /// recording sink, or [`discarding_audit`] explicitly.
+    pub async fn launch(
+        executable: Option<&Path>,
+        audit: PolicyAudit,
+    ) -> Result<Self, RenderError> {
+        Self::launch_inner(executable, false, Vec::new(), audit).await
     }
 
     /// Launch with per-host render grants (exact scheme/host/port +
-    /// reason; security §10 `net:private` applied at the proxy).
+    /// reason; security §10 `net:private` applied at the proxy) and a
+    /// mandatory audit callback.
     pub async fn launch_with_policy(
-        executable: Option<&Path>,
-        grants: Vec<RenderGrant>,
-    ) -> Result<Self, RenderError> {
-        Self::launch_inner(executable, false, grants, None).await
-    }
-
-    /// Launch with grants and a policy audit callback (every proxy
-    /// decision, allow and deny, is emitted; sandbox downgrade warns
-    /// through the same callback at startup).
-    pub async fn launch_with_policy_and_audit(
         executable: Option<&Path>,
         grants: Vec<RenderGrant>,
         audit: PolicyAudit,
     ) -> Result<Self, RenderError> {
-        Self::launch_inner(executable, false, grants, Some(audit)).await
+        Self::launch_inner(executable, false, grants, audit).await
     }
 
     /// Launch with Chromium's sandbox disabled — **containerised
     /// deployments only**, where the sandbox cannot run. Explicit risk
-    /// acceptance by the caller, never the default. Proxy enforcement
-    /// applies identically.
-    pub async fn launch_no_sandbox(executable: Option<&Path>) -> Result<Self, RenderError> {
-        Self::launch_inner(executable, true, Vec::new(), None).await
+    /// acceptance by the caller, never the default; the downgrade is
+    /// emitted through the audit callback as
+    /// [`PolicyDecision::SandboxDisabled`]. Proxy enforcement applies
+    /// identically.
+    pub async fn launch_no_sandbox(
+        executable: Option<&Path>,
+        audit: PolicyAudit,
+    ) -> Result<Self, RenderError> {
+        Self::launch_inner(executable, true, Vec::new(), audit).await
     }
 
     /// Containerised launch with grants (see `launch_no_sandbox`).
     pub async fn launch_no_sandbox_with_policy(
         executable: Option<&Path>,
         grants: Vec<RenderGrant>,
-    ) -> Result<Self, RenderError> {
-        Self::launch_inner(executable, true, grants, None).await
-    }
-
-    /// Containerised launch with grants and an audit callback.
-    pub async fn launch_no_sandbox_with_policy_and_audit(
-        executable: Option<&Path>,
-        grants: Vec<RenderGrant>,
         audit: PolicyAudit,
     ) -> Result<Self, RenderError> {
-        Self::launch_inner(executable, true, grants, Some(audit)).await
+        Self::launch_inner(executable, true, grants, audit).await
     }
 
     async fn launch_inner(
         executable: Option<&Path>,
         no_sandbox: bool,
         grants: Vec<RenderGrant>,
-        audit: Option<PolicyAudit>,
+        audit: PolicyAudit,
     ) -> Result<Self, RenderError> {
         if no_sandbox {
-            emit_audit(
-                &audit,
-                PolicyDecision::Deny(
-                    "sandbox disabled via container opt-in (risk acceptance)".to_string(),
-                ),
-            );
+            emit_audit(&audit, PolicyDecision::SandboxDisabled);
         }
         // Proxy first: bind + spawn before Chromium starts, so the
         // browser's first byte already traverses enforcement.
@@ -638,8 +716,14 @@ impl ChromiumCdpRuntime {
         builder = builder.args(vec![
             format!("proxy-server=http://{proxy_host}:{proxy_port}"),
             "proxy-bypass-list=<-loopback>".to_string(),
-            "disable-features=DnsOverHttps,AsyncDns,BuiltInDnsClient".to_string(),
+            "disable-features=DnsOverHttps,AsyncDns,BuiltInDnsClient,WebTransport,Quic".to_string(),
             "disable-dns-over-https".to_string(),
+            // M-K: force WebRTC ICE candidates through the proxy path
+            // (disable_non_proxied_udp) instead of direct UDP egress.
+            // Switch presence is verified on the spike cmdline; actual
+            // UDP-egress effectiveness remains a documented residual
+            // (no counting-UDP probe yet — see spike inventory).
+            "force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
             format!(
                 "user-data-dir={}",
                 std::env::temp_dir()
@@ -647,9 +731,15 @@ impl ChromiumCdpRuntime {
                     .display()
             ),
         ]);
-        let config = builder
-            .build()
-            .map_err(|e| RenderError::BrowserGone(format!("browser config: {e}")))?;
+        let config = match builder.build() {
+            Ok(config) => config,
+            Err(e) => {
+                // M-L: never leak a detached proxy listener on any
+                // post-bind launch error path.
+                proxy_task.abort();
+                return Err(RenderError::BrowserGone(format!("browser config: {e}")));
+            }
+        };
         let (browser, mut handler) = match Browser::launch(config).await {
             Ok(pair) => pair,
             Err(e) => {
@@ -667,6 +757,8 @@ impl ChromiumCdpRuntime {
                 navigate: true,
                 ..Capabilities::default()
             },
+            policy_grants: grants,
+            audit,
             proxy_task: Some(proxy_task),
         })
     }
@@ -728,6 +820,39 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                 return Err(RenderError::NavigationFailed(
                     "render proxy unavailable (enforcement down)".to_string(),
                 ));
+            }
+            // Main-URL policy pre-check BEFORE touching the current
+            // page (QA Gate A §A4): a policy-denied navigation leaves
+            // the previous page intact. The proxy re-classifies the
+            // same URL on the wire regardless; this pre-check only
+            // decides page survival + gives a precise refusal cause.
+            {
+                let parsed = url::Url::parse(&url).map_err(|e| {
+                    RenderError::NavigationFailed(format!("unparseable URL {url}: {e}"))
+                })?;
+                let host = parsed
+                    .host_str()
+                    .unwrap_or_default()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_string();
+                let port = parsed.port_or_known_default().unwrap_or(80);
+                let precheck = match resolve_proxy_host(&host).await {
+                    Ok(ips) => proxy_policy_decision(
+                        parsed.scheme(),
+                        &host,
+                        port,
+                        &ips,
+                        &self.policy_grants,
+                    ),
+                    Err(reason) => PolicyDecision::Deny(reason),
+                };
+                if let PolicyDecision::Deny(reason) = precheck {
+                    emit_audit(&self.audit, PolicyDecision::Deny(reason.clone()));
+                    return Err(RenderError::NavigationFailed(format!(
+                        "blocked by render policy: {reason}"
+                    )));
+                }
             }
             // Close the superseded page explicitly (no leaked pages
             // holding paused sockets/DOM), then load fresh. All egress
@@ -1080,11 +1205,20 @@ mod tests {
                 let Ok(mut stream) = stream else { continue };
                 let body = body.clone();
                 let worker_js = worker_js.clone();
+                let evil_base = evil_base.clone();
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 8192];
                     let n = stream.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).into_owned();
                     let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    if path.starts_with("/redir-evil") {
+                        let response = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {evil_base}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                        return;
+                    }
                     let (text, ctype) = if path.starts_with("/w.js") {
                         (worker_js.as_str(), "application/javascript")
                     } else {
@@ -1146,13 +1280,14 @@ mod tests {
         let exe = std::env::var_os("NYX_CHROMIUM_PATH").map(PathBuf::from);
         let (base, good_port, evil_base, evil_port, evil_hits) = serve_s3_fixture();
         let no_sandbox = std::env::var("NYX_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1");
-        let launch = |grants: Vec<RenderGrant>| {
+        let launch = |grants: Vec<RenderGrant>, audit: PolicyAudit| {
             let exe = exe.clone();
             async move {
                 if no_sandbox {
-                    ChromiumCdpRuntime::launch_no_sandbox_with_policy(exe.as_deref(), grants).await
+                    ChromiumCdpRuntime::launch_no_sandbox_with_policy(exe.as_deref(), grants, audit)
+                        .await
                 } else {
-                    ChromiumCdpRuntime::launch_with_policy(exe.as_deref(), grants).await
+                    ChromiumCdpRuntime::launch_with_policy(exe.as_deref(), grants, audit).await
                 }
             }
         };
@@ -1161,10 +1296,14 @@ mod tests {
         // script through — the counting server registers hits and the
         // worker reports loaded. Without this, zero-hit assertions
         // below would prove nothing.
-        let mut control = launch(vec![
-            rgrant("http", "127.0.0.1", Some(good_port), "s3 fixture page"),
-            rgrant("http", "127.0.0.2", Some(evil_port), "s3 positive control"),
-        ])
+        let (control_decisions, control_audit) = capturing_audit();
+        let mut control = launch(
+            vec![
+                rgrant("http", "127.0.0.1", Some(good_port), "s3 fixture page"),
+                rgrant("http", "127.0.0.2", Some(evil_port), "s3 positive control"),
+            ],
+            control_audit,
+        )
         .await
         .unwrap();
         control.navigate(&base).await.unwrap();
@@ -1189,26 +1328,47 @@ mod tests {
         );
         assert!(!control.capabilities().screenshot);
         let control_page = control.page.clone().expect("page loaded");
-        let worker_state = poll_until(
+        // Wait for BOTH probes to settle (worker fetch + websocket):
+        // the WS outcome under grant is expected to error at the fake
+        // server (no real WS handshake), but its connection attempt
+        // must still be counted — that is the WS positive control.
+        let control_settled = poll_until(
             || async {
-                let state = eval_string(&control_page, "window.__nyxWorker").await;
-                match state.as_deref() {
-                    Some("ok") | Some("fetch-error") | Some("error") => state,
+                let worker = eval_string(&control_page, "window.__nyxWorker").await;
+                let ws = eval_string(&control_page, "window.__nyxWs").await;
+                match (worker.as_deref(), ws.as_deref()) {
+                    (Some(w), Some(s)) if w != "pending" && s != "pending" => {
+                        Some((w.to_string(), s.to_string()))
+                    }
                     _ => None,
                 }
             },
             Duration::from_secs(10),
         )
         .await;
+        let (worker_state, _ws_state) =
+            control_settled.expect("positive-control worker/ws probes never settled");
         assert_eq!(
-            worker_state.as_deref(),
-            Some("ok"),
+            worker_state,
+            "ok",
             "positive control worker fetch should succeed when granted (hits so far: {})",
             evil_hits.load(Ordering::SeqCst)
         );
+        // img + script + worker-fetch + ws-connect all reach the
+        // granted server through the proxy (attribution anchor).
         assert!(
-            evil_hits.load(Ordering::SeqCst) > 0,
-            "positive control: denied-host server must register hits when granted"
+            evil_hits.load(Ordering::SeqCst) >= 4,
+            "positive control: img/script/worker/ws attempts must all reach the granted server, hits={}",
+            evil_hits.load(Ordering::SeqCst)
+        );
+        assert!(
+            control_decisions
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|d| *d == PolicyDecision::Allow),
+            "pass path must record Allow audit decisions: {:?}",
+            control_decisions.lock().unwrap()
         );
 
         // Release the positive-control browser before relaunching.
@@ -1227,7 +1387,7 @@ mod tests {
             "s3 fixture page",
         )];
         let mut rt = if no_sandbox {
-            ChromiumCdpRuntime::launch_no_sandbox_with_policy_and_audit(
+            ChromiumCdpRuntime::launch_no_sandbox_with_policy(
                 exe.as_deref(),
                 denied_grants,
                 denied_audit,
@@ -1235,13 +1395,9 @@ mod tests {
             .await
             .unwrap()
         } else {
-            ChromiumCdpRuntime::launch_with_policy_and_audit(
-                exe.as_deref(),
-                denied_grants,
-                denied_audit,
-            )
-            .await
-            .unwrap()
+            ChromiumCdpRuntime::launch_with_policy(exe.as_deref(), denied_grants, denied_audit)
+                .await
+                .unwrap()
         };
         rt.navigate(&base).await.unwrap();
         let html = rt.page_content().await.unwrap();
@@ -1293,29 +1449,91 @@ mod tests {
             "proxy alive: navigate stays claimed"
         );
 
-        // Enforcement health: killing the proxy task drops the
-        // capability claim immediately and fails navigation closed.
+        // Direct denied navigation — asserted BEFORE any proxy death,
+        // so this proves policy denial (pre-check), not dead-proxy
+        // refusal (QA Gate A §A4). The page survives a policy-denied
+        // navigation because the pre-check runs before the current
+        // page is closed/replaced.
+        let err = rt.navigate(&evil_base).await.unwrap_err();
+        assert!(
+            err.to_string().contains("blocked by render policy"),
+            "direct denied navigation should be refused by policy, got {err:?}"
+        );
+        let survived = rt.page_content().await.unwrap();
+        assert!(
+            survived.contains("NyxS3Fixture"),
+            "previous page must survive a policy-denied navigation"
+        );
+        assert_eq!(
+            evil_hits.load(Ordering::SeqCst),
+            hits_before,
+            "direct denied navigation reached the network"
+        );
+        // Audit trail: img/script/worker/ws/direct-navigation denials
+        // for the evil host must be recorded (attribution-by-timing
+        // residual from QA §A2: the img leg has no JS-visible state,
+        // so recorded Deny decisions are its evidence).
+        let deny_count = denied_decisions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|d| matches!(d, PolicyDecision::Deny(r) if r.contains("127.0.0.2")))
+            .count();
+        assert!(
+            deny_count >= 2,
+            "expected >=2 recorded Deny decisions naming 127.0.0.2, got {deny_count}: {:?}",
+            denied_decisions.lock().unwrap()
+        );
+
+        // Redirect-during-load to the denied host: the granted page
+        // 302s to the evil origin; the hop must be denied at the
+        // proxy with zero connections to it.
+        let redir_url = format!("{base}redir-evil");
+        let redir_outcome = rt.navigate(&redir_url).await;
+        match &redir_outcome {
+            Ok(()) => {
+                let content = rt.page_content().await.unwrap_or_default();
+                assert!(
+                    !content.contains("EVIL-DATA"),
+                    "redirect to denied host slipped evil content through"
+                );
+            }
+            Err(e) => assert!(
+                matches!(e, RenderError::NavigationFailed(_)),
+                "redirect navigation failed with unexpected error: {e:?}"
+            ),
+        }
+        assert_eq!(
+            evil_hits.load(Ordering::SeqCst),
+            hits_before,
+            "redirect hop reached the denied network"
+        );
+
+        // Enforcement health (its own segment, correctly labelled):
+        // killing the proxy task drops the capability claim and
+        // navigation then fails closed at the proxy-alive pre-check —
+        // NOT a policy denial (the audit now records no new decision
+        // for this refusal; hits staying flat here is tautological).
         if let Some(task) = rt.proxy_task.take() {
             task.abort();
         }
-        assert!(
-            !rt.capabilities().navigate,
-            "dead proxy must drop the navigate claim"
-        );
+        let _ = poll_until(
+            || async {
+                if rt.capabilities().navigate {
+                    None
+                } else {
+                    Some(())
+                }
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("capability should drop after proxy death");
         let err = rt.navigate(&base).await.unwrap_err();
         assert!(
-            matches!(err, RenderError::NavigationFailed(_)),
-            "proxy-down navigation should fail closed, got {err:?}"
+            err.to_string().contains("render proxy unavailable"),
+            "proxy-down refusal cause should be proxy-unavailable, got {err:?}"
         );
-
-        // Direct navigation to the denied host is refused at the proxy
-        // with zero new connections.
-        let err = rt.navigate(&evil_base).await.unwrap_err();
-        assert!(
-            matches!(err, RenderError::NavigationFailed(_)),
-            "got {err:?}"
-        );
-        assert_eq!(evil_hits.load(Ordering::SeqCst), hits_before);
     }
 
     use std::path::PathBuf;
