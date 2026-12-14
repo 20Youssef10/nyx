@@ -1397,71 +1397,6 @@ pub async fn run_compete(p: &CompeteParams) -> Result<i32, String> {
     Ok(if failed_any { 1 } else { 0 })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn expected_urls_match_generator_shape() {
-        // 200 pages / 4 hosts: 50 each; sorted; hash definition stable.
-        let urls = expected_generated_urls(200, 4);
-        assert_eq!(urls.len(), 200);
-        assert!(urls.contains(&"https://fixture.nyx.test/gen/h3/49".to_string()));
-        assert!(!urls.contains(&"https://fixture.nyx.test/gen/h3/50".to_string()));
-        assert!(!urls.contains(&"https://fixture.nyx.test/gen/h4/0".to_string()));
-        assert_eq!(per_host_len(0, 201, 4), 51);
-        assert_eq!(per_host_len(3, 201, 4), 50);
-        // Hash of the committed 100k/20 corpus must match the generator's
-        // committed expected file definition (recomputed here would take
-        // 100k URL builds — still cheap; pin the known value).
-        let big = expected_generated_urls(100_000, 20);
-        assert_eq!(big.len(), 100_000);
-        assert_eq!(
-            url_set_sha256(&big),
-            "bb00d6e0d6172f1fca765c70b8ea233bf84c11ac3f910b0dc98556bbbd6a1bfc"
-        );
-    }
-
-    #[test]
-    fn median_of_reps() {
-        assert_eq!(median(&[3.0]), Some(3.0));
-        assert_eq!(median(&[1.0, 3.0, 2.0]), Some(2.0));
-        assert_eq!(median(&[1.0, 2.0, 3.0, 4.0]), Some(2.5));
-        assert_eq!(median(&[]), None);
-    }
-
-    #[test]
-    fn soak_slope_detects_growth() {
-        let mk = |t: f64, rss: f64| SoakSample {
-            t_secs: t,
-            rss_mib: Some(rss),
-            cumulative_pages: 0,
-            iteration: 0,
-        };
-        // Flat after warmup -> slope ~0.
-        let flat: Vec<SoakSample> = (0..=12).map(|i| mk(i as f64 * 10.0, 100.0)).collect();
-        let slope = rss_slope_mib_per_min(&flat).unwrap();
-        assert!(slope.abs() < 1e-9, "slope={slope}");
-        // +2 MiB/min after warmup -> slope ~2 (would fail the bound).
-        let rising: Vec<SoakSample> = (0..=12)
-            .map(|i| {
-                let t = i as f64 * 10.0;
-                mk(t, 100.0 + (t / 60.0) * 2.0)
-            })
-            .collect();
-        let slope = rss_slope_mib_per_min(&rising).unwrap();
-        assert!((slope - 2.0).abs() < 1e-6, "slope={slope}");
-    }
-
-    #[test]
-    fn normalize_rewrites_ephemeral_origin() {
-        assert_eq!(
-            normalize_generated_url("http://127.0.0.1:54321/gen/h2/7", "http://127.0.0.1:54321"),
-            "https://fixture.nyx.test/gen/h2/7"
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // extract-memory (Spike S5)
 // ---------------------------------------------------------------------------
@@ -1613,14 +1548,13 @@ pub fn run_extract_memory(p: &ExtractMemoryParams) -> Result<i32, String> {
             criterion: "s5-memory-profile".to_string(),
             suite: "extract-memory".to_string(),
             threshold: "peak RSS measured per size class (warning tier; numeric NFR-5 bound derived in Spike S5)".to_string(),
-            observed: format!(
-                "{}",
-                rows.iter()
-                    .filter_map(|r| r.get("median_peak_rss_mib").and_then(|v| v.as_f64()))
-                    .map(|m| format!("{m:.1}MiB"))
-                    .collect::<Vec<_>>()
-                    .join("/")
-            ),
+            observed: rows
+                .iter()
+                .filter_map(|r| r.get("median_peak_rss_mib").and_then(|v| v.as_f64()))
+                .map(|m| format!("{m:.1}MiB"))
+                .collect::<Vec<_>>()
+                .join("/")
+                .to_string(),
             tier: "warning".to_string(),
             verdict: verdict.to_string(),
         }],
@@ -1636,4 +1570,69 @@ pub fn run_extract_memory(p: &ExtractMemoryParams) -> Result<i32, String> {
     };
     write_run(&p.out, &record, &pages)?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expected_urls_match_generator_shape() {
+        // 200 pages / 4 hosts: 50 each; sorted; hash definition stable.
+        let urls = expected_generated_urls(200, 4);
+        assert_eq!(urls.len(), 200);
+        assert!(urls.contains(&"https://fixture.nyx.test/gen/h3/49".to_string()));
+        assert!(!urls.contains(&"https://fixture.nyx.test/gen/h3/50".to_string()));
+        assert!(!urls.contains(&"https://fixture.nyx.test/gen/h4/0".to_string()));
+        assert_eq!(per_host_len(0, 201, 4), 51);
+        assert_eq!(per_host_len(3, 201, 4), 50);
+        // Hash of the committed 100k/20 corpus must match the generator's
+        // committed expected file definition (recomputed here would take
+        // 100k URL builds — still cheap; pin the known value).
+        let big = expected_generated_urls(100_000, 20);
+        assert_eq!(big.len(), 100_000);
+        assert_eq!(
+            url_set_sha256(&big),
+            "bb00d6e0d6172f1fca765c70b8ea233bf84c11ac3f910b0dc98556bbbd6a1bfc"
+        );
+    }
+
+    #[test]
+    fn median_of_reps() {
+        assert_eq!(median(&[3.0]), Some(3.0));
+        assert_eq!(median(&[1.0, 3.0, 2.0]), Some(2.0));
+        assert_eq!(median(&[1.0, 2.0, 3.0, 4.0]), Some(2.5));
+        assert_eq!(median(&[]), None);
+    }
+
+    #[test]
+    fn soak_slope_detects_growth() {
+        let mk = |t: f64, rss: f64| SoakSample {
+            t_secs: t,
+            rss_mib: Some(rss),
+            cumulative_pages: 0,
+            iteration: 0,
+        };
+        // Flat after warmup -> slope ~0.
+        let flat: Vec<SoakSample> = (0..=12).map(|i| mk(i as f64 * 10.0, 100.0)).collect();
+        let slope = rss_slope_mib_per_min(&flat).unwrap();
+        assert!(slope.abs() < 1e-9, "slope={slope}");
+        // +2 MiB/min after warmup -> slope ~2 (would fail the bound).
+        let rising: Vec<SoakSample> = (0..=12)
+            .map(|i| {
+                let t = i as f64 * 10.0;
+                mk(t, 100.0 + (t / 60.0) * 2.0)
+            })
+            .collect();
+        let slope = rss_slope_mib_per_min(&rising).unwrap();
+        assert!((slope - 2.0).abs() < 1e-6, "slope={slope}");
+    }
+
+    #[test]
+    fn normalize_rewrites_ephemeral_origin() {
+        assert_eq!(
+            normalize_generated_url("http://127.0.0.1:54321/gen/h2/7", "http://127.0.0.1:54321"),
+            "https://fixture.nyx.test/gen/h2/7"
+        );
+    }
 }
