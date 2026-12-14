@@ -28,53 +28,15 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 SITE = Path(__file__).resolve().parent.parent / "corpora" / "fixture-site"
-MASK64 = (1 << 64) - 1
-
-WORDS = (
-    "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu "
-    "nu xi omicron pi rho sigma tau upsilon phi chi psi omega river meadow "
-    "harbor lantern compass velvet"
-).split()
-
-
-def splitmix64_stream(seed: int):
-    state = seed & MASK64
-    while True:
-        state = (state + 0x9E3779B97F4A7C15) & MASK64
-        z = state
-        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & MASK64
-        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & MASK64
-        yield (z ^ (z >> 31)) & MASK64
-
-
-def fnv1a64(data: bytes) -> int:
-    h = 0xCBF29CE484222325
-    for b in data:
-        h = ((h ^ b) * 0x100000001B3) & MASK64
-    return h
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import genmodel  # noqa: E402
 
 
 def gen_page(host: str, n: int) -> bytes:
-    seed = fnv1a64(host.encode()) ^ ((n + 1) * 0x9E3779B97F4A7C15 & MASK64)
-    rng = splitmix64_stream(seed)
-
-    def pick() -> str:
-        return WORDS[next(rng) % len(WORDS)]
-
-    def sentence() -> str:
-        return " ".join(pick() for _ in range(5 + next(rng) % 8)).capitalize() + "."
-
-    title = f"Generated {host} page {n}"
-    paras = "\n".join(f"<p>{sentence()} {sentence()}</p>" for _ in range(3))
-    body = (
-        '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">'
-        f"<title>{title}</title></head><body><main>"
-        f"<h1>{title}</h1>\n{paras}\n"
-        f'<p><a href="/gen/{host}/{n + 1}">Next page</a> '
-        f'<a href="/gen/{host}/{max(0, n - 1)}">Previous page</a></p>'
-        "</main></body></html>\n"
-    )
-    return body.encode()
+    """Serve the shared-model page (bench-v0-plan §2.3): byte-identical
+    to generate_fixture.py's model for the default 100k/20 shape."""
+    host_index = genmodel.host_index_from_label(host)
+    return genmodel.page_html(host_index, n)
 
 
 ROBOTS_MODES = {
@@ -119,9 +81,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith("/gen/"):
             parts = path.split("/")
             if len(parts) == 4 and parts[3].isdigit():
-                self._send(
-                    200, gen_page(parts[2], int(parts[3])), "text/html; charset=utf-8"
-                )
+                host_index = genmodel.host_index_from_label(parts[2])
+                n = int(parts[3])
+                if n < genmodel.per_host_len(
+                    host_index, genmodel.DEFAULT_PAGES, genmodel.DEFAULT_HOSTS
+                ):
+                    self._send(200, gen_page(parts[2], n), "text/html; charset=utf-8")
+                else:
+                    self._send(404, b"not found", "text/plain")
                 return
             self._send(404, b"not found", "text/plain")
             return
