@@ -245,6 +245,74 @@ Gate B items M-E…M-I above remain Phase-1-exit blockers and are not
 implemented by this step. The sandbox-on launch path still has no CI
 cell (M-F); the spike cell's `--no-sandbox` remains container-only.
 
+### Gate A residual fixes (14 Dec 2026, security re-review follow-up)
+
+Security re-review (`reviews/security-render-gatea-review.md`) verdicts
+M-A…M-D partially closed; residuals landed as follows
+(M-J/M-K/M-L are the review's additions to Gate A):
+
+- **M-J (G-01, loopback bind):** the proxy now binds `127.0.0.1` only
+  (never a LAN address), drops non-loopback peers in the accept loop,
+  and keeps `<-loopback>` as defence in depth. The earlier LAN bind
+  rested on run 49279648693, which predated the bare-switch fix — its
+  `<-loopback>` arrived mangled (`----proxy-bypass-list`) and inert,
+  so it never tested the bypass removal. Loopback bind is hermetically
+  asserted and proven end-to-end in run 49292002887 (cmdline:
+  `--proxy-server=http://127.0.0.1:37005`).
+- **M-K (G-05, UDP/WebRTC):** launch switches added and **verified on
+  the wire** in run 49292002887's cmdline dump:
+  `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` and
+  `DnsOverHttps,AsyncDns,BuiltInDnsClient,WebTransport,Quic` in
+  `--disable-features`. Effectiveness against actual UDP egress is
+  **not** proven (no counting-UDP probe yet) — recorded as residual:
+  non-TCP egress remains the documented uncovered family; claim
+  language is scoped to TCP/HTTP(S) proxy coverage.
+- **M-L (G-02/G-03/G-06):** audit is mandatory — every launch
+  constructor takes a `PolicyAudit` (no unaudited variants;
+  `discarding_audit()` exists only as an explicit choice); sandbox
+  downgrade is its own `SandboxDisabled` audit event; header-reject
+  paths (EOF/timeout/oversize) audit `Deny`. Parser: origin-form
+  dropped (fail closed — browsers send absolute-form/CONNECT to a
+  proxy), duplicate/mismatched `Host` rejected, forwarded `Host`
+  rewritten to the classified authority, empty hosts rejected.
+  Lifecycle: connection tasks tracked in a `JoinSet` (proxy death
+  aborts in-flight tunnels), proxy aborted on config-build errors
+  (no detached listener), accept-loop backoff (25ms) instead of
+  busy-spin.
+- **M-A rebinding evidence:** the resolver is not injectable without
+  refactoring the proxy loop, so no alternating-answer integration
+  test was added. Mechanism argument stands as evidence: fresh
+  resolution per connection at the proxy, classification and pinned
+  connect on the identical answer slice, no cache, no fallback —
+  plus a successive-answer unit test (`proxy_policy_rebinding_successive_answers`:
+  public answer allows, private answer for the same host denies).
+- **M-D strengthening (run 49292002887, green):** positive control
+  again first (worker fetch `ok`, ≥4 evil hits incl. the WS CONNECT,
+  ≥1 recorded `Allow`); denied img/script/worker-fetch/WS zero hits
+  with ≥2 recorded `Deny` decisions naming the denied host; redirect
+  to the denied host *during* load denied at the proxy with zero
+  hits; direct denied navigation asserted **before** proxy death
+  (policy-cause label `blocked by render policy`, previous page
+  survives via the new pre-check-before-close ordering); proxy-death
+  segment correctly labelled (polled capability drop, refusal cause
+  `render proxy unavailable`). Chromium arg delivery note: switches
+  are passed bare (`name=value`) because chromiumoxide prepends
+  `--` (cmdline-verified), and `user_data_dir` uses the dedicated
+  builder field (chromiumoxide's own later `--user-data-dir` would
+  otherwise override an args-passed one).
+
+Still unprobed after this round (verbatim residual list): service-
+worker network paths, shared-worker egress (dedicated-worker *fetch*
+is proven; shared workers unprobed), popups/`window.open` targets,
+OOPIF/subframe subresources, downloads, prerender/speculation,
+preconnect socket pooling, WebRTC/WebTransport UDP effectiveness
+(switches present, effect unmeasured), robots pre-check for rendered
+navigations (Gate B M-H), per-principal contexts (M-H),
+request/byte accounting (M-G), sandbox-on CI cell (M-F). Gate B items
+M-E…M-I (as expanded by M-J/M-K/M-L above) remain Phase-1-exit
+blockers; none is implemented by this step beyond the M-J/M-K/M-L
+residuals themselves.
+
 ## Exit criteria
 
 - [ ] Inventory table completed with per-capability evidence (CI run links,
@@ -265,5 +333,9 @@ containment (`navigate=false` everywhere) → Gate A filtering proxy
 implemented, Fetch interception removed (proxy supersedes), proven
 green on pinned Chrome-for-Testing 159.0.8154.59 with asserted
 SHA-256 (run 49281713186): `navigate` claimed only while the pinning
-proxy is alive. All other inventory rows still unprobed; Gate B
-(M-E…M-I) remains before Phase 1 exit.**
+proxy is alive. Gate A residuals landed same day (loopback-only bind
+M-J, mandatory audit + parser/lifecycle hardening M-L, WebRTC
+switches verified on cmdline with UDP-effectiveness residual M-K;
+spike run 49292002887 green). All other inventory rows still
+unprobed; Gate B (M-E…M-I + M-J/M-K/M-L leftovers) remains before
+Phase 1 exit.**
