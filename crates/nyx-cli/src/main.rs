@@ -466,6 +466,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "urls_enqueued": stats.urls_enqueued,
                                 "dataset": dataset_name,
                                 "dataset_items": stats.dataset_items,
+                                "phase_ms": {
+                                    "fetch": stats.fetch_ms,
+                                    "extract": stats.extract_ms,
+                                    "store": stats.store_ms,
+                                    "other": stats.other_ms,
+                                },
                                 "db_path": db_path.display().to_string(),
                             })
                         );
@@ -477,6 +483,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             stats.urls_enqueued,
                             stats.dataset_items,
                             db_path.display()
+                        );
+                        println!(
+                            "phase ms (worker-accumulated): fetch={} extract={} store={} other={}",
+                            stats.fetch_ms, stats.extract_ms, stats.store_ms, stats.other_ms
                         );
                     }
                     Ok(())

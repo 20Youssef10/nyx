@@ -24,12 +24,14 @@
 //! the queue in this driver.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nyx_fetch::{fetch_url_with_cache, FetchError, FetchOptions, RobotsCache};
-use nyx_store::{now_unix, FrontierClaim, FrontierOutcome, Store, StoreError};
+use nyx_store::{
+    now_unix, CompletePage, FrontierClaim, FrontierOutcome, PageSnapshot, Store, StoreError,
+};
 use url::Url;
 
 use crate::{canonicalize_url, simhash_of_text};
@@ -94,6 +96,16 @@ pub struct CrawlStats {
     pub urls_enqueued: usize,
     /// Dataset items newly appended by this invocation.
     pub dataset_items: usize,
+    /// Accumulated worker-milliseconds in the fetch phase (SSRF-guarded
+    /// HTTP incl. robots; summed across workers, so may exceed wall time).
+    pub fetch_ms: u64,
+    /// Accumulated worker-milliseconds in extraction (extract + SimHash).
+    pub extract_ms: u64,
+    /// Accumulated worker-milliseconds in store calls (blob write,
+    /// single-tx page completion, frontier enqueue).
+    pub store_ms: u64,
+    /// Accumulated worker-milliseconds elsewhere (politeness waits).
+    pub other_ms: u64,
 }
 
 /// Driver-level failures (per-page fetch failures are recorded on the
@@ -225,6 +237,10 @@ struct Shared {
     pages_failed: AtomicUsize,
     urls_enqueued: AtomicUsize,
     dataset_items: AtomicUsize,
+    fetch_ms: AtomicU64,
+    extract_ms: AtomicU64,
+    store_ms: AtomicU64,
+    other_ms: AtomicU64,
 }
 
 impl Shared {
@@ -257,10 +273,21 @@ impl Shared {
     }
 }
 
-/// Process one claimed URL end-to-end (fetch → snapshot/extract →
-/// complete → dataset append → link enqueue). Fetch failures are
-/// recorded on the frontier/pages rows, not returned; store errors
-/// propagate so the run aborts (claims expire and resume later).
+/// Process one claimed URL end-to-end (fetch -> snapshot blob ->
+/// extract -> single-transaction completion -> link enqueue). Fetch
+/// failures are recorded on the frontier/pages rows, not returned;
+/// store errors propagate so the run aborts (claims expire and resume
+/// later).
+///
+/// Completion atomicity (Batch C2-fix) subsumes the Batch B/C2
+/// append-before-complete ordering fix: dataset append, frontier
+/// completion, pages upsert, snapshot row and the job event now commit
+/// in ONE store transaction (`Store::complete_page`), so there is no
+/// kill window with a done page missing its dataset item (crash before
+/// commit -> lease reclaim refetches; after -> everything present).
+///
+/// Phase timings accumulate into the shared atomics (fetch / extract /
+/// store / other-politeness) for `CrawlStats`.
 async fn process_claim(
     shared: &Shared,
     claim: &FrontierClaim,
@@ -270,9 +297,17 @@ async fn process_claim(
     let job_id = &shared.job_id;
     let cfg = &shared.cfg;
     let host = host_of(&claim.url);
+    let t_other = Instant::now();
     shared.reserve_fetch_start(&host).await;
+    shared
+        .other_ms
+        .fetch_add(t_other.elapsed().as_millis() as u64, Ordering::SeqCst);
 
+    let t_fetch = Instant::now();
     let outcome = fetch_url_with_cache(&claim.url, &cfg.fetch, &shared.cache).await;
+    shared
+        .fetch_ms
+        .fetch_add(t_fetch.elapsed().as_millis() as u64, Ordering::SeqCst);
     match outcome {
         Ok(fetched) => {
             if let Some(delay_secs) = fetched.crawl_delay_secs {
@@ -280,34 +315,33 @@ async fn process_claim(
             }
             if let Some((error_kind, retryable)) = classify_http_status(fetched.status) {
                 let terminal = !retryable || claim.attempts + 1 >= 3;
-                let completed = store
-                    .complete_frontier(
+                let payload = format!(
+                    "{{\"url\":\"{}\",\"error_kind\":\"{}\"}}",
+                    json_escape(&claim.url),
+                    json_escape(&error_kind)
+                );
+                let t_store = Instant::now();
+                let result = store
+                    .complete_page(&CompletePage {
                         claim,
                         owner,
-                        &FrontierOutcome::Failure {
-                            error_kind: error_kind.clone(),
+                        outcome: &FrontierOutcome::Failure {
+                            error_kind,
                             retryable,
                             status: Some(i64::from(fetched.status)),
                         },
-                        now_unix(),
-                    )
+                        dataset: None,
+                        snapshot: None,
+                        event_kind: "page_failed",
+                        event_payload: &payload,
+                        now: now_unix(),
+                    })
                     .await?;
-                if completed {
-                    if terminal {
-                        shared.pages_failed.fetch_add(1, Ordering::SeqCst);
-                    }
-                    store
-                        .record_event(
-                            job_id,
-                            "page_failed",
-                            &format!(
-                                "{{\"url\":\"{}\",\"error_kind\":\"{}\"}}",
-                                json_escape(&claim.url),
-                                json_escape(&error_kind)
-                            ),
-                            now_unix(),
-                        )
-                        .await?;
+                shared
+                    .store_ms
+                    .fetch_add(t_store.elapsed().as_millis() as u64, Ordering::SeqCst);
+                if result.completed && terminal {
+                    shared.pages_failed.fetch_add(1, Ordering::SeqCst);
                 }
                 return Ok(());
             }
@@ -316,15 +350,16 @@ async fn process_claim(
                 .iter()
                 .find(|(name, _)| name == "content-type")
                 .map(|(_, value)| value.clone());
+            let t_store = Instant::now();
             let snapshot_id = if fetched.status == 304 {
                 None
             } else {
-                Some(
-                    store
-                        .put_snapshot(&fetched.body, content_type.as_deref(), now_unix())
-                        .await?,
-                )
+                Some(store.put_blob(&fetched.body, now_unix()).await?)
             };
+            shared
+                .store_ms
+                .fetch_add(t_store.elapsed().as_millis() as u64, Ordering::SeqCst);
+            let t_extract = Instant::now();
             let html = String::from_utf8_lossy(&fetched.body);
             let extraction = nyx_extract::extract(
                 &html,
@@ -332,57 +367,49 @@ async fn process_claim(
                 &nyx_extract::ExtractOptions::default(),
             );
             let simhash = simhash_of_text(&extraction.markdown);
-            // Append BEFORE completing the claim (Batch C2 shake-out fix):
-            // append is idempotent on (job_id, url_key), so a crash
-            // between append and complete re-fetches the page on resume
-            // and the duplicate append is ignored — no dataset loss.
-            // The reverse order loses items permanently: a kill after
-            // complete_frontier but before append leaves the page `done`
-            // (never refetched) with no dataset row (observed: 196/200
-            // dataset items with frontier done=200 after SIGKILL).
-            let appended = store
-                .append_dataset_item(
-                    job_id,
-                    &shared.dataset,
-                    &claim.url,
-                    snapshot_id.as_deref().unwrap_or_default(),
-                    now_unix(),
-                )
-                .await?;
-            if appended {
-                shared.dataset_items.fetch_add(1, Ordering::SeqCst);
-            }
-            let completed = store
-                .complete_frontier(
+            shared
+                .extract_ms
+                .fetch_add(t_extract.elapsed().as_millis() as u64, Ordering::SeqCst);
+            let snapshot = snapshot_id.as_deref().map(|id| PageSnapshot {
+                snapshot_id: id,
+                content_type: content_type.as_deref(),
+                size_bytes: fetched.body.len() as i64,
+            });
+            let payload = format!(
+                "{{\"url\":\"{}\",\"status\":{},\"snapshot_id\":{}}}",
+                json_escape(&claim.url),
+                fetched.status,
+                match &snapshot_id {
+                    Some(id) => format!("\"{}\"", json_escape(id)),
+                    None => "null".to_string(),
+                }
+            );
+            let t_store = Instant::now();
+            let result = store
+                .complete_page(&CompletePage {
                     claim,
                     owner,
-                    &FrontierOutcome::Success {
+                    outcome: &FrontierOutcome::Success {
                         status: i64::from(fetched.status),
                         final_url: fetched.final_url.clone(),
                         snapshot_id: snapshot_id.clone(),
                         simhash,
                     },
-                    now_unix(),
-                )
+                    dataset: Some(&shared.dataset),
+                    snapshot,
+                    event_kind: "page",
+                    event_payload: &payload,
+                    now: now_unix(),
+                })
                 .await?;
-            if completed {
+            shared
+                .store_ms
+                .fetch_add(t_store.elapsed().as_millis() as u64, Ordering::SeqCst);
+            if result.dataset_appended {
+                shared.dataset_items.fetch_add(1, Ordering::SeqCst);
+            }
+            if result.completed {
                 shared.done_total.fetch_add(1, Ordering::SeqCst);
-                store
-                    .record_event(
-                        job_id,
-                        "page",
-                        &format!(
-                            "{{\"url\":\"{}\",\"status\":{},\"snapshot_id\":{}}}",
-                            json_escape(&claim.url),
-                            fetched.status,
-                            match &snapshot_id {
-                                Some(id) => format!("\"{}\"", json_escape(id)),
-                                None => "null".to_string(),
-                            }
-                        ),
-                        now_unix(),
-                    )
-                    .await?;
                 // Enqueue is gated by depth/scope only — NOT by the
                 // done gate. Gating enqueue on done<max_pages starves
                 // the frontier at the boundary (the last completed
@@ -397,9 +424,13 @@ async fn process_claim(
                         .filter_map(|link| canonicalize_url(link))
                         .filter(|url| url_in_scope(url, cfg))
                         .collect();
+                    let t_store = Instant::now();
                     let inserted = store
                         .enqueue_frontier(job_id, &new_urls, claim.depth + 1, now_unix())
                         .await?;
+                    shared
+                        .store_ms
+                        .fetch_add(t_store.elapsed().as_millis() as u64, Ordering::SeqCst);
                     shared.urls_enqueued.fetch_add(inserted, Ordering::SeqCst);
                 }
             }
@@ -408,34 +439,33 @@ async fn process_claim(
         Err(e) => {
             let (error_kind, retryable) = classify_fetch_error(&e);
             let terminal = !retryable || claim.attempts + 1 >= 3;
-            let completed = store
-                .complete_frontier(
+            let payload = format!(
+                "{{\"url\":\"{}\",\"error_kind\":\"{}\"}}",
+                json_escape(&claim.url),
+                json_escape(&error_kind)
+            );
+            let t_store = Instant::now();
+            let result = store
+                .complete_page(&CompletePage {
                     claim,
                     owner,
-                    &FrontierOutcome::Failure {
-                        error_kind: error_kind.clone(),
+                    outcome: &FrontierOutcome::Failure {
+                        error_kind,
                         retryable,
                         status: None,
                     },
-                    now_unix(),
-                )
+                    dataset: None,
+                    snapshot: None,
+                    event_kind: "page_failed",
+                    event_payload: &payload,
+                    now: now_unix(),
+                })
                 .await?;
-            if completed {
-                if terminal {
-                    shared.pages_failed.fetch_add(1, Ordering::SeqCst);
-                }
-                store
-                    .record_event(
-                        job_id,
-                        "page_failed",
-                        &format!(
-                            "{{\"url\":\"{}\",\"error_kind\":\"{}\"}}",
-                            json_escape(&claim.url),
-                            json_escape(&error_kind)
-                        ),
-                        now_unix(),
-                    )
-                    .await?;
+            shared
+                .store_ms
+                .fetch_add(t_store.elapsed().as_millis() as u64, Ordering::SeqCst);
+            if result.completed && terminal {
+                shared.pages_failed.fetch_add(1, Ordering::SeqCst);
             }
             Ok(())
         }
@@ -529,6 +559,10 @@ pub async fn run_crawl(
         pages_failed: AtomicUsize::new(0),
         urls_enqueued: AtomicUsize::new(0),
         dataset_items: AtomicUsize::new(0),
+        fetch_ms: AtomicU64::new(0),
+        extract_ms: AtomicU64::new(0),
+        store_ms: AtomicU64::new(0),
+        other_ms: AtomicU64::new(0),
     });
     let workers = cfg.workers.max(1);
     let mut handles = Vec::new();
@@ -565,6 +599,10 @@ pub async fn run_crawl(
         pages_failed: shared.pages_failed.load(Ordering::SeqCst),
         urls_enqueued: seed_inserted + shared.urls_enqueued.load(Ordering::SeqCst),
         dataset_items: shared.dataset_items.load(Ordering::SeqCst),
+        fetch_ms: shared.fetch_ms.load(Ordering::SeqCst),
+        extract_ms: shared.extract_ms.load(Ordering::SeqCst),
+        store_ms: shared.store_ms.load(Ordering::SeqCst),
+        other_ms: shared.other_ms.load(Ordering::SeqCst),
     })
 }
 

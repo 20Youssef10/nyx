@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
 /// Default SQLite busy timeout in milliseconds (production `connect`).
@@ -282,6 +282,59 @@ const SCHEMA_V2: [&str; 4] = [
     "CREATE INDEX IF NOT EXISTS idx_frontier_claim ON frontier(job_id, state, next_attempt_at, created_at)",
 ];
 
+/// v3 (Batch C2-fix): seq counter table replacing `MAX(seq)` subqueries
+/// on the hot write path, plus a claim-covering index. Counters are
+/// backfilled from existing `MAX(seq)` values in `init_schema` when a
+/// v2 database upgrades, so pre-existing rows keep monotonic seqs.
+const SCHEMA_V3: [&str; 2] = [
+    "CREATE TABLE IF NOT EXISTS seq_counters (\
+         scope TEXT PRIMARY KEY, next INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_frontier_claim2 ON frontier(job_id, state, next_attempt_at, lease_until, depth, created_at)",
+];
+
+/// Snapshot-row parameters for [`Store::complete_page`]: the blob
+/// file must already exist (written by [`Store::put_blob`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageSnapshot<'a> {
+    /// Content-addressed snapshot id (`sha256:<hex>`).
+    pub snapshot_id: &'a str,
+    /// Sniffed content type, when known.
+    pub content_type: Option<&'a str>,
+    /// Blob size in bytes.
+    pub size_bytes: i64,
+}
+
+/// Input bundle for [`Store::complete_page`] (single-transaction page
+/// completion; see that method's docs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletePage<'a> {
+    /// The frontier claim being completed.
+    pub claim: &'a FrontierClaim,
+    /// Claim owner (fencing guard).
+    pub owner: &'a str,
+    /// Success/failure outcome (mirrors `complete_frontier`).
+    pub outcome: &'a FrontierOutcome,
+    /// Dataset to append on Success; `None` skips the append.
+    pub dataset: Option<&'a str>,
+    /// Snapshot row to insert (Success only, when a body was stored).
+    pub snapshot: Option<PageSnapshot<'a>>,
+    /// `job_events.kind` recorded in the same transaction.
+    pub event_kind: &'a str,
+    /// `job_events.payload` recorded in the same transaction.
+    pub event_payload: &'a str,
+    /// Transaction timestamp (unix seconds).
+    pub now: i64,
+}
+
+/// Result of [`Store::complete_page`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompletePageResult {
+    /// Whether the fencing-guarded completion applied.
+    pub completed: bool,
+    /// Whether a new dataset item was appended by this call.
+    pub dataset_appended: bool,
+}
+
 impl Store {
     /// Open (creating if needed) the SQLite database at `path` with WAL,
     /// a 5s busy timeout, and the default bounded retry budget (5).
@@ -297,10 +350,20 @@ impl Store {
         busy_timeout_ms: u64,
         max_retries: u32,
     ) -> Result<Self, StoreError> {
+        // WAL + synchronous=NORMAL (Batch C2-fix): commits remain atomic
+        // and process-crash/kill-9 safe (WAL recovery replays committed
+        // frames); NORMAL only widens the durability window to OS
+        // crash/power loss, where a just-committed transaction may roll
+        // back. The S1 kill-9 guarantees are process-crash guarantees,
+        // and no spec mandates FULL (data-model requires WAL +
+        // transactional transitions, which NORMAL preserves). The
+        // previous implicit FULL cost one fsync per write statement on
+        // the crawl hot path (one tx per page completion now).
         let opts = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_millis(busy_timeout_ms))
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new()
@@ -365,6 +428,32 @@ impl Store {
                 .execute(&pool)
                 .await?;
             }
+            if !applied.contains(&3) {
+                for stmt in SCHEMA_V3 {
+                    sqlx::query(stmt).execute(&pool).await?;
+                }
+                // Backfill counters from pre-existing rows (v2 databases
+                // upgrading in place): next allocation must stay strictly
+                // ahead of every committed seq for the job.
+                for stmt in [
+                    "INSERT INTO seq_counters(scope, next) \
+                     SELECT 'dataset:' || job_id, COALESCE(MAX(seq), 0) \
+                     FROM dataset_items GROUP BY job_id \
+                     ON CONFLICT(scope) DO UPDATE SET next = MAX(seq_counters.next, excluded.next)",
+                    "INSERT INTO seq_counters(scope, next) \
+                     SELECT 'events:' || job_id, COALESCE(MAX(seq), 0) \
+                     FROM job_events GROUP BY job_id \
+                     ON CONFLICT(scope) DO UPDATE SET next = MAX(seq_counters.next, excluded.next)",
+                ] {
+                    sqlx::query(stmt).execute(&pool).await?;
+                }
+                sqlx::query(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(3, ?1)",
+                )
+                .bind(now_unix())
+                .execute(&pool)
+                .await?;
+            }
             Ok::<(), sqlx::Error>(())
         })
         .await
@@ -380,17 +469,13 @@ impl Store {
         Ok(format!("{}/{}/{}", &hex[..2], &hex[2..4], hex))
     }
 
-    /// Store `bytes` as a content-addressed snapshot and return its id
-    /// (`sha256:<hex>`). The blob file (`<db_dir>/blobs/ab/cd/<hex>`)
-    /// is written write-if-absent (temp file + fsync + rename) *before*
-    /// the `snapshots` row is inserted (insert-ignore), so identical
-    /// bodies dedup to one file and one row (data-model §4).
-    pub async fn put_snapshot(
-        &self,
-        bytes: &[u8],
-        content_type: Option<&str>,
-        now: i64,
-    ) -> Result<String, StoreError> {
+    /// Write `bytes` as a content-addressed blob file (temp + fsync +
+    /// rename, write-if-absent) and return its snapshot id — WITHOUT
+    /// inserting the `snapshots` row. The row is inserted by
+    /// [`Store::complete_page`] inside the page-completion transaction,
+    /// so a crash between blob and commit leaves an orphan blob (GC
+    /// fodder) but never a dangling row (data-model §4 ordering).
+    pub async fn put_blob(&self, bytes: &[u8], now: i64) -> Result<String, StoreError> {
         let digest = Sha256::digest(bytes);
         let mut hex = String::with_capacity(64);
         for byte in digest {
@@ -422,14 +507,31 @@ impl Store {
                     .map_err(StoreError::Io)?;
             }
         }
+        Ok(snapshot_id)
+    }
+
+    /// Store `bytes` as a content-addressed snapshot (blob file + row)
+    /// and return its id (`sha256:<hex>`). Identical bodies dedup to
+    /// one file and one row (data-model §4). Retained for S1-era
+    /// callers; the crawl driver uses `put_blob` + `complete_page`.
+    pub async fn put_snapshot(
+        &self,
+        bytes: &[u8],
+        content_type: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        let snapshot_id = self.put_blob(bytes, now).await?;
+        let relpath = Self::blob_relpath(&snapshot_id)?;
+        let _guard = self.write_lock.lock().await;
         let pool = self.pool.clone();
         let (ct, size) = (content_type.map(str::to_string), bytes.len() as i64);
+        let snapshot_id_rc = snapshot_id.clone();
         self.retry_busy(|| async {
             sqlx::query(
                 "INSERT OR IGNORE INTO snapshots(snapshot_id, content_type, size_bytes, blob_relpath, created_at) \
                  VALUES(?1, ?2, ?3, ?4, ?5)",
             )
-            .bind(&snapshot_id)
+            .bind(&snapshot_id_rc)
             .bind(&ct)
             .bind(size)
             .bind(&relpath)
@@ -440,6 +542,21 @@ impl Store {
         })
         .await?;
         Ok(snapshot_id)
+    }
+
+    /// Allocate the next per-scope seq from `seq_counters` (atomic
+    /// INSERT…ON CONFLICT…RETURNING; distinct values across processes,
+    /// gaps acceptable after crash-retry). Replaces the former
+    /// `MAX(seq)` subquery scans on the hot write path.
+    async fn alloc_seq(pool: &SqlitePool, scope: &str) -> Result<i64, sqlx::Error> {
+        let row = sqlx::query(
+            "INSERT INTO seq_counters(scope, next) VALUES(?1, 1) \
+             ON CONFLICT(scope) DO UPDATE SET next = next + 1 RETURNING next",
+        )
+        .bind(scope)
+        .fetch_one(pool)
+        .await?;
+        Ok(row.get("next"))
     }
 
     /// Body bytes for a snapshot id, or `None` when no blob file
@@ -674,6 +791,264 @@ impl Store {
         .await
     }
 
+    /// Complete one claimed page atomically (Batch C2-fix): in ONE
+    /// transaction under one write-lock hold — fencing-guarded frontier
+    /// completion + `pages` upsert + snapshot row (when supplied) +
+    /// dataset append (Success + dataset configured) + `job_events`
+    /// insert. Atomicity subsumes the Batch B/C2 append-before-complete
+    /// ordering (commit `250c393`): crash before commit leaves the
+    /// frontier row `fetching` (lease reclaim refetches it); crash
+    /// after commit leaves done+dataset+event all present. There is no
+    /// window with a done page missing its dataset item.
+    ///
+    /// The blob FILE must already exist (see [`Store::put_blob`],
+    /// temp+fsync+rename before this call), so the transaction never
+    /// references a missing blob; a crash before commit orphans the
+    /// blob for GC instead of dangling a row.
+    ///
+    /// Returns `completed=false` (changing nothing) when the claim is
+    /// stale (owner/token mismatch), mirroring `complete_frontier`.
+    pub async fn complete_page(
+        &self,
+        input: &CompletePage<'_>,
+    ) -> Result<CompletePageResult, StoreError> {
+        // Validate/derive the snapshot relpath before the transaction.
+        let snapshot_relpath = match &input.snapshot {
+            Some(snap) => Some(Self::blob_relpath(snap.snapshot_id)?),
+            None => None,
+        };
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let claim = input.claim.clone();
+        let owner = input.owner.to_string();
+        let outcome = input.outcome.clone();
+        let dataset = input.dataset.map(str::to_string);
+        let snapshot = input.snapshot.as_ref().map(|snap| {
+            (
+                snap.snapshot_id.to_string(),
+                snap.content_type.map(str::to_string),
+                snap.size_bytes,
+            )
+        });
+        let (event_kind, event_payload, now) = (
+            input.event_kind.to_string(),
+            input.event_payload.to_string(),
+            input.now,
+        );
+        self.retry_busy(|| {
+            let pool = pool.clone();
+            let claim = claim.clone();
+            let owner = owner.clone();
+            let outcome = outcome.clone();
+            let dataset = dataset.clone();
+            let snapshot = snapshot.clone();
+            let snapshot_relpath = snapshot_relpath.clone();
+            let event_kind = event_kind.clone();
+            let event_payload = event_payload.clone();
+            async move {
+                let mut tx = pool.begin().await?;
+                let (job_id, url, token) = (&claim.job_id, &claim.url, claim.fencing_token);
+                // Fencing touch: proves current ownership before any write.
+                let touched = sqlx::query(
+                    "UPDATE frontier SET updated_at = ?1 \
+                     WHERE job_id = ?2 AND url = ?3 AND state = 'fetching' \
+                       AND lease_owner = ?4 AND fencing_token = ?5",
+                )
+                .bind(now)
+                .bind(job_id)
+                .bind(url)
+                .bind(&owner)
+                .bind(token)
+                .execute(&mut *tx)
+                .await?;
+                if touched.rows_affected() == 0 {
+                    // Stale claim: roll back by dropping the tx.
+                    return Ok::<CompletePageResult, sqlx::Error>(CompletePageResult {
+                        completed: false,
+                        dataset_appended: false,
+                    });
+                }
+                let affected = match &outcome {
+                    FrontierOutcome::Success {
+                        status,
+                        final_url,
+                        snapshot_id,
+                        simhash,
+                    } => {
+                        sqlx::query(
+                            "INSERT INTO pages(job_id, url, final_url, status, snapshot_id, simhash, error_kind, fetched_at) \
+                             VALUES(?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7) \
+                             ON CONFLICT(job_id, url) DO UPDATE SET \
+                                 final_url = excluded.final_url, status = excluded.status, \
+                                 snapshot_id = excluded.snapshot_id, simhash = excluded.simhash, \
+                                 error_kind = NULL, fetched_at = excluded.fetched_at",
+                        )
+                        .bind(job_id)
+                        .bind(url)
+                        .bind(final_url)
+                        .bind(status)
+                        .bind(snapshot_id)
+                        .bind(*simhash as i64)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await?;
+                        sqlx::query(
+                            "UPDATE frontier SET state = 'done', lease_owner = NULL, \
+                              lease_until = NULL, updated_at = ?5 \
+                              WHERE job_id = ?1 AND url = ?2 AND state = 'fetching' \
+                                AND lease_owner = ?3 AND fencing_token = ?4",
+                        )
+                        .bind(job_id)
+                        .bind(url)
+                        .bind(&owner)
+                        .bind(token)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected()
+                    }
+                    FrontierOutcome::Failure {
+                        error_kind,
+                        retryable,
+                        status,
+                    } => {
+                        sqlx::query(
+                            "INSERT INTO pages(job_id, url, final_url, status, snapshot_id, simhash, error_kind, fetched_at) \
+                             VALUES(?1, ?2, ?2, ?3, NULL, NULL, ?4, ?5) \
+                             ON CONFLICT(job_id, url) DO UPDATE SET \
+                                 final_url = excluded.final_url, status = excluded.status, \
+                                 snapshot_id = excluded.snapshot_id, simhash = excluded.simhash, \
+                                 error_kind = excluded.error_kind, fetched_at = excluded.fetched_at",
+                        )
+                        .bind(job_id)
+                        .bind(url)
+                        .bind(status)
+                        .bind(error_kind)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await?;
+                        let attempts_new = claim.attempts + 1;
+                        if *retryable && attempts_new < 3 {
+                            let backoff = 10i64 << (attempts_new - 1).min(3);
+                            sqlx::query(
+                                "UPDATE frontier SET state = 'queued', attempts = ?5, \
+                                  next_attempt_at = ?6, lease_owner = NULL, lease_until = NULL, \
+                                  updated_at = ?7 \
+                                  WHERE job_id = ?1 AND url = ?2 AND state = 'fetching' \
+                                    AND lease_owner = ?3 AND fencing_token = ?4",
+                            )
+                            .bind(job_id)
+                            .bind(url)
+                            .bind(&owner)
+                            .bind(token)
+                            .bind(attempts_new)
+                            .bind(now + backoff)
+                            .bind(now)
+                            .execute(&mut *tx)
+                            .await?
+                            .rows_affected()
+                        } else {
+                            sqlx::query(
+                                "UPDATE frontier SET state = 'failed', attempts = ?5, \
+                                  lease_owner = NULL, lease_until = NULL, updated_at = ?6 \
+                                  WHERE job_id = ?1 AND url = ?2 AND state = 'fetching' \
+                                    AND lease_owner = ?3 AND fencing_token = ?4",
+                            )
+                            .bind(job_id)
+                            .bind(url)
+                            .bind(&owner)
+                            .bind(token)
+                            .bind(attempts_new)
+                            .bind(now)
+                            .execute(&mut *tx)
+                            .await?
+                            .rows_affected()
+                        }
+                    }
+                };
+                if affected != 1 {
+                    return Ok::<CompletePageResult, sqlx::Error>(CompletePageResult {
+                        completed: false,
+                        dataset_appended: false,
+                    });
+                }
+                // Snapshot row (blob file already landed via put_blob).
+                if let (Some((snap_id, content_type, size)), Some(relpath)) =
+                    (&snapshot, &snapshot_relpath)
+                {
+                    if matches!(outcome, FrontierOutcome::Success { .. }) {
+                        sqlx::query(
+                            "INSERT OR IGNORE INTO snapshots(snapshot_id, content_type, size_bytes, blob_relpath, created_at) \
+                             VALUES(?1, ?2, ?3, ?4, ?5)",
+                        )
+                        .bind(snap_id)
+                        .bind(content_type)
+                        .bind(*size)
+                        .bind(relpath)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
+                // Dataset append (Success only; idempotent on PK).
+                let mut dataset_appended = false;
+                if let (Some(dataset_name), FrontierOutcome::Success { snapshot_id, .. }) =
+                    (&dataset, &outcome)
+                {
+                    let scope = format!("dataset:{job_id}");
+                    let seq_row = sqlx::query(
+                        "INSERT INTO seq_counters(scope, next) VALUES(?1, 1) \
+                         ON CONFLICT(scope) DO UPDATE SET next = next + 1 RETURNING next",
+                    )
+                    .bind(&scope)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    let seq: i64 = seq_row.get("next");
+                    let res = sqlx::query(
+                        "INSERT OR IGNORE INTO dataset_items(job_id, dataset, url_key, snapshot_id, seq, created_at) \
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                    )
+                    .bind(job_id)
+                    .bind(dataset_name)
+                    .bind(url)
+                    .bind(snapshot_id.as_deref().unwrap_or_default())
+                    .bind(seq)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                    dataset_appended = res.rows_affected() == 1;
+                }
+                // Durable job event (same transaction).
+                let scope = format!("events:{job_id}");
+                let seq_row = sqlx::query(
+                    "INSERT INTO seq_counters(scope, next) VALUES(?1, 1) \
+                 ON CONFLICT(scope) DO UPDATE SET next = next + 1 RETURNING next",
+                )
+                .bind(&scope)
+                .fetch_one(&mut *tx)
+                .await?;
+                let seq: i64 = seq_row.get("next");
+                sqlx::query(
+                    "INSERT INTO job_events(job_id, seq, kind, payload, created_at) \
+                     VALUES(?1, ?2, ?3, ?4, ?5)",
+                )
+                .bind(job_id)
+                .bind(seq)
+                .bind(&event_kind)
+                .bind(&event_payload)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(CompletePageResult {
+                    completed: true,
+                    dataset_appended,
+                })
+            }
+        })
+        .await
+    }
+
     /// Frontier row counts per state for one job.
     pub async fn frontier_counts(&self, job_id: &str) -> Result<FrontierCounts, StoreError> {
         let rows = sqlx::query(
@@ -895,17 +1270,19 @@ impl Store {
             url_key.to_string(),
             snapshot_id.to_string(),
         );
+        let scope = format!("dataset:{job_id}");
         let affected = self
             .retry_busy(|| async {
+                let seq = Self::alloc_seq(&pool, &scope).await?;
                 let res = sqlx::query(
                     "INSERT OR IGNORE INTO dataset_items(job_id, dataset, url_key, snapshot_id, seq, created_at) \
-                     VALUES(?1, ?2, ?3, ?4, \
-                         (SELECT COALESCE(MAX(seq), 0) + 1 FROM dataset_items WHERE job_id = ?1), ?5)",
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
                 )
                 .bind(&job_id)
                 .bind(&dataset)
                 .bind(&url_key)
                 .bind(&snapshot_id)
+                .bind(seq)
                 .bind(now)
                 .execute(&pool)
                 .await?;
@@ -1016,12 +1393,15 @@ impl Store {
         let _guard = self.write_lock.lock().await;
         let pool = self.pool.clone();
         let (job_id, kind, payload) = (job_id.to_string(), kind.to_string(), payload.to_string());
+        let scope = format!("events:{job_id}");
         self.retry_busy(|| async {
+            let seq = Self::alloc_seq(&pool, &scope).await?;
             sqlx::query(
                 "INSERT INTO job_events(job_id, seq, kind, payload, created_at) \
-                 VALUES(?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM job_events WHERE job_id = ?1), ?2, ?3, ?4)",
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
             )
             .bind(&job_id)
+            .bind(seq)
             .bind(&kind)
             .bind(&payload)
             .bind(now)

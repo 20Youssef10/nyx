@@ -38,7 +38,7 @@ async fn schema_versions_apply_in_order_and_idempotently() {
             .fetch_all(store.pool())
             .await
             .unwrap();
-    assert_eq!(versions, vec![1, 2]);
+    assert_eq!(versions, vec![1, 2, 3]);
     for table in ["snapshots", "pages", "frontier"] {
         let name: Option<String> =
             sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1")
@@ -219,5 +219,176 @@ async fn frontier_claim_complete_retry_and_fencing() {
         .unwrap();
     assert_eq!(pages, 2);
     assert_eq!(store.integrity_check().await.unwrap(), "ok");
+    cleanup_db(&db);
+}
+
+#[tokio::test]
+async fn seq_counter_backfills_from_existing_rows() {
+    // Simulate a v2 database: rows with seqs exist, counters absent.
+    let db = temp_db("seqbackfill");
+    let store = Store::connect(&db).await.unwrap();
+    store.init_schema().await.unwrap();
+    store
+        .enqueue_job("job9", "crawl", "{}", None, T0)
+        .await
+        .unwrap();
+    for (i, seq) in [(0usize, 3i64), (1, 7)] {
+        sqlx::query(
+            "INSERT INTO dataset_items(job_id, dataset, url_key, snapshot_id, seq, created_at) \
+             VALUES('job9', 'ds', ?1, '', ?2, ?3)",
+        )
+        .bind(format!("https://example.com/{i}"))
+        .bind(seq)
+        .bind(T0)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+    // Roll the counters+migration away, then re-init (v3 upgrade path).
+    sqlx::query("DELETE FROM seq_counters WHERE scope = 'dataset:job9'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM schema_migrations WHERE version = 3")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store.init_schema().await.unwrap();
+    // Next allocation must continue past the pre-existing MAX(seq)=7.
+    assert!(store
+        .append_dataset_item("job9", "ds", "https://example.com/new", "", T0 + 1)
+        .await
+        .unwrap());
+    let seq: i64 =
+        sqlx::query_scalar("SELECT seq FROM dataset_items WHERE job_id = 'job9' AND url_key = 'https://example.com/new'")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(seq, 8, "backfilled counter must allocate MAX(seq)+1");
+    cleanup_db(&db);
+}
+
+#[tokio::test]
+async fn claim_query_plan_uses_claim_index() {
+    let db = temp_db("explain");
+    let store = Store::connect(&db).await.unwrap();
+    store.init_schema().await.unwrap();
+    let urls: Vec<String> = (0..50)
+        .map(|i| format!("https://example.com/p{i}"))
+        .collect();
+    store.enqueue_frontier("job1", &urls, 0, T0).await.unwrap();
+    let rows = sqlx::query(
+        "EXPLAIN QUERY PLAN SELECT url FROM frontier \
+         WHERE job_id = ?1 \
+           AND ((state = 'queued' AND next_attempt_at <= ?2) \
+                OR (state = 'fetching' AND (lease_until IS NULL OR lease_until < ?2))) \
+         ORDER BY depth ASC, created_at ASC, url ASC LIMIT 1",
+    )
+    .bind("job1")
+    .bind(T0)
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    let details: Vec<String> = rows.iter().map(|r| r.get::<String, _>("detail")).collect();
+    assert!(
+        details
+            .iter()
+            .any(|d| d.contains("SEARCH") && d.contains("INDEX idx_frontier_claim")),
+        "claim query must SEARCH via a claim index, got: {details:?}"
+    );
+    cleanup_db(&db);
+}
+
+#[tokio::test]
+async fn complete_page_atomic_and_stale_claim_is_noop() {
+    let db = temp_db("completepage");
+    let store = Store::connect(&db).await.unwrap();
+    store.init_schema().await.unwrap();
+    store
+        .enqueue_job("job5", "crawl", "{}", Some("cp-job5"), T0)
+        .await
+        .unwrap();
+    let urls = vec!["https://example.com/x".to_string()];
+    store.enqueue_frontier("job5", &urls, 0, T0).await.unwrap();
+    let claim = store
+        .claim_frontier("job5", "worker-a", 60, T0)
+        .await
+        .unwrap()
+        .expect("claim");
+
+    let blob_id = store.put_blob(b"page-body", T0).await.unwrap();
+    let outcome = FrontierOutcome::Success {
+        status: 200,
+        final_url: "https://example.com/x".to_string(),
+        snapshot_id: Some(blob_id.clone()),
+        simhash: 42,
+    };
+    let result = store
+        .complete_page(&nyx_store::CompletePage {
+            claim: &claim,
+            owner: "worker-a",
+            outcome: &outcome,
+            dataset: Some("ds5"),
+            snapshot: Some(nyx_store::PageSnapshot {
+                snapshot_id: &blob_id,
+                content_type: Some("text/html"),
+                size_bytes: 9,
+            }),
+            event_kind: "page",
+            event_payload: "{\"status\":200}",
+            now: T0,
+        })
+        .await
+        .unwrap();
+    assert!(result.completed && result.dataset_appended);
+    assert_eq!(store.dataset_count_for("job5", "ds5").await.unwrap(), 1);
+    let pages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pages WHERE job_id = 'job5'")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(pages, 1);
+    let snaps: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM snapshots WHERE snapshot_id = ?1")
+        .bind(&blob_id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(snaps, 1, "snapshot row inserted inside the completion tx");
+    let events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM job_events WHERE job_id = 'job5' AND kind = 'page'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(events, 1);
+    let seqs: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT next FROM seq_counters WHERE scope = 'dataset:job5'), \
+                (SELECT next FROM seq_counters WHERE scope = 'events:job5')",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(seqs, (1, 1));
+
+    // Replaying with the same (now stale) claim changes nothing.
+    let replay = store
+        .complete_page(&nyx_store::CompletePage {
+            claim: &claim,
+            owner: "worker-a",
+            outcome: &outcome,
+            dataset: Some("ds5"),
+            snapshot: None,
+            event_kind: "page",
+            event_payload: "{}",
+            now: T0 + 1,
+        })
+        .await
+        .unwrap();
+    assert!(!replay.completed && !replay.dataset_appended);
+    assert_eq!(store.dataset_count_for("job5", "ds5").await.unwrap(), 1);
+    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM job_events WHERE job_id = 'job5'")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(events, 1, "stale completion must not append events");
     cleanup_db(&db);
 }

@@ -726,6 +726,12 @@ pub async fn run_throughput(p: &ThroughputParams) -> Result<i32, String> {
             "pages_done": stats.pages_done,
             "pages_failed": stats.pages_failed,
             "dataset_items": stats.dataset_items,
+            "phase_ms": {
+                "fetch": stats.fetch_ms,
+                "extract": stats.extract_ms,
+                "store": stats.store_ms,
+                "other": stats.other_ms,
+            },
             "warmup_pages_done": warmup_done,
             "window_elapsed_secs": elapsed,
             "pps": pps,
@@ -766,6 +772,22 @@ pub async fn run_throughput(p: &ThroughputParams) -> Result<i32, String> {
             false,
         )
     };
+    let phase_totals = |key: &str| -> u64 {
+        rep_rows
+            .iter()
+            .filter_map(|r| {
+                r.get("phase_ms")
+                    .and_then(|v| v.get(key))
+                    .and_then(|v| v.as_u64())
+            })
+            .sum()
+    };
+    let (pf, pe, ps, po) = (
+        phase_totals("fetch"),
+        phase_totals("extract"),
+        phase_totals("store"),
+        phase_totals("other"),
+    );
     let record = RunRecord {
         schema: "nyxbench-result-v1",
         run_id: run_id("throughput", started),
@@ -788,6 +810,12 @@ pub async fn run_throughput(p: &ThroughputParams) -> Result<i32, String> {
             "hosts": p.hosts,
             "politeness_delay_secs": 0,
             "politeness_profile": "zero-delay bench profile (see fairness notes); robots honoured",
+            "phase_ms_totals": {
+                "fetch": pf,
+                "extract": pe,
+                "store": ps,
+                "other": po,
+            },
         }),
         failure_taxonomy: taxonomy_counts(&pages),
         gates: vec![Gate {
