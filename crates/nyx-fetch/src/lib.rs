@@ -870,7 +870,7 @@ pub async fn check_robots(
     opts: &FetchOptions,
     cache: &RobotsCache,
 ) -> Result<(), FetchError> {
-    let mut current =
+    let current =
         reqwest::Url::parse(url).map_err(|e| FetchError::InvalidUrl(format!("{url}: {e}")))?;
     if !matches!(current.scheme(), "http" | "https") {
         return Err(FetchError::InvalidUrl(format!(
