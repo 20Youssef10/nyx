@@ -1,0 +1,323 @@
+name: NyxBench Exit Evidence
+
+# Batch C2 (Phase 1 exit-evidence runs, dispatch-only): the heavy
+# suites at exit scale. One deliberate dispatch per evidence round;
+# `only` selects a single job for small shake-outs / targeted reruns.
+# No schedule: exit evidence is produced by an explicit, watched
+# dispatch and recorded in docs/phase1/PHASE1.md, never as ambient CI.
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Which job(s) to run"
+        type: choice
+        options: [all, throughput, crawl100k, soak, competitor]
+        default: all
+      throughput_duration_secs:
+        description: "Throughput measured window per rep (exit default 600)"
+        type: string
+        default: "600"
+      throughput_reps:
+        description: "Throughput reps (exit default 3, median-of-3)"
+        type: string
+        default: "3"
+      crawl_pages:
+        description: "Crawl pages (exit default 100000)"
+        type: string
+        default: "100000"
+      kill_at:
+        description: "Crawl kill-at dataset items (exit default 50000)"
+        type: string
+        default: "50000"
+      soak_duration_secs:
+        description: "Soak duration (exit default 3600)"
+        type: string
+        default: "3600"
+
+permissions:
+  contents: read
+
+jobs:
+  throughput-exit:
+    name: throughput-exit (median-of-3 vs 40pps, blocking)
+    if: inputs.only == 'all' || inputs.only == 'throughput'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency:
+      group: bench-exit-throughput
+      cancel-in-progress: false
+    env:
+      NYX_GIT_SHA: ${{ github.sha }}
+      TP_DURATION: ${{ inputs.throughput_duration_secs || '600' }}
+      TP_REPS: ${{ inputs.throughput_reps || '3' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build nyx + nyx-bench (release)
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo build --release --locked -p nyx-bench -p nyx-cli
+          else
+            echo "::warning::Cargo.lock not committed yet - resolving fresh."
+            cargo build --release -p nyx-bench -p nyx-cli
+          fi
+
+      - name: Throughput exit (blocking median gate)
+        shell: bash
+        run: |
+          ./target/release/nyx-bench throughput \
+            --duration-secs "$TP_DURATION" \
+            --warmup-secs 30 \
+            --reps "$TP_REPS" \
+            --pages 100000 \
+            --hosts 20 \
+            --workers 8 \
+            --exit-mode \
+            --out bench/results/throughput-exit
+
+      - name: Publish methodology to the run summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f bench/results/throughput-exit/methodology.md ]; then
+            cat bench/results/throughput-exit/methodology.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "nyx-bench throughput produced no methodology.md (see job log)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nyxbench-throughput-exit-${{ github.run_id }}
+          path: bench/results/throughput-exit/
+          retention-days: 30
+          if-no-files-found: warn
+
+  crawl100k-exit:
+    name: crawl100k-exit (100k + kill-at resume, blocking)
+    if: inputs.only == 'all' || inputs.only == 'crawl100k'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    concurrency:
+      group: bench-exit-crawl100k
+      cancel-in-progress: false
+    env:
+      NYX_GIT_SHA: ${{ github.sha }}
+      CRAWL_PAGES: ${{ inputs.crawl_pages || '100000' }}
+      KILL_AT: ${{ inputs.kill_at || '50000' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build nyx-bench + nyx (release)
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo build --release --locked -p nyx-bench -p nyx-cli
+          else
+            echo "::warning::Cargo.lock not committed yet - resolving fresh."
+            cargo build --release -p nyx-bench -p nyx-cli
+          fi
+
+      - name: Crawl100k exit (real CLI subprocess; SIGKILL at KILL_AT, identical restart)
+        shell: bash
+        run: |
+          ./target/release/nyx-bench crawl100k \
+            --pages "$CRAWL_PAGES" \
+            --hosts 20 \
+            --kill-at "$KILL_AT" \
+            --workers 8 \
+            --binary ./target/release/nyx \
+            --expected bench/corpora/fixture100k.expected.json \
+            --timeout-secs 6600 \
+            --out bench/results/crawl100k-exit
+
+      - name: Publish methodology to the run summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f bench/results/crawl100k-exit/methodology.md ]; then
+            cat bench/results/crawl100k-exit/methodology.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "nyx-bench crawl100k produced no methodology.md (see job log)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nyxbench-crawl100k-exit-${{ github.run_id }}
+          path: bench/results/crawl100k-exit/
+          retention-days: 30
+          if-no-files-found: warn
+
+  soak-exit:
+    name: soak-exit (1h leak probe, warning tier until S5)
+    if: inputs.only == 'all' || inputs.only == 'soak'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    concurrency:
+      group: bench-exit-soak
+      cancel-in-progress: false
+    env:
+      NYX_GIT_SHA: ${{ github.sha }}
+      SOAK_DURATION: ${{ inputs.soak_duration_secs || '3600' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build nyx-bench (release)
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo build --release --locked -p nyx-bench
+          else
+            echo "::warning::Cargo.lock not committed yet - resolving fresh."
+            cargo build --release -p nyx-bench
+          fi
+
+      - name: Soak (RSS sampled every 10s to samples.jsonl)
+        shell: bash
+        run: |
+          ./target/release/nyx-bench soak \
+            --duration-secs "$SOAK_DURATION" \
+            --pages 2000 \
+            --hosts 20 \
+            --out bench/results/soak-exit
+
+      - name: Publish methodology to the run summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f bench/results/soak-exit/methodology.md ]; then
+            cat bench/results/soak-exit/methodology.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "nyx-bench soak produced no methodology.md (see job log)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nyxbench-soak-exit-${{ github.run_id }}
+          path: bench/results/soak-exit/
+          retention-days: 30
+          if-no-files-found: warn
+
+  competitor-exit:
+    name: competitor-exit (pinned Crawl4AI 0.9.6 vs Nyx, criterion-1 pairing)
+    if: inputs.only == 'all' || inputs.only == 'competitor'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    concurrency:
+      group: bench-exit-competitor
+      cancel-in-progress: false
+    env:
+      NYX_GIT_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: bench/competitors/requirements.txt
+
+      - name: Build nyx-bench (release)
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo build --release --locked -p nyx-bench
+          else
+            echo "::warning::Cargo.lock not committed yet - resolving fresh."
+            cargo build --release -p nyx-bench
+          fi
+
+      - name: Install pinned Crawl4AI + browser (exact pin, never floats)
+        shell: bash
+        run: |
+          pip install -r bench/competitors/requirements.txt
+          crawl4ai-setup
+
+      - name: Start fixture server (ephemeral port, fail-fast health wait)
+        shell: bash
+        run: |
+          python3 bench/fixture-server/server.py > /tmp/fixture.out 2> /tmp/fixture.err &
+          echo $! > /tmp/fixture.pid
+          port=""
+          deadline=$((SECONDS + 30))
+          while [ -z "$port" ] && [ "$SECONDS" -lt "$deadline" ]; do
+            port=$(sed -n 's/.*NYX_FIXTURE_PORT=\([0-9]*\).*/\1/p' /tmp/fixture.out 2>/dev/null | head -n 1)
+            [ -z "$port" ] && sleep 0.5
+          done
+          if [ -z "$port" ]; then
+            echo "::error::fixture server did not publish NYX_FIXTURE_PORT within 30s"
+            cat /tmp/fixture.err || true
+            exit 1
+          fi
+          echo "NYX_FIXTURE_PORT=$port" >> "$GITHUB_ENV"
+          healthy=""
+          deadline=$((SECONDS + 30))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            if curl -fsS "http://127.0.0.1:$port/__healthz" > /dev/null 2>&1; then
+              healthy=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ -z "$healthy" ]; then
+            echo "::error::fixture /__healthz never became healthy within 30s"
+            cat /tmp/fixture.err || true
+            exit 1
+          fi
+          echo "fixture healthy on port $port"
+
+      - name: Competitor crawl (pinned crawl4ai over manifest URLs)
+        shell: bash
+        run: |
+          python3 bench/competitors/crawl4ai_run.py \
+            --base "http://127.0.0.1:$NYX_FIXTURE_PORT" \
+            --manifest bench/corpora/manifest.json \
+            --out bench/results/competitor.jsonl
+
+      - name: Paired comparison (shared scorer, blocking phase1-1 gates)
+        shell: bash
+        run: |
+          ./target/release/nyx-bench compete \
+            --competitor-jsonl bench/results/competitor.jsonl \
+            --manifest bench/corpora/manifest.json \
+            --base "http://127.0.0.1:$NYX_FIXTURE_PORT" \
+            --out bench/results/compete-exit
+
+      - name: Stop fixture server
+        if: always()
+        shell: bash
+        run: kill "$(cat /tmp/fixture.pid)" 2>/dev/null || true
+
+      - name: Publish methodology to the run summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f bench/results/compete-exit/methodology.md ]; then
+            cat bench/results/compete-exit/methodology.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "nyx-bench compete produced no methodology.md (see job log)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nyxbench-compete-exit-${{ github.run_id }}
+          path: bench/results/
+          retention-days: 30
+          if-no-files-found: warn
