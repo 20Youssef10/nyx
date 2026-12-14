@@ -14,6 +14,12 @@ on:
   schedule:
     - cron: "17 5 * * 1" # Mondays 05:17 UTC: weekly platform cells
   workflow_dispatch:
+    inputs:
+      install_distro:
+        description: "wsl2-smoke: attempt wsl --install Ubuntu-24.04 when no distro exists (default false = loud WSL2-DISTRO-ABSENT failure)"
+        type: boolean
+        default: false
+        required: false
 
 permissions:
   contents: read
@@ -263,18 +269,34 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     timeout-minutes: 90
+    env:
+      INSTALL_DISTRO: ${{ inputs.install_distro }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Probe WSL distro (fail loudly if absent)
+      - name: Probe WSL distro (fail loudly if absent; optional install)
         shell: pwsh
         run: |
           wsl --status
           $distros = @(wsl --list --quiet | Where-Object { $_ -ne "" })
           Write-Host "distros: $distros"
           if ($distros.Count -eq 0) {
-            Write-Host "::error::WSL2-DISTRO-ABSENT: no WSL distribution is registered on this runner; the C1 probe cannot run (installing one exceeds this probe's timebox; C2 decides criterion wording)"
-            exit 1
+            if ($env:INSTALL_DISTRO -ne 'true') {
+              Write-Host "::error::WSL2-DISTRO-ABSENT: no WSL distribution is registered on this runner; the C1 probe cannot run (installing one exceeds this probe's timebox; C2 decides criterion wording)"
+              exit 1
+            }
+            Write-Host "::warning::WSL2-INSTALL-ATTEMPT: install_distro=true; attempting wsl --install -d Ubuntu-24.04 --no-launch"
+            wsl --install -d Ubuntu-24.04 --no-launch
+            $installCode = $LASTEXITCODE
+            Write-Host "wsl --install exit code: $installCode"
+            $distros = @(wsl --list --quiet | Where-Object { $_ -ne "" })
+            Write-Host "distros after install attempt: $distros"
+            if ($distros.Count -eq 0) {
+              Write-Host "::error::WSL2-INSTALL-FAILED: still no distro after install attempt (exit $installCode)"
+              exit 1
+            }
+            # Fresh distro: run as root to skip the interactive first-launch user creation.
+            echo "WSL_AS_ROOT=true" >> $env:GITHUB_ENV
           }
           $distro = $distros | Where-Object { $_ -like "Ubuntu*" } | Select-Object -First 1
           if (-not $distro) { $distro = $distros[0] }
@@ -323,9 +345,11 @@ jobs:
           '@
           $script = $script -replace "`r`n", "`n"
           [IO.File]::WriteAllText("$env:GITHUB_WORKSPACE\wsl-smoke.sh", $script)
-          $mnt = (wsl -d $env:WSL_DISTRO -- wslpath -a "$env:GITHUB_WORKSPACE").Trim()
+          $userArgs = @()
+          if ($env:WSL_AS_ROOT -eq 'true') { $userArgs = @('-u', 'root') }
+          $mnt = (wsl -d $env:WSL_DISTRO @userArgs -- wslpath -a "$env:GITHUB_WORKSPACE").Trim()
           Write-Host "distro workspace path: $mnt"
-          wsl -d $env:WSL_DISTRO -- bash -lc "tr -d '\r' < $mnt/wsl-smoke.sh | bash -s -- '$env:GITHUB_WORKSPACE'"
+          wsl -d $env:WSL_DISTRO @userArgs -- bash -lc "tr -d '\r' < $mnt/wsl-smoke.sh | bash -s -- '$env:GITHUB_WORKSPACE'"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   gen:
