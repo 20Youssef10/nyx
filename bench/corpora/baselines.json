@@ -1,8 +1,16 @@
 {
   "suite": "fidelity-replay",
   "scorer": "fidelity-scorer-v1",
-  "overall_mean": null,
-  "per_class": {},
-  "held_out_mean": null,
-  "source_run": null
+  "overall_mean": 1.0,
+  "per_class": {
+    "docs": 1.0,
+    "listing-template": 1.0,
+    "pagination": 1.0,
+    "product-jsonld": 1.0,
+    "static-article": 1.0
+  },
+  "held_out_mean": 1.0,
+  "source_run": 49272082702,
+  "source_git_sha": "9cc65a15b9ca46beaeb4f58756c7d2e42b939e67",
+  "notes": "First-slice baseline from bench run 49272082702 (report-only run that produced it). Corpus is skeleton-identical hand-authored fixtures, so 1.0 means extractor+golden alignment on this slice — not external validity (see bench-v0-plan §2.2 caveat). Regression bands: overall/held-out warn on any drop, block >0.05; per-class block >0.10."
 }
