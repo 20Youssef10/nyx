@@ -1,10 +1,19 @@
 name: Rust
 
+# CI diet (14 Dec 2026): per-push/PR gate = lint + msrv + ubuntu test +
+# gen. macOS (10x minutes) and Windows (2x) legs moved to the weekly
+# `test-platform` job (schedule + dispatch only): platform cells are
+# Phase 1 exit evidence, not per-push gates, and the 3-OS per-push
+# matrix exhausted the private-repo Actions quota within days.
+
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: "17 5 * * 1" # Mondays 05:17 UTC: weekly platform cells
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -73,12 +82,8 @@ jobs:
           fi
 
   test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+    name: test (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -100,12 +105,37 @@ jobs:
           path: Cargo.lock
           if-no-files-found: ignore
 
+  # Weekly/dispatch platform cells (macOS 10x, Windows 2x minutes):
+  # Phase 1 exit evidence, deliberately not a per-push merge gate.
+  test-platform:
+    name: test-platform (${{ matrix.os }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Workspace tests
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo test --locked --workspace
+          else
+            echo "::warning::Cargo.lock not committed yet - resolving fresh."
+            cargo test --workspace
+          fi
+
   gen:
     name: gen (OpenAPI/MCP/SDK artefacts clean)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
+      # No npm cache: the repo commits no package-lock.json for
+      # setup-node to key on, and a missing lockfile fails the step.
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -113,6 +143,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: sdks/nyx-python/pyproject.toml
 
       - name: Install pinned Python model generator
         shell: bash
