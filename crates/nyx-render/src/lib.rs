@@ -1364,8 +1364,7 @@ mod tests {
             control_decisions
                 .lock()
                 .unwrap()
-                .iter()
-                .any(|d| *d == PolicyDecision::Allow),
+                .contains(&PolicyDecision::Allow),
             "pass path must record Allow audit decisions: {:?}",
             control_decisions.lock().unwrap()
         );
@@ -1516,7 +1515,7 @@ mod tests {
         if let Some(task) = rt.proxy_task.take() {
             task.abort();
         }
-        let _ = poll_until(
+        poll_until(
             || async {
                 if rt.capabilities().navigate {
                     None
