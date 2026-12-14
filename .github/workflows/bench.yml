@@ -30,6 +30,8 @@ jobs:
     name: fidelity-replay (embedded, vs baseline)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      NYX_GIT_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
 
@@ -73,6 +75,8 @@ jobs:
     name: scrape-smoke (CLI vs fixture server)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      NYX_GIT_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
 
@@ -90,25 +94,42 @@ jobs:
             cargo build --release -p nyx-bench -p nyx-cli
           fi
 
-      - name: Start fixture server (ephemeral port)
+      - name: Start fixture server (ephemeral port, fail-fast health wait)
         shell: bash
         run: |
           python3 bench/fixture-server/server.py > /tmp/fixture.out 2> /tmp/fixture.err &
           echo $! > /tmp/fixture.pid
-          for _ in $(seq 1 30); do
-            if grep -q NYX_FIXTURE_PORT /tmp/fixture.out 2>/dev/null; then break; fi
-            sleep 0.5
+          # Fail fast (30s budgets) if the port line or /__healthz never
+          # materialises, instead of falling through to an opaque smoke
+          # failure (QA P1).
+          port=""
+          deadline=$((SECONDS + 30))
+          while [ -z "$port" ] && [ "$SECONDS" -lt "$deadline" ]; do
+            port=$(sed -n 's/.*NYX_FIXTURE_PORT=\([0-9]*\).*/\1/p' /tmp/fixture.out 2>/dev/null | head -n 1)
+            [ -z "$port" ] && sleep 0.5
           done
-          port=$(sed -n 's/.*NYX_FIXTURE_PORT=\([0-9]*\).*/\1/p' /tmp/fixture.out | head -n 1)
+          if [ -z "$port" ]; then
+            echo "::error::fixture server did not publish NYX_FIXTURE_PORT within 30s"
+            cat /tmp/fixture.err || true
+            exit 1
+          fi
           echo "Fixture port: $port"
           echo "NYX_FIXTURE_PORT=$port" >> "$GITHUB_ENV"
-          for _ in $(seq 1 30); do
+          healthy=""
+          deadline=$((SECONDS + 30))
+          while [ "$SECONDS" -lt "$deadline" ]; do
             if curl -fsS "http://127.0.0.1:$port/__healthz" > /dev/null 2>&1; then
-              echo "fixture healthy"
+              healthy=1
               break
             fi
             sleep 0.5
           done
+          if [ -z "$healthy" ]; then
+            echo "::error::fixture /__healthz never became healthy within 30s"
+            cat /tmp/fixture.err || true
+            exit 1
+          fi
+          echo "fixture healthy"
 
       - name: Scrape smoke (blocking taxonomy assertions)
         shell: bash
