@@ -19,11 +19,12 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
+      # No pip cache here: this job installs nothing (PYTHONPATH
+      # unittests), and setup-python's cache post-step fails when the
+      # pip cache dir was never created (observed in run 49281668675).
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: sdks/nyx-python/pyproject.toml
       - name: Unit tests
         env:
           PYTHONPATH: sdks/nyx-python/src
