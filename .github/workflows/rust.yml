@@ -309,7 +309,7 @@ jobs:
           $script = @'
           #!/usr/bin/env bash
           set -u
-          WSROOT=$(wslpath -a "$1")
+          WSROOT=$(wslpath -a "$NYX_WIN_WS")
           echo "WSL2-SMOKE: workspace in distro: $WSROOT"
           cd "$WSROOT" || { echo "WSL2-SMOKE-BLOCKED: cannot cd to workspace"; exit 1; }
           if ! command -v cargo >/dev/null 2>&1; then
@@ -347,10 +347,14 @@ jobs:
           [IO.File]::WriteAllText("$env:GITHUB_WORKSPACE\wsl-smoke.sh", $script)
           $userArgs = @()
           if ($env:WSL_AS_ROOT -eq 'true') { $userArgs = @('-u', 'root') }
-          $mntRaw = wsl -d $env:WSL_DISTRO @userArgs -- wslpath -a "$env:GITHUB_WORKSPACE"
-          $mnt = "$mntRaw".Replace([string][char]0, [string]::Empty).Trim()
-          Write-Host "distro workspace path: $mnt"
-          wsl -d $env:WSL_DISTRO @userArgs -- bash -lc "tr -d '\r' < $mnt/wsl-smoke.sh | bash -s -- '$env:GITHUB_WORKSPACE'"
+          # Transport the Windows workspace path via --env only: passing it as a
+          # wsl.exe argument gets its backslashes mangled by pwsh native-arg
+          # handling (observed: "D:anyxnyx"), and the tr|bash pipeline masked
+          # the resulting redirect failure behind bash's empty-script exit 0
+          # (a false-green job in dispatch 49405748397). pipefail + env transport
+          # close both holes; WSROOT is derived inside the distro.
+          $env:NYX_WIN_WS = $env:GITHUB_WORKSPACE
+          wsl -d $env:WSL_DISTRO @userArgs --env NYX_WIN_WS -- bash -lc 'WSROOT=$(wslpath -a "$NYX_WIN_WS"); echo "WSROOT=$WSROOT"; set -o pipefail; tr -d "\r" < "$WSROOT/wsl-smoke.sh" | NYX_WIN_WS="$NYX_WIN_WS" bash -s'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   gen:
