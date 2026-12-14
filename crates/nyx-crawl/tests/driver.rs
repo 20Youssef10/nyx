@@ -100,6 +100,9 @@ fn test_cfg(max_pages: usize, max_depth: usize) -> CrawlConfig {
         max_pages,
         max_depth,
         politeness_delay_secs: 0,
+        // Batch 1 cases stay sequential/deterministic; parallel tests
+        // override workers explicitly.
+        workers: 1,
         fetch: FetchOptions {
             private_grants: vec![PrivateHostGrant {
                 hosts: vec!["127.0.0.1".to_string()],
@@ -228,5 +231,191 @@ async fn exclude_glob_prunes_links() {
     assert_eq!(hit(&hits, "/b"), 0);
     assert_eq!(hit(&hits, "/a"), 1);
     assert_eq!(hit(&hits, "/deep"), 1);
+    cleanup_db(&db);
+}
+
+// --- Batch B: parallel driver ---------------------------------------------
+
+/// Generated graph fixture: home + `/p/<i>` for i in 0..n, each page
+/// linking to i+1 and i+2 (plus a tracking-param dup of i+1).
+/// Total crawlable pages = n + 1 (home).
+fn serve_graph(n: usize) -> (String, Hits) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits: Hits = Arc::new(Mutex::new(HashMap::new()));
+    let hits_thread = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let hits = Arc::clone(&hits_thread);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                let req_n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..req_n]).into_owned();
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let clean = path.split('?').next().unwrap_or("/").to_string();
+                *hits.lock().unwrap().entry(clean.clone()).or_insert(0) += 1;
+                let (status, body) = if clean == "/robots.txt" {
+                    (200, "User-agent: *\nAllow: /\n".to_string())
+                } else if clean == "/" {
+                    (200, page("Graph Home", &["/p/0"]))
+                } else if let Some(i) = clean
+                    .strip_prefix("/p/")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    if i >= n {
+                        (404, "not found".to_string())
+                    } else {
+                        let mut links: Vec<String> = Vec::new();
+                        if i + 1 < n {
+                            links.push(format!("/p/{}", i + 1));
+                            links.push(format!("/p/{}?utm_source=x", i + 1));
+                        }
+                        if i + 2 < n {
+                            links.push(format!("/p/{}", i + 2));
+                        }
+                        let refs: Vec<&str> = links.iter().map(String::as_str).collect();
+                        (200, page(&format!("Graph Page {i}"), &refs))
+                    }
+                } else {
+                    (404, "not found".to_string())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), hits)
+}
+
+const GRAPH_PAGES: usize = 29; // + home = 30 crawlable pages
+
+#[tokio::test]
+async fn parallel_exactly_once_and_dataset() {
+    let db = temp_db("parallel");
+    let store = Store::connect(&db).await.unwrap();
+    store.init_schema().await.unwrap();
+    let (base, hits) = serve_graph(GRAPH_PAGES);
+    let seeds = vec![format!("{base}/")];
+    let mut cfg = test_cfg(100, 100);
+    cfg.workers = 4;
+    cfg.dataset = Some("parallel-ds".to_string());
+
+    let s1 = run_crawl(&store, "jobp", &seeds, &cfg, "driver-a")
+        .await
+        .unwrap();
+    assert_eq!(s1.pages_done, GRAPH_PAGES + 1);
+    assert_eq!(s1.pages_failed, 0);
+    assert_eq!(s1.dataset_items, GRAPH_PAGES + 1);
+    assert_eq!(hit(&hits, "/"), 1);
+    for i in 0..GRAPH_PAGES {
+        assert_eq!(
+            hit(&hits, &format!("/p/{i}")),
+            1,
+            "/p/{i} fetched exactly once"
+        );
+    }
+    let pages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pages WHERE job_id = 'jobp'")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(pages, (GRAPH_PAGES + 1) as i64);
+    let snapshots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM snapshots")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(snapshots, (GRAPH_PAGES + 1) as i64);
+    let items: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM dataset_items WHERE job_id = 'jobp' AND dataset = 'parallel-ds'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(items, (GRAPH_PAGES + 1) as i64);
+
+    // Second invocation: no refetch (all done), no new dataset items.
+    let s2 = run_crawl(&store, "jobp", &seeds, &cfg, "driver-a")
+        .await
+        .unwrap();
+    assert_eq!((s2.pages_done, s2.dataset_items), (0, 0));
+    for i in 0..GRAPH_PAGES {
+        assert_eq!(hit(&hits, &format!("/p/{i}")), 1, "/p/{i} refetched");
+    }
+    assert_eq!(store.integrity_check().await.unwrap(), "ok");
+    cleanup_db(&db);
+}
+
+#[tokio::test]
+async fn parallel_resume_completes_exactly_once() {
+    let db = temp_db("parresume");
+    let store = Store::connect(&db).await.unwrap();
+    store.init_schema().await.unwrap();
+    let (base, hits) = serve_graph(GRAPH_PAGES);
+    let seeds = vec![format!("{base}/")];
+
+    let mut cfg1 = test_cfg(10, 100);
+    cfg1.workers = 4;
+    let s1 = run_crawl(&store, "jobr", &seeds, &cfg1, "driver-a")
+        .await
+        .unwrap();
+    // Workers stop at the done gate; a few in-flight completions may
+    // overshoot max_pages by less than the worker count.
+    assert!(
+        s1.pages_done >= 10 && s1.pages_done < GRAPH_PAGES + 1,
+        "partial run done={}",
+        s1.pages_done
+    );
+
+    let mut cfg2 = test_cfg(100, 100);
+    cfg2.workers = 4;
+    let s2 = run_crawl(&store, "jobr", &seeds, &cfg2, "driver-a")
+        .await
+        .unwrap();
+    assert_eq!(s1.pages_done + s2.pages_done, GRAPH_PAGES + 1);
+    assert_eq!(hit(&hits, "/"), 1);
+    for i in 0..GRAPH_PAGES {
+        assert_eq!(
+            hit(&hits, &format!("/p/{i}")),
+            1,
+            "/p/{i} fetched exactly once across resume"
+        );
+    }
+    let counts = store.frontier_counts("jobr").await.unwrap();
+    assert_eq!(
+        (counts.done, counts.queued, counts.fetching),
+        ((GRAPH_PAGES + 1) as i64, 0, 0)
+    );
+    cleanup_db(&db);
+}
+
+#[tokio::test]
+async fn politeness_delay_spaces_same_host_fetches() {
+    let db = temp_db("polite");
+    let store = Store::connect(&db).await.unwrap();
+    store.init_schema().await.unwrap();
+    let (base, hits) = serve_site("User-agent: *\nAllow: /\n");
+    let seeds = vec![format!("{base}/")];
+    let mut cfg = test_cfg(10, 1);
+    cfg.politeness_delay_secs = 1;
+
+    let started = std::time::Instant::now();
+    let s = run_crawl(&store, "jobpol", &seeds, &cfg, "driver-a")
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(s.pages_done, 4, "/, /a, /b, /deep");
+    // 4 same-host fetches at 1s spacing (fetch-start reservations):
+    // >= ~3s expected; assert a loose >=1.8s bound for runner jitter
+    // and whole-second reservation rounding.
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1800),
+        "politeness spacing too tight: {elapsed:?}"
+    );
+    assert_eq!(hit(&hits, "/a"), 1);
     cleanup_db(&db);
 }
