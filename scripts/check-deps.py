@@ -28,7 +28,9 @@ ALLOWED: dict[str, set[str]] = {
     "nyx-iface": set(),
     "nyx-store": set(),
     "nyx-fetch": set(),
-    "nyx-render": set(),
+    # nyx-render -> nyx-fetch: render-path requests are classified by the
+    # fetch SSRF classifier (security M1; engine -> engine downward).
+    "nyx-render": {"nyx-fetch"},
     "nyx-extract": {"nyx-plugin-api"},
     "nyx-plugin-api": {"nyx-iface"},
     "nyx-crawl": {"nyx-fetch", "nyx-render", "nyx-extract", "nyx-store"},

@@ -12,6 +12,8 @@ description = "Nyx engine-agnostic BrowserRuntime trait + Chromium/CDP reference
 chromiumoxide.workspace = true
 futures-util.workspace = true
 tokio.workspace = true
+url.workspace = true
+nyx-fetch = { path = "../nyx-fetch" }
 
 [lints]
 workspace = true

@@ -1,0 +1,45 @@
+name: S3 spike (Chromium inventory)
+
+# Spike S3 execution cell (docs/phase1/spike-s3-inventory.md). Heavy and
+# browser-dependent, so it is kept OUT of PR CI: dispatch manually or on
+# the weekly schedule. A failure here is evidence about the adapter /
+# Chromium behaviour, not a PR gate — read the job log before judging.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1" # Mondays 04:17 UTC
+
+permissions:
+  contents: read
+
+jobs:
+  s3:
+    name: s3 (real Chromium + Fetch interception)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Pinned Chrome-for-Testing build (Stable channel, verified
+      # 14 Dec 2026 via last-known-good-versions.json). The distribution
+      # publishes no .sha256 companion for this artifact (HTTP 404 on
+      # chrome-linux64.zip.sha256 at verification time), so the pin is
+      # version+URL; the zip's identity is the version in the URL.
+      CFT_VERSION: "159.0.8154.59"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download pinned Chrome-for-Testing
+        shell: bash
+        run: |
+          url="https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/linux64/chrome-linux64.zip"
+          echo "Downloading $url"
+          curl -fsSL -o chrome-linux64.zip "$url"
+          sha256sum chrome-linux64.zip
+          unzip -q chrome-linux64.zip
+          ./chrome-linux64/chrome --version
+
+      - name: Run S3 real-Chromium test (ignored locally, run here)
+        shell: bash
+        run: |
+          NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
+            cargo test -p nyx-render launch_and_navigate_real_chromium -- --ignored --nocapture

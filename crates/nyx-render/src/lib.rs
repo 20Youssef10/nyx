@@ -90,26 +90,109 @@ pub trait BrowserRuntime {
 // Chromium/CDP reference adapter (v1; Spike S3 skeleton)
 // ---------------------------------------------------------------------------
 
+use std::net::IpAddr;
 use std::path::Path;
+use std::time::Duration;
 
+use chromiumoxide::cdp::browser_protocol::fetch::{
+    ContinueRequestParams, EnableParams, EventRequestPaused, FailRequestParams, RequestPattern,
+};
+use chromiumoxide::cdp::browser_protocol::network::ErrorReason;
 use chromiumoxide::{Browser, BrowserConfig};
 use futures_util::StreamExt;
+use nyx_fetch::PrivateHostGrant;
+
+/// Render-path policy verdict for one intercepted request URL
+/// (navigation, redirect target, or subresource — all are classified
+/// identically, security review M1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyDecision {
+    /// Request may proceed.
+    Allow,
+    /// Request must fail closed; carries the deny reason.
+    Deny(String),
+}
+
+/// Pure policy decision: scheme allow-list (http/https only), then the
+/// `nyx-fetch` SSRF classifier over the resolved addresses — mixed
+/// answers and always-denied ranges reject outright, grantable-denied
+/// (private/loopback/link-local) addresses need a [`PrivateHostGrant`]
+/// for this exact host. Hermetically testable: callers resolve once
+/// and pass the answers in.
+pub fn policy_decision(
+    url: &str,
+    resolved_ips: &[IpAddr],
+    grants: &[PrivateHostGrant],
+) -> PolicyDecision {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return PolicyDecision::Deny(format!("unparseable URL: {url}"));
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return PolicyDecision::Deny(format!(
+            "scheme not allowed (http/https only): {}",
+            parsed.scheme()
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return PolicyDecision::Deny(format!("no host in URL: {url}"));
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match nyx_fetch::check_resolved_ips(host, resolved_ips, grants) {
+        Ok(()) => PolicyDecision::Allow,
+        Err(e) => PolicyDecision::Deny(e.to_string()),
+    }
+}
+
+/// Resolve a URL's host once for the policy decision (typed IPs pass
+/// through; names go through the system resolver under a 5s budget).
+/// Returns the bare host and its addresses, or a deny reason string.
+async fn resolve_for_policy(url: &str) -> Result<(String, Vec<IpAddr>), String> {
+    let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
+    let raw = parsed.host_str().ok_or("no host")?;
+    if raw.contains('%') {
+        return Err(format!("zone identifiers are not supported: {raw}"));
+    }
+    let host = raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok((host, vec![ip]));
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addrs = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| "dns lookup timed out".to_string())?
+    .map_err(|e| format!("dns lookup for {host}: {e}"))?;
+    let ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+    if ips.is_empty() {
+        return Err(format!("no addresses resolved for {host}"));
+    }
+    Ok((host, ips))
+}
 
 /// Chromium-family adapter over raw CDP via chromiumoxide (pinned `=0.9.1`).
 ///
-/// Phase 1 slice: launch is real, but **navigation is capability-off**
-/// (security review M1): Chromium does not inherit the fetch SSRF guard,
-/// so until the Nyx filtering proxy (or CDP Fetch interception,
-/// fail-closed) exists, `navigate` fails honestly with
-/// `UnsupportedCapability` for http/https URLs and every capability
-/// stays `false` — this adapter never claims a capability it has not
-/// probed (docs/phase1/spike-s3-inventory.md). `--no-sandbox` is
-/// available only through the explicit container opt-in
+/// Navigation is enforceable only through the CDP Fetch interception
+/// installed by `navigate` (security review M1): every request the
+/// browser makes — main navigation, redirects, subresources, workers —
+/// is paused, policy-checked via [`policy_decision`] (fail-closed:
+/// block on deny, DNS failure, or policy error), and only then
+/// continued or failed. There is no navigation path that bypasses
+/// interception, which is what makes `capabilities.navigate = true`
+/// honest. All other capabilities stay `false` until probed
+/// (docs/phase1/spike-s3-inventory.md). `--no-sandbox` is available
+/// only through the explicit container opt-in
 /// ([`ChromiumCdpRuntime::launch_no_sandbox`]), never by default.
 pub struct ChromiumCdpRuntime {
     browser: Option<Browser>,
     page: Option<chromiumoxide::Page>,
     capabilities: Capabilities,
+    policy_grants: Vec<PrivateHostGrant>,
+    intercept_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ChromiumCdpRuntime {
@@ -120,36 +203,50 @@ impl ChromiumCdpRuntime {
             browser: None,
             page: None,
             capabilities: Capabilities::default(),
+            policy_grants: Vec::new(),
+            intercept_task: None,
         }
     }
 
-    /// Launch a Chromium-family browser (headless, sandbox on).
+    /// Launch a Chromium-family browser (headless, sandbox on) with no
+    /// private-host grants (private/loopback render targets denied).
     /// `executable` points at a specific Chrome/Chromium binary
     /// (managed runtime or system install, resolved by upper layers);
     /// `None` uses chromiumoxide's own detection. Downloading a browser
     /// is never mandatory at this layer — callers decide
     /// managed/system/remote (`nyx doctor`).
     ///
-    /// All capabilities remain `false` (notably `navigate`, M1) until
-    /// the filtering proxy exists; launch only proves the process
-    /// starts.
+    /// `capabilities.navigate` is `true` because navigation exists only
+    /// behind the Fetch interception policy in `navigate`; every other
+    /// capability remains `false` until probed.
     pub async fn launch(executable: Option<&Path>) -> Result<Self, RenderError> {
-        Self::launch_inner(executable, false).await
+        Self::launch_inner(executable, false, Vec::new()).await
+    }
+
+    /// Launch with per-host private-target grants for the render policy
+    /// (security §10 `net:private`: exact hosts + recorded reasons,
+    /// re-checked per intercepted request).
+    pub async fn launch_with_policy(
+        executable: Option<&Path>,
+        grants: Vec<PrivateHostGrant>,
+    ) -> Result<Self, RenderError> {
+        Self::launch_inner(executable, false, grants).await
     }
 
     /// Launch with Chromium's sandbox disabled — **containerised
     /// deployments only**, where the sandbox cannot run. This is an
     /// explicit risk acceptance by the caller (a browser exploit then
     /// reaches the container boundary directly), never the default and
-    /// never presented as safe for untrusted rendering. Navigation
-    /// still stays capability-off (M1).
+    /// never presented as safe for untrusted rendering. The Fetch
+    /// interception policy applies identically.
     pub async fn launch_no_sandbox(executable: Option<&Path>) -> Result<Self, RenderError> {
-        Self::launch_inner(executable, true).await
+        Self::launch_inner(executable, true, Vec::new()).await
     }
 
     async fn launch_inner(
         executable: Option<&Path>,
         no_sandbox: bool,
+        grants: Vec<PrivateHostGrant>,
     ) -> Result<Self, RenderError> {
         let mut builder = BrowserConfig::builder();
         if no_sandbox {
@@ -168,8 +265,15 @@ impl ChromiumCdpRuntime {
         Ok(ChromiumCdpRuntime {
             browser: Some(browser),
             page: None,
-            // navigate stays false until the filtering proxy lands (M1).
-            capabilities: Capabilities::default(),
+            // navigate is claimed only because navigate() installs
+            // fail-closed Fetch interception before any navigation;
+            // everything else stays unprobed/false (M1/S3).
+            capabilities: Capabilities {
+                navigate: true,
+                ..Capabilities::default()
+            },
+            policy_grants: grants,
+            intercept_task: None,
         })
     }
 
@@ -192,6 +296,47 @@ fn is_navigation_scheme_allowed(url: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
+/// Spawn the per-page Fetch interception loop: every paused request is
+/// resolved once, policy-checked, and continued or failed (fail-closed
+/// on deny, DNS failure, or policy error). Runs until aborted (next
+/// navigation) or the page's event stream ends.
+fn spawn_interception(
+    page: chromiumoxide::Page,
+    grants: Vec<PrivateHostGrant>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut events = match page.event_listener::<EventRequestPaused>().await {
+            Ok(events) => events,
+            Err(_) => return,
+        };
+        while let Some(event) = events.next().await {
+            let decision = match resolve_for_policy(&event.request.url).await {
+                Ok((_host, ips)) => policy_decision(&event.request.url, &ips, &grants),
+                Err(reason) => PolicyDecision::Deny(reason),
+            };
+            match decision {
+                PolicyDecision::Allow => {
+                    if let Ok(cmd) = ContinueRequestParams::builder()
+                        .request_id(event.request_id.clone())
+                        .build()
+                    {
+                        let _ = page.execute(cmd).await;
+                    }
+                }
+                PolicyDecision::Deny(_reason) => {
+                    if let Ok(cmd) = FailRequestParams::builder()
+                        .request_id(event.request_id.clone())
+                        .error_reason(ErrorReason::BlockedByClient)
+                        .build()
+                    {
+                        let _ = page.execute(cmd).await;
+                    }
+                }
+            }
+        }
+    })
+}
+
 impl BrowserRuntime for ChromiumCdpRuntime {
     fn kind(&self) -> BrowserKind {
         BrowserKind::ChromiumCdp
@@ -207,7 +352,7 @@ impl BrowserRuntime for ChromiumCdpRuntime {
     ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
         let url = url.to_string();
         async move {
-            let _browser = self
+            let browser = self
                 .browser
                 .as_ref()
                 .ok_or_else(|| RenderError::BrowserGone("browser not launched".to_string()))?;
@@ -216,12 +361,46 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                     "navigation scheme not allowed (http/https only): {url}"
                 )));
             }
-            // M1 gate: no filtering proxy yet, so no caller may navigate
-            // an untrusted URL through Chromium (which would resolve
-            // freely and bypass the fetch SSRF guard entirely).
-            Err(RenderError::UnsupportedCapability(
-                "navigate requires the Nyx filtering proxy (not yet available)",
-            ))
+            // Pre-check the main URL before the browser touches it
+            // (defence in depth; interception below re-checks every
+            // request including this one).
+            let main_decision = match resolve_for_policy(&url).await {
+                Ok((_host, ips)) => policy_decision(&url, &ips, &self.policy_grants),
+                Err(reason) => PolicyDecision::Deny(reason),
+            };
+            if let PolicyDecision::Deny(reason) = main_decision {
+                return Err(RenderError::NavigationFailed(format!(
+                    "blocked by render policy: {reason}"
+                )));
+            }
+            // Fresh blank page, Fetch interception on, listener task
+            // running — only then navigate, so no request (main,
+            // redirect, subresource, worker) can escape classification.
+            let page = browser
+                .new_page("about:blank")
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("new page: {e}")))?;
+            let pattern = RequestPattern::builder()
+                .url_pattern("*")
+                .build()
+                .map_err(|e| RenderError::NavigationFailed(format!("fetch pattern: {e}")))?;
+            let enable = EnableParams::builder()
+                .patterns(vec![pattern])
+                .build()
+                .map_err(|e| RenderError::NavigationFailed(format!("fetch enable: {e}")))?;
+            page.execute(enable)
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("fetch enable: {e}")))?;
+            if let Some(old) = self.intercept_task.take() {
+                old.abort();
+            }
+            self.intercept_task =
+                Some(spawn_interception(page.clone(), self.policy_grants.clone()));
+            page.goto(url.as_str())
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("goto {url}: {e}")))?;
+            self.page = Some(page);
+            Ok(())
         }
     }
 }
@@ -253,21 +432,162 @@ mod tests {
         assert!(!is_navigation_scheme_allowed("data:text/html,hi"));
     }
 
+    fn grant(host: &str) -> Vec<PrivateHostGrant> {
+        vec![PrivateHostGrant {
+            hosts: vec![host.to_string()],
+            reason: "hermetic policy test".to_string(),
+        }]
+    }
+
+    #[test]
+    fn policy_decision_public_and_grants() {
+        let public: IpAddr = "8.8.8.8".parse().unwrap();
+        assert_eq!(
+            policy_decision("https://example.com/a", &[public], &[]),
+            PolicyDecision::Allow
+        );
+        // Private needs the exact-host grant.
+        let private: IpAddr = "10.0.0.1".parse().unwrap();
+        assert!(matches!(
+            policy_decision("http://10.0.0.1/x", &[private], &[]),
+            PolicyDecision::Deny(_)
+        ));
+        assert_eq!(
+            policy_decision("http://10.0.0.1/x", &[private], &grant("10.0.0.1")),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            policy_decision("http://10.0.0.1/x", &[private], &grant("example.com")),
+            PolicyDecision::Deny(_)
+        ));
+        // Always-denied wins even under a grant.
+        let this_network: IpAddr = "0.0.0.1".parse().unwrap();
+        assert!(matches!(
+            policy_decision("http://0.0.0.1/x", &[this_network], &grant("0.0.0.1")),
+            PolicyDecision::Deny(_)
+        ));
+        // Mixed answers reject (resolve-once rule).
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(matches!(
+            policy_decision("https://example.com/", &[public, loopback], &[]),
+            PolicyDecision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn policy_decision_schemes_and_targets() {
+        let public: IpAddr = "8.8.8.8".parse().unwrap();
+        for url in [
+            "file:///etc/passwd",
+            "data:text/html,hi",
+            "ws://example.com/socket",
+            "ftp://example.com/x",
+        ] {
+            assert!(
+                matches!(
+                    policy_decision(url, &[public], &[]),
+                    PolicyDecision::Deny(_)
+                ),
+                "{url} must be denied"
+            );
+        }
+        // Redirect/subresource-shaped targets are classified by their
+        // own URL + addresses, never by the referrer: a grant for the
+        // origin host does not cover a link-local redirect target.
+        let metadata: IpAddr = "169.254.169.254".parse().unwrap();
+        assert!(matches!(
+            policy_decision(
+                "http://169.254.169.254/latest/meta-data/",
+                &[metadata],
+                &grant("example.com")
+            ),
+            PolicyDecision::Deny(_)
+        ));
+        assert_eq!(
+            policy_decision(
+                "http://169.254.169.254/latest/meta-data/",
+                &[metadata],
+                &grant("169.254.169.254")
+            ),
+            PolicyDecision::Allow
+        );
+    }
+
+    /// Loopback fixture page for the S3 execution test: carries a
+    /// marker plus denied subresources (link-local img, private script).
+    fn serve_s3_fixture() -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let body = "<html><head><title>S3 fixture</title></head><body>\
+                                <h1>NyxS3Fixture</h1>\
+                                <img src=\"http://169.254.169.254/latest/meta-data/\">\
+                                <script src=\"http://10.0.0.1/evil.js\"></script>\
+                                </body></html>";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
     /// S3 inventory execution point: `NYX_CHROMIUM_PATH=/path/to/chrome
-    /// cargo test -p nyx-render -- --ignored` (CI cell job sets this once
-    /// a pinned Chromium install step lands).
+    /// cargo test -p nyx-render -- --ignored` (the s3-spike CI workflow
+    /// downloads a pinned Chrome-for-Testing build and runs exactly
+    /// this; see docs/phase1/spike-s3-inventory.md).
     #[tokio::test]
     #[ignore = "requires a Chromium binary; set NYX_CHROMIUM_PATH"]
     async fn launch_and_navigate_real_chromium() {
         let exe = std::env::var_os("NYX_CHROMIUM_PATH").map(PathBuf::from);
-        let mut rt = ChromiumCdpRuntime::launch(exe.as_deref()).await.unwrap();
-        // M1: navigate stays capability-off until the filtering proxy
-        // exists, even against a real Chromium.
-        assert!(!rt.capabilities().navigate);
-        let err = rt.navigate("https://example.com").await.unwrap_err();
+        let base = serve_s3_fixture();
+        let mut rt = ChromiumCdpRuntime::launch_with_policy(exe.as_deref(), grant("127.0.0.1"))
+            .await
+            .unwrap();
+        // M1: navigate is claimed only behind Fetch interception; every
+        // other capability stays unprobed/false.
+        assert!(rt.capabilities().navigate);
+        assert!(!rt.capabilities().screenshot);
+        assert!(!rt.capabilities().input);
+        // Loopback fixture page loads under its grant, with the denied
+        // subresources (link-local img, private script) failed closed
+        // by interception — the marker proves the page itself loaded.
+        rt.navigate(&base).await.unwrap();
+        let html = rt.page_content().await.unwrap();
         assert!(
-            matches!(err, RenderError::UnsupportedCapability(_)),
+            html.contains("NyxS3Fixture"),
+            "fixture page did not load: {html}"
+        );
+        assert!(
+            !html.contains("meta-data"),
+            "denied subresource content leaked into the page"
+        );
+        // Direct navigation to a denied private target is refused
+        // before the browser fetches it, and the previous page stays.
+        let err = rt
+            .navigate("http://169.254.169.254/latest/meta-data/")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RenderError::NavigationFailed(_)),
             "got {err:?}"
+        );
+        let html = rt.page_content().await.unwrap();
+        assert!(
+            html.contains("NyxS3Fixture"),
+            "previous page should survive a denied navigation"
         );
     }
 
