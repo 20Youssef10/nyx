@@ -1034,9 +1034,8 @@ mod tests {
     async fn proxy_denies_connect_without_connecting() {
         let (evil_port, evil_hits) = serve_counting("127.0.0.2", "EVIL");
         let (decisions, audit) = capturing_audit();
-        let (proxy_host, proxy_port, _task) = start_filtering_proxy(Vec::new(), Some(audit))
-            .await
-            .unwrap();
+        let (proxy_host, proxy_port, _task) =
+            start_filtering_proxy(Vec::new(), audit).await.unwrap();
         // G-01: the proxy must bind loopback only, never a LAN address.
         assert!(
             proxy_host
@@ -1081,8 +1080,7 @@ mod tests {
             rgrant("http", "127.0.0.1", Some(good_port), "http fixture"),
         ];
         let (decisions, audit) = capturing_audit();
-        let (proxy_host, proxy_port, _task) =
-            start_filtering_proxy(grants, Some(audit)).await.unwrap();
+        let (proxy_host, proxy_port, _task) = start_filtering_proxy(grants, audit).await.unwrap();
 
         // CONNECT tunnel: 200, then bytes round-trip through the tunnel.
         let mut client = tokio::net::TcpStream::connect((proxy_host.as_str(), proxy_port))
@@ -1200,12 +1198,13 @@ mod tests {
              self.postMessage(r.ok ? 'ok' : 'http-' + r.status); }} \
              catch (e) {{ self.postMessage('fetch-error'); }} }};"
         );
+        let evil_base_thread = evil_base.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let body = body.clone();
                 let worker_js = worker_js.clone();
-                let evil_base = evil_base.clone();
+                let evil_base = evil_base_thread.clone();
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 8192];
                     let n = stream.read(&mut buf).unwrap_or(0);
