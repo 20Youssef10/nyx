@@ -1,0 +1,143 @@
+name: NyxBench
+
+# NyXBench v0 nightly (bench-v0-plan §3.6, slice 1): deterministic
+# fidelity replay (blocking vs committed baseline) + CLI scrape smoke.
+# Throughput / 100k crawl / soak / competitor suites are later slices
+# (§4.4) and deliberately absent — an honest partial nightly beats a
+# green one that silently skips the hard criteria.
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # nightly 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Bench profile (only nightly exists in slice 1)"
+        type: choice
+        options: [nightly]
+        default: nightly
+
+permissions:
+  contents: read
+
+# Never cancel a bench run silently; queue instead.
+concurrency:
+  group: bench-nightly
+  cancel-in-progress: false
+
+jobs:
+  fidelity-replay:
+    name: fidelity-replay (embedded, vs baseline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build nyx-bench (release)
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo build --release --locked -p nyx-bench
+          else
+            echo "::warning::Cargo.lock not committed yet - resolving fresh."
+            cargo build --release -p nyx-bench
+          fi
+
+      - name: Fidelity replay (blocking vs committed baseline)
+        shell: bash
+        run: |
+          ./target/release/nyx-bench fidelity \
+            --manifest bench/corpora/manifest.json \
+            --baselines bench/corpora/baselines.json \
+            --out bench/results/run
+
+      - name: Publish methodology to the run summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f bench/results/run/methodology.md ]; then
+            cat bench/results/run/methodology.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "nyx-bench produced no methodology.md (see job log)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nyxbench-fidelity-${{ github.run_id }}
+          path: bench/results/run/
+          retention-days: 30
+          if-no-files-found: warn
+
+  scrape-smoke:
+    name: scrape-smoke (CLI vs fixture server)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build nyx-bench + nyx (release)
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo build --release --locked -p nyx-bench -p nyx-cli
+          else
+            echo "::warning::Cargo.lock not committed yet - resolving fresh."
+            cargo build --release -p nyx-bench -p nyx-cli
+          fi
+
+      - name: Start fixture server (ephemeral port)
+        shell: bash
+        run: |
+          python3 bench/fixture-server/server.py > /tmp/fixture.out 2> /tmp/fixture.err &
+          echo $! > /tmp/fixture.pid
+          for _ in $(seq 1 30); do
+            if grep -q NYX_FIXTURE_PORT /tmp/fixture.out 2>/dev/null; then break; fi
+            sleep 0.5
+          done
+          port=$(sed -n 's/.*NYX_FIXTURE_PORT=\([0-9]*\).*/\1/p' /tmp/fixture.out | head -n 1)
+          echo "Fixture port: $port"
+          echo "NYX_FIXTURE_PORT=$port" >> "$GITHUB_ENV"
+          for _ in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:$port/__healthz" > /dev/null 2>&1; then
+              echo "fixture healthy"
+              break
+            fi
+            sleep 0.5
+          done
+
+      - name: Scrape smoke (blocking taxonomy assertions)
+        shell: bash
+        run: |
+          ./target/release/nyx-bench scrape-smoke \
+            --base "http://127.0.0.1:$NYX_FIXTURE_PORT" \
+            --manifest bench/corpora/manifest.json \
+            --binary ./target/release/nyx \
+            --out bench/results/smoke
+
+      - name: Publish methodology to the run summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f bench/results/smoke/methodology.md ]; then
+            cat bench/results/smoke/methodology.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "nyx-bench produced no methodology.md (see job log)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nyxbench-smoke-${{ github.run_id }}
+          path: bench/results/smoke/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Stop fixture server
+        if: always()
+        shell: bash
+        run: kill "$(cat /tmp/fixture.pid)" 2>/dev/null || true
