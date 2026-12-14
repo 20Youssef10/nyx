@@ -180,7 +180,12 @@ async fn frontier_claim_complete_retry_and_fencing() {
         .fetch_one(store.pool())
         .await
         .unwrap();
-    assert_eq!(pages, 2, "failure and success both upsert a pages row");
+    // /a's retryable failure upserted its pages row; the later success
+    // updated that same row (PK job_id+url), so exactly 1 row so far.
+    assert_eq!(
+        pages, 1,
+        "same-URL failure then success share one pages row"
+    );
 
     // Terminal failure: non-retryable lands in `failed` immediately.
     // /b is still under worker-b's first claim (lease until T0+60), so
@@ -207,6 +212,12 @@ async fn frontier_claim_complete_retry_and_fencing() {
         .unwrap());
     let counts = store.frontier_counts("job1").await.unwrap();
     assert_eq!((counts.done, counts.failed, counts.queued), (1, 1, 0));
+    // /b's terminal failure upserts the second pages row.
+    let pages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pages WHERE job_id = 'job1'")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(pages, 2);
     assert_eq!(store.integrity_check().await.unwrap(), "ok");
     cleanup_db(&db);
 }

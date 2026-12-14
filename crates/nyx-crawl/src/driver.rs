@@ -420,26 +420,14 @@ mod tests {
 
     #[test]
     fn failure_classification_matches_brief() {
-        assert_eq!(classify_fetch_error(&FetchError::Timeout).1, true);
-        assert_eq!(
-            classify_fetch_error(&FetchError::Http("dns".to_string())).1,
-            true
-        );
-        assert_eq!(
-            classify_fetch_error(&FetchError::SsrfBlocked("x".to_string())).1,
-            false
-        );
-        assert_eq!(
-            classify_fetch_error(&FetchError::RobotsDisallowed("x".to_string())).1,
-            false
-        );
-        assert_eq!(
-            classify_fetch_error(&FetchError::TooLarge { limit: 1 }).1,
-            false
-        );
-        assert_eq!(classify_http_status(503).unwrap().1, true);
-        assert_eq!(classify_http_status(429).unwrap().1, true);
-        assert_eq!(classify_http_status(404).unwrap().1, false);
+        assert!(classify_fetch_error(&FetchError::Timeout).1);
+        assert!(classify_fetch_error(&FetchError::Http("dns".to_string())).1);
+        assert!(!classify_fetch_error(&FetchError::SsrfBlocked("x".to_string())).1);
+        assert!(!classify_fetch_error(&FetchError::RobotsDisallowed("x".to_string())).1);
+        assert!(!classify_fetch_error(&FetchError::TooLarge { limit: 1 }).1);
+        assert!(classify_http_status(503).unwrap().1);
+        assert!(classify_http_status(429).unwrap().1);
+        assert!(!classify_http_status(404).unwrap().1);
         assert_eq!(classify_http_status(200), None);
     }
 }
