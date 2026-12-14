@@ -380,14 +380,8 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                 .new_page("about:blank")
                 .await
                 .map_err(|e| RenderError::NavigationFailed(format!("new page: {e}")))?;
-            let pattern = RequestPattern::builder()
-                .url_pattern("*")
-                .build()
-                .map_err(|e| RenderError::NavigationFailed(format!("fetch pattern: {e}")))?;
-            let enable = EnableParams::builder()
-                .patterns(vec![pattern])
-                .build()
-                .map_err(|e| RenderError::NavigationFailed(format!("fetch enable: {e}")))?;
+            let pattern = RequestPattern::builder().url_pattern("*").build();
+            let enable = EnableParams::builder().patterns(vec![pattern]).build();
             page.execute(enable)
                 .await
                 .map_err(|e| RenderError::NavigationFailed(format!("fetch enable: {e}")))?;
