@@ -309,7 +309,12 @@ jobs:
           $script = @'
           #!/usr/bin/env bash
           set -u
-          WSROOT=$(wslpath -a "$NYX_WIN_WS")
+          if [ -z "${WSROOT:-}" ]; then
+            for d in /mnt/*/a/nyx/nyx /mnt/*/Users/*/a/nyx/nyx /mnt/*/home/*/a/nyx/nyx /mnt/*/a/*/nyx; do
+              if [ -f "$d/Cargo.toml" ]; then WSROOT="$d"; break; fi
+            done
+          fi
+          if [ -z "${WSROOT:-}" ] || [ ! -f "$WSROOT/Cargo.toml" ]; then echo "WSL2-SMOKE-BLOCKED: cannot derive workspace inside distro (no Cargo.toml under /mnt/*/a/nyx/nyx candidates)"; exit 1; fi
           echo "WSL2-SMOKE: workspace in distro: $WSROOT"
           cd "$WSROOT" || { echo "WSL2-SMOKE-BLOCKED: cannot cd to workspace"; exit 1; }
           if ! command -v cargo >/dev/null 2>&1; then
@@ -347,17 +352,12 @@ jobs:
           [IO.File]::WriteAllText("$env:GITHUB_WORKSPACE\wsl-smoke.sh", $script)
           $userArgs = @()
           if ($env:WSL_AS_ROOT -eq 'true') { $userArgs = @('-u', 'root') }
-          # Transport the Windows workspace path via --env only: passing it as a
-          # wsl.exe argument gets its backslashes mangled by pwsh native-arg
-          # handling (observed: "D:anyxnyx"), and the tr|bash pipeline masked
-          # the resulting redirect failure behind bash's empty-script exit 0
-          # (a false-green job in dispatch 49405748397). pipefail + env transport
-          # close both holes; WSROOT is derived inside the distro.
-          $env:NYX_WIN_WS = $env:GITHUB_WORKSPACE
-          # --env is rejected by this runner's wsl.exe ("Invalid command line
-          # argument: --env", dispatch 49408950630); WSLENV is the portable transport.
-          $env:WSLENV = if ($env:WSLENV) { "$env:WSLENV`:NYX_WIN_WS" } else { "NYX_WIN_WS" }
-          wsl -d $env:WSL_DISTRO @userArgs -- bash -lc 'WSROOT=$(wslpath -a "$NYX_WIN_WS"); echo "WSROOT=$WSROOT"; set -o pipefail; tr -d "\r" < "$WSROOT/wsl-smoke.sh" | NYX_WIN_WS="$NYX_WIN_WS" bash -s'
+          # Derive the workspace INSIDE the distro (Batch D): every path-transport
+          # mechanism from the host side failed across four dispatches (pwsh arg
+          # mangling, UTF-16 captures, --env unsupported, WSLENV empty). The GH
+          # windows workspace layout is <drive>:\a\nyx\nyx, so glob candidates
+          # under /mnt and verify Cargo.toml; pipefail keeps failures loud.
+          wsl -d $env:WSL_DISTRO @userArgs -- bash -lc 'WSROOT=""; for d in /mnt/*/a/nyx/nyx /mnt/*/Users/*/a/nyx/nyx /mnt/*/home/*/a/nyx/nyx /mnt/*/a/*/nyx; do if [ -f "$d/Cargo.toml" ]; then WSROOT="$d"; break; fi; done; echo "WSROOT=$WSROOT"; test -n "$WSROOT" || { echo "WSL2-SMOKE-BLOCKED: no workspace candidate with Cargo.toml under /mnt"; exit 1; }; set -o pipefail; tr -d "\r" < "$WSROOT/wsl-smoke.sh" | WSROOT="$WSROOT" bash -s'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   gen:
