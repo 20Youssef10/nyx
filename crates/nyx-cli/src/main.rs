@@ -9,9 +9,7 @@
 
 use clap::{CommandFactory, Parser, Subcommand};
 use nyx_fetch::{PrivateHostGrant, RobotsOverride};
-use nyx_iface::{
-    CreateSessionRequest, ExtractRequest, JobGetRequest, MapRequest, OutputFormat, RenderMode,
-};
+use nyx_iface::{CreateSessionRequest, JobGetRequest, OutputFormat, RenderMode};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -77,21 +75,59 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// List links on a page without fetching bodies (Phase 0: prints request).
+    /// List links on a page (real fetch; robots + SSRF grants apply).
     Map {
         /// URL to map.
         url: String,
+        /// Write links (one per line) to this file instead of stdout.
+        #[arg(long)]
+        out: Option<String>,
+        /// Grant private/loopback fetching for this exact host only
+        /// (requires --allow-private-reason; net:private grant, §10).
+        #[arg(long = "allow-private-host")]
+        allow_private_host: Vec<String>,
+        /// Recorded reason for --allow-private-host (required with it).
+        #[arg(long = "allow-private-reason")]
+        allow_private_reason: Option<String>,
+        /// Bypass robots.txt (requires --reason + --robots-attestation).
+        #[arg(long = "override-robots")]
+        override_robots: bool,
+        /// Recorded reason for --override-robots.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Target-authorisation attestation for --override-robots.
+        #[arg(long = "robots-attestation")]
+        robots_attestation: Option<String>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Extract structured records by JSON Schema (Phase 0: prints request).
+    /// Extract structured records by JSON Schema (real ladder v0 execution).
     Extract {
-        /// URL to extract from.
+        /// URL to fetch, or path to a local HTML file.
         target: String,
-        /// Path to a JSON Schema file.
+        /// Path to a JSON Schema file (required).
         #[arg(long)]
         schema: Option<String>,
+        /// Strategy: auto|css|xpath|jsonld (default auto).
+        #[arg(long)]
+        strategy: Option<String>,
+        /// Grant private/loopback fetching for this exact host only
+        /// (requires --allow-private-reason; net:private grant, §10).
+        #[arg(long = "allow-private-host")]
+        allow_private_host: Vec<String>,
+        /// Recorded reason for --allow-private-host (required with it).
+        #[arg(long = "allow-private-reason")]
+        allow_private_reason: Option<String>,
+        /// Bypass robots.txt (requires --reason + --robots-attestation).
+        #[arg(long = "override-robots")]
+        override_robots: bool,
+        /// Recorded reason for --override-robots.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Target-authorisation attestation for --override-robots.
+        #[arg(long = "robots-attestation")]
+        robots_attestation: Option<String>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -109,7 +145,22 @@ enum Command {
         session: SessionCommand,
     },
     /// Diagnose environment, browser runtime, and storage (`nyx doctor`).
-    Doctor,
+    Doctor {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Persistent config (`nyx config get|set|profile`).
+    ///
+    /// File: `$NYX_CONFIG` or `~/.nyx/nyx.toml` (flat key=value).
+    /// Exit codes: unknown key / invalid value on `set` = 2 (usage);
+    /// corrupt or unreadable config file = 6 (internal) — fix or
+    /// delete the file to recover.
+    Config {
+        /// Config subcommand.
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
     /// Start the REST API + Studio server (default `127.0.0.1:7410`).
     Serve {
         /// Listen address.
@@ -143,8 +194,77 @@ enum SessionCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Print one config value, or all set values with no key.
+    Get {
+        /// Key to read (db | timeout_ms | user_agent).
+        key: Option<String>,
+    },
+    /// Set one config key (written atomically).
+    Set {
+        /// Key to set (db | timeout_ms | user_agent).
+        key: String,
+        /// Value to store.
+        value: String,
+    },
+    /// Show config path, presence, contents and effective db path.
+    Profile,
+}
+
 /// Print an iface request: pure JSON with `--json`, else JSON plus the
 /// Phase 0 stub note on stderr (stdout stays parseable either way).
+/// Build grant-scoped fetch powers from CLI flags (shared by scrape/
+/// map/extract): private fetching and robots bypass require recorded
+/// reason (+ attestation) and are off by default; misuse exits 2.
+fn build_grants(
+    allow_private_host: &[String],
+    allow_private_reason: &Option<String>,
+    override_robots: bool,
+    reason: &Option<String>,
+    robots_attestation: &Option<String>,
+) -> (Vec<PrivateHostGrant>, Option<RobotsOverride>) {
+    let private_grants: Vec<PrivateHostGrant> = if allow_private_host.is_empty() {
+        Vec::new()
+    } else {
+        match allow_private_reason
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+        {
+            Some(grant_reason) => vec![PrivateHostGrant {
+                hosts: allow_private_host.to_vec(),
+                reason: grant_reason.to_string(),
+            }],
+            None => {
+                eprintln!("nyx: --allow-private-host requires --allow-private-reason \"...\"");
+                std::process::exit(2);
+            }
+        }
+    };
+    let robots_override: Option<RobotsOverride> = if override_robots {
+        match (
+            reason.as_deref().filter(|r| !r.trim().is_empty()),
+            robots_attestation
+                .as_deref()
+                .filter(|a| !a.trim().is_empty()),
+        ) {
+            (Some(grant_reason), Some(attestation)) => Some(RobotsOverride {
+                reason: grant_reason.to_string(),
+                attestation: attestation.to_string(),
+            }),
+            _ => {
+                eprintln!(
+                    "nyx: --override-robots requires --reason \"...\" and --robots-attestation \"...\""
+                );
+                std::process::exit(2);
+            }
+        }
+    } else {
+        None
+    };
+    (private_grants, robots_override)
+}
+
 fn print_request<T: Serialize>(request: &T, json_only: bool) {
     let rendered = serde_json::to_string_pretty(request).unwrap_or_else(|_| "{}".into());
     println!("{rendered}");
@@ -224,49 +344,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // browser rendering lands with the nyx-render wiring).
             let render_mode = parse_render(&render);
             let want_json = json || matches!(format.as_deref(), Some("json"));
-            // Grant-scoped powers (M2): private fetching and robots
-            // bypass require recorded reason (+ attestation) and are
-            // off by default; misuse is a usage error (exit 2).
-            let private_grants: Vec<PrivateHostGrant> = if allow_private_host.is_empty() {
-                Vec::new()
-            } else {
-                match allow_private_reason
-                    .as_deref()
-                    .filter(|r| !r.trim().is_empty())
-                {
-                    Some(grant_reason) => vec![PrivateHostGrant {
-                        hosts: allow_private_host.clone(),
-                        reason: grant_reason.to_string(),
-                    }],
-                    None => {
-                        eprintln!(
-                            "nyx: --allow-private-host requires --allow-private-reason \"...\""
-                        );
-                        std::process::exit(2);
-                    }
-                }
-            };
-            let robots_override: Option<RobotsOverride> = if override_robots {
-                match (
-                    reason.as_deref().filter(|r| !r.trim().is_empty()),
-                    robots_attestation
-                        .as_deref()
-                        .filter(|a| !a.trim().is_empty()),
-                ) {
-                    (Some(grant_reason), Some(attestation)) => Some(RobotsOverride {
-                        reason: grant_reason.to_string(),
-                        attestation: attestation.to_string(),
-                    }),
-                    _ => {
-                        eprintln!(
-                            "nyx: --override-robots requires --reason \"...\" and --robots-attestation \"...\""
-                        );
-                        std::process::exit(2);
-                    }
-                }
-            } else {
-                None
-            };
+            let (private_grants, robots_override) = build_grants(
+                &allow_private_host,
+                &allow_private_reason,
+                override_robots,
+                &reason,
+                &robots_attestation,
+            );
             match nyx_cli::scrape_url(
                 &url,
                 render_mode,
@@ -354,37 +438,159 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Some(Command::Map { url, json }) => {
-            let request = MapRequest {
-                url,
-                include: Vec::new(),
-                respect_robots: true,
-            };
-            print_request(&request, json);
-            Ok(())
+        Some(Command::Map {
+            url,
+            out,
+            allow_private_host,
+            allow_private_reason,
+            override_robots,
+            reason,
+            robots_attestation,
+            json,
+        }) => {
+            let (private_grants, robots_override) = build_grants(
+                &allow_private_host,
+                &allow_private_reason,
+                override_robots,
+                &reason,
+                &robots_attestation,
+            );
+            match nyx_cli::map_url(&url, private_grants, robots_override, 20_000).await {
+                Ok((final_url, links)) => {
+                    if let Some(out_path) = &out {
+                        let body = if links.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}\n", links.join("\n"))
+                        };
+                        if let Err(e) = std::fs::write(out_path, body) {
+                            eprintln!("nyx: write {out_path}: {e}");
+                            std::process::exit(6);
+                        }
+                    }
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "url": url,
+                                "final_url": final_url,
+                                "count": links.len(),
+                                "links": links,
+                                "out": out,
+                            })
+                        );
+                    } else if let Some(out_path) = &out {
+                        println!("{} links written to {out_path}", links.len());
+                    } else {
+                        for link in &links {
+                            println!("{link}");
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("nyx: map failed [{}]: {e}", nyx_cli::scrape_error_code(&e));
+                    std::process::exit(nyx_cli::scrape_exit_code(&e));
+                }
+            }
         }
         Some(Command::Extract {
             target,
             schema,
+            strategy,
+            allow_private_host,
+            allow_private_reason,
+            override_robots,
+            reason,
+            robots_attestation,
             json,
         }) => {
-            let schema_value: Value = match &schema {
-                Some(path) => {
-                    let raw = std::fs::read_to_string(path)?;
-                    serde_json::from_str(&raw)?
-                }
-                None => {
-                    eprintln!("note: no --schema given; using empty schema (Phase 0 stub)");
-                    serde_json::json!({})
+            let Some(schema_path) = &schema else {
+                eprintln!("nyx: extract requires --schema <path>");
+                std::process::exit(2);
+            };
+            let schema_value: Value = match std::fs::read_to_string(schema_path) {
+                Ok(raw) => match serde_json::from_str(&raw) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("nyx: invalid schema JSON in {schema_path}: {e}");
+                        std::process::exit(2);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("nyx: read schema {schema_path}: {e}");
+                    std::process::exit(2);
                 }
             };
-            let request = ExtractRequest {
-                url: Some(target),
-                html: None,
-                schema: schema_value,
-                strategy: "auto".to_string(),
+            let strategy = strategy.clone().unwrap_or_else(|| "auto".to_string());
+            let (private_grants, robots_override) = build_grants(
+                &allow_private_host,
+                &allow_private_reason,
+                override_robots,
+                &reason,
+                &robots_attestation,
+            );
+            let target_path = std::path::Path::new(&target);
+            let (html, base_url): (String, Option<String>) = if target_path.is_file() {
+                match std::fs::read_to_string(target_path) {
+                    Ok(h) => (h, None),
+                    Err(e) => {
+                        eprintln!("nyx: read {target}: {e}");
+                        std::process::exit(3);
+                    }
+                }
+            } else {
+                match nyx_cli::fetch_page(&target, private_grants, robots_override, 20_000).await {
+                    Ok((h, f)) => (h, Some(f)),
+                    Err(e) => {
+                        eprintln!(
+                            "nyx: extract fetch failed [{}]: {e}",
+                            nyx_cli::scrape_error_code(&e)
+                        );
+                        std::process::exit(nyx_cli::scrape_exit_code(&e));
+                    }
+                }
             };
-            print_request(&request, json);
+            let outcome =
+                nyx_extract::extract_record(&html, base_url.as_deref(), &schema_value, &strategy);
+            if json {
+                let records: Vec<Value> = outcome
+                    .records
+                    .iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "data": r.data,
+                            "provenance": {
+                                "strategy": r.provenance.strategy,
+                                "selector": r.provenance.selector,
+                                "confidence": r.provenance.confidence,
+                            },
+                            "validation": r.validation,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "records": records,
+                        "validation": outcome.validation,
+                    })
+                );
+            } else if outcome.records.is_empty() {
+                println!("(no records extracted)");
+                eprintln!("validation: {}", outcome.validation);
+            } else {
+                for record in &outcome.records {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&record.data).unwrap_or_default()
+                    );
+                    eprintln!(
+                        "strategy={} confidence={} validation={}",
+                        record.provenance.strategy, record.provenance.confidence, record.validation
+                    );
+                }
+            }
             Ok(())
         }
         Some(Command::Job {
@@ -403,12 +609,123 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             print_request(&request, false);
             Ok(())
         }
-        Some(Command::Doctor) => {
-            println!("nyx {}", env!("CARGO_PKG_VERSION"));
-            println!("browser runtime: none installed — managed pinned runtime and system-browser detection land in Phase 1 (downloading a browser is never mandatory)");
-            println!("storage: not initialised — embedded SQLite lands in Phase 1");
-            println!("network: no Nyx-operated hosts are contacted in any mode");
-            Ok(())
+        Some(Command::Doctor { json }) => match nyx_cli::doctor().await {
+            Ok(report) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &serde_json::to_value(&report).unwrap_or_default()
+                        )
+                        .unwrap_or_else(|_| "{}".into())
+                    );
+                } else {
+                    let join_or = |items: &[String], fallback: &str| {
+                        if items.is_empty() {
+                            fallback.to_string()
+                        } else {
+                            items.join(", ")
+                        }
+                    };
+                    println!("nyx {}", report.version);
+                    println!("config: {} ({})", report.config.path, report.config.status);
+                    println!(
+                        "storage: {} ({})",
+                        report.storage.path, report.storage.status
+                    );
+                    println!(
+                        "browser (managed): {}",
+                        join_or(&report.browser_managed, "none installed")
+                    );
+                    println!(
+                        "browser (system on PATH): {}",
+                        join_or(&report.browser_system, "none found")
+                    );
+                    println!("browser (remote): {}", report.browser_remote);
+                    for line in &report.network {
+                        println!("network: {line}");
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("nyx doctor: {e}");
+                std::process::exit(nyx_cli::doctor_exit_code(&e));
+            }
+        },
+        Some(Command::Config { action }) => {
+            let path = nyx_cli::config_path();
+            match action {
+                ConfigAction::Get { key } => match nyx_cli::load_config_from(&path) {
+                    Err(e) => {
+                        eprintln!("nyx config: {e}");
+                        std::process::exit(6);
+                    }
+                    Ok(map) => {
+                        match &key {
+                            None => {
+                                if map.is_empty() {
+                                    println!("(no values set; defaults in use)");
+                                    println!("path: {}", path.display());
+                                } else {
+                                    for (k, v) in &map {
+                                        println!("{k}={v}");
+                                    }
+                                }
+                            }
+                            Some(k) => {
+                                if !nyx_cli::CONFIG_KNOWN_KEYS.contains(&k.as_str()) {
+                                    eprintln!(
+                                        "nyx config: unknown key {k:?} (known: {})",
+                                        nyx_cli::CONFIG_KNOWN_KEYS.join(", ")
+                                    );
+                                    std::process::exit(2);
+                                }
+                                match map.get(k) {
+                                    Some(v) => println!("{v}"),
+                                    None => println!("(unset)"),
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                },
+                ConfigAction::Set { key, value } => {
+                    match nyx_cli::set_config_value(&path, &key, &value) {
+                        Ok(()) => {
+                            println!("{key} = {value} (written to {})", path.display());
+                            Ok(())
+                        }
+                        Err(nyx_cli::ConfigError::Usage(m)) => {
+                            eprintln!("nyx config: {m}");
+                            std::process::exit(2);
+                        }
+                        Err(e) => {
+                            eprintln!("nyx config: {e}");
+                            std::process::exit(6);
+                        }
+                    }
+                }
+                ConfigAction::Profile => match nyx_cli::load_config_from(&path) {
+                    Err(e) => {
+                        eprintln!("nyx config: {e}");
+                        std::process::exit(6);
+                    }
+                    Ok(map) => {
+                        println!("config path: {}", path.display());
+                        println!("exists: {}", path.exists());
+                        if map.is_empty() {
+                            println!("keys: (none set — defaults in use)");
+                        } else {
+                            for (k, v) in &map {
+                                println!("{k} = {v}");
+                            }
+                        }
+                        println!("effective db: {}", nyx_cli::default_db_path().display());
+                        Ok(())
+                    }
+                },
+            }
         }
         Some(Command::Serve { addr }) => {
             eprintln!(

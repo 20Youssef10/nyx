@@ -8,6 +8,7 @@
 //! HTTP slice reports that honestly in `usage.render_reason` instead of
 //! pretending to render.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -57,12 +58,7 @@ pub async fn scrape_url(
     timeout_ms: u32,
 ) -> Result<ScrapeResult, FetchError> {
     let started = Instant::now();
-    let opts = FetchOptions {
-        timeout: Duration::from_millis(u64::from(timeout_ms.clamp(1, MAX_SCRAPE_TIMEOUT_MS))),
-        private_grants,
-        robots_override,
-        ..FetchOptions::default()
-    };
+    let opts = fetch_options(timeout_ms, private_grants, robots_override);
     let outcome = nyx_fetch::fetch_url(url, &opts).await?;
     let html = String::from_utf8_lossy(&outcome.body);
     let extract_opts = nyx_extract::ExtractOptions {
@@ -126,17 +122,402 @@ pub async fn scrape_url(
     })
 }
 
-/// Default on-disk store path for the direct `crawl` personality:
-/// `$NYX_DB` when set, else `~/.nyx/nyx.db` (relative `.nyx/nyx.db`
-/// fallback when `$HOME` is unset).
+// ---------------------------------------------------------------------------
+// Persistent config (~/.nyx/nyx.toml, flat key=value — Batch A)
+// ---------------------------------------------------------------------------
+//
+// Format: one `key = value` per line, `#` comments and blank lines
+// ignored, no quoting/escaping (values are paths/numbers/UA strings
+// without newlines). Keys the binary actually reads:
+//   db          store path override (below $NYX_DB precedence)
+//   timeout_ms  default fetch timeout for scrape/map/extract fetches
+//   user_agent  default User-Agent for fetches
+// Error policy (documented in `nyx config --help`): unknown key or
+// invalid value on `set` = usage error (exit 2); a corrupt/unreadable
+// config file = exit 6 (internal) wherever it is loaded explicitly
+// (`config get/set/profile`, `doctor`); implicit loads (db path /
+// timeout / UA resolution for scrape etc.) fall back to defaults on
+// parse errors rather than breaking the operation.
+
+/// Config keys the binary actually reads.
+pub const CONFIG_KNOWN_KEYS: [&str; 3] = ["db", "timeout_ms", "user_agent"];
+
+/// Config-file errors, mapped to exit codes by the CLI surface.
+#[derive(Debug)]
+pub enum ConfigError {
+    /// Unknown key / invalid value (exit 2).
+    Usage(String),
+    /// Malformed file content (exit 6).
+    Parse(String),
+    /// Filesystem failure (exit 6).
+    Io(String),
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfigError::Usage(m) | ConfigError::Parse(m) | ConfigError::Io(m) => {
+                write!(f, "{m}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Config path: `$NYX_CONFIG` when set, else `~/.nyx/nyx.toml`
+/// (relative `.nyx/nyx.toml` fallback when `$HOME` is unset).
+pub fn config_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("NYX_CONFIG") {
+        return PathBuf::from(path);
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".nyx").join("nyx.toml"),
+        None => PathBuf::from(".nyx/nyx.toml"),
+    }
+}
+
+/// Parse a flat key=value config file. A missing file parses as empty.
+pub fn load_config_from(path: &Path) -> Result<BTreeMap<String, String>, ConfigError> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeMap::new());
+        }
+        Err(e) => {
+            return Err(ConfigError::Io(format!(
+                "read config {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    parse_config(&raw).map_err(|m| ConfigError::Parse(format!("{}: {m}", path.display())))
+}
+
+fn parse_config(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    for (index, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            return Err(format!(
+                "line {}: expected key = value, got {line:?}",
+                index + 1
+            ));
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key.is_empty() {
+            return Err(format!("line {}: empty key", index + 1));
+        }
+        if map.insert(key.to_string(), value.to_string()).is_some() {
+            return Err(format!("line {}: duplicate key {key:?}", index + 1));
+        }
+    }
+    Ok(map)
+}
+
+/// Set one known key in the config file at `path`, atomically
+/// (temp file in the same directory + rename). Unknown keys already
+/// in the file are preserved.
+pub fn set_config_value(path: &Path, key: &str, value: &str) -> Result<(), ConfigError> {
+    if !CONFIG_KNOWN_KEYS.contains(&key) {
+        return Err(ConfigError::Usage(format!(
+            "unknown config key {key:?} (known: {})",
+            CONFIG_KNOWN_KEYS.join(", ")
+        )));
+    }
+    if key == "timeout_ms" && value.trim().parse::<u32>().is_err() {
+        return Err(ConfigError::Usage(format!(
+            "timeout_ms must be a u32 number of milliseconds, got {value:?}"
+        )));
+    }
+    if value.contains('\n') {
+        return Err(ConfigError::Usage(
+            "config values must not contain newlines".to_string(),
+        ));
+    }
+    let mut map = load_config_from(path)?;
+    map.insert(key.to_string(), value.to_string());
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ConfigError::Io(format!("create {}: {e}", parent.display())))?;
+        }
+    }
+    let mut rendered = String::new();
+    for (k, v) in &map {
+        rendered.push_str(&format!("{k} = {v}\n"));
+    }
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, rendered)
+        .map_err(|e| ConfigError::Io(format!("write {}: {e}", tmp.display())))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        ConfigError::Io(format!(
+            "rename {} -> {}: {e}",
+            tmp.display(),
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+fn load_config_lenient() -> BTreeMap<String, String> {
+    load_config_from(&config_path()).unwrap_or_default()
+}
+
+/// Configured default fetch timeout (ms), when set in the config file.
+pub fn config_timeout_ms() -> Option<u32> {
+    load_config_lenient()
+        .get("timeout_ms")
+        .and_then(|v| v.parse().ok())
+}
+
+/// Configured default User-Agent, when set and non-empty.
+pub fn config_user_agent() -> Option<String> {
+    load_config_lenient()
+        .get("user_agent")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Build fetch options applying config defaults (timeout_ms from
+/// config wins over the caller's; user_agent from config when set).
+fn fetch_options(
+    timeout_ms: u32,
+    private_grants: Vec<PrivateHostGrant>,
+    robots_override: Option<RobotsOverride>,
+) -> FetchOptions {
+    let effective_timeout = config_timeout_ms().unwrap_or(timeout_ms);
+    let mut opts = FetchOptions {
+        timeout: Duration::from_millis(u64::from(
+            effective_timeout.clamp(1, MAX_SCRAPE_TIMEOUT_MS),
+        )),
+        private_grants,
+        robots_override,
+        ..FetchOptions::default()
+    };
+    if let Some(ua) = config_user_agent() {
+        opts.user_agent = ua;
+    }
+    opts
+}
+
+/// Fetch one URL and return (html, final_url) — shared by map/extract.
+pub async fn fetch_page(
+    url: &str,
+    private_grants: Vec<PrivateHostGrant>,
+    robots_override: Option<RobotsOverride>,
+    timeout_ms: u32,
+) -> Result<(String, String), FetchError> {
+    let opts = fetch_options(timeout_ms, private_grants, robots_override);
+    let mut cache = nyx_fetch::RobotsCache::new();
+    let outcome = nyx_fetch::fetch_url_with_cache(url, &opts, &mut cache).await?;
+    Ok((
+        String::from_utf8_lossy(&outcome.body).into_owned(),
+        outcome.final_url,
+    ))
+}
+
+/// Map one URL: fetch (SSRF/robots policy applies) and return the
+/// final URL plus extracted absolute links in document order.
+pub async fn map_url(
+    url: &str,
+    private_grants: Vec<PrivateHostGrant>,
+    robots_override: Option<RobotsOverride>,
+    timeout_ms: u32,
+) -> Result<(String, Vec<String>), FetchError> {
+    let (html, final_url) = fetch_page(url, private_grants, robots_override, timeout_ms).await?;
+    let extraction = nyx_extract::extract(
+        &html,
+        Some(&final_url),
+        &nyx_extract::ExtractOptions::default(),
+    );
+    Ok((final_url, extraction.links))
+}
+
+/// Default on-disk store path: `$NYX_DB` when set, else config `db`,
+/// else `~/.nyx/nyx.db` (relative `.nyx/nyx.db` fallback when `$HOME`
+/// is unset). Config parse errors fall through to the default.
 pub fn default_db_path() -> PathBuf {
     if let Some(path) = std::env::var_os("NYX_DB") {
         return PathBuf::from(path);
+    }
+    if let Some(db) = load_config_lenient().get("db") {
+        if !db.trim().is_empty() {
+            return PathBuf::from(db.trim());
+        }
     }
     match std::env::var_os("HOME") {
         Some(home) => PathBuf::from(home).join(".nyx").join("nyx.db"),
         None => PathBuf::from(".nyx/nyx.db"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Doctor (Batch A)
+// ---------------------------------------------------------------------------
+
+/// Doctor hard failures (the only non-zero doctor exits).
+#[derive(Debug)]
+pub enum DoctorError {
+    /// Config file unparseable/unreadable (exit 6).
+    Config(String),
+    /// Store present but integrity check failed (exit 5).
+    Storage(String),
+}
+
+impl std::fmt::Display for DoctorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DoctorError::Config(m) => write!(f, "config: {m}"),
+            DoctorError::Storage(m) => write!(f, "storage: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for DoctorError {}
+
+/// Exit code for a doctor hard failure (5 storage, 6 config/internal).
+pub fn doctor_exit_code(error: &DoctorError) -> i32 {
+    match error {
+        DoctorError::Storage(_) => 5,
+        DoctorError::Config(_) => 6,
+    }
+}
+
+/// Doctor report (serialised with `--json`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DoctorReport {
+    /// Binary version.
+    pub version: String,
+    /// Config file path + parse status.
+    pub config: DoctorLine,
+    /// Store path + presence/integrity status.
+    pub storage: DoctorLine,
+    /// Managed runtime dir entries found.
+    pub browser_managed: Vec<String>,
+    /// System browsers found on PATH.
+    pub browser_system: Vec<String>,
+    /// Remote browser endpoint configuration status.
+    pub browser_remote: String,
+    /// Network posture statements.
+    pub network: Vec<String>,
+}
+
+/// One `path + status` doctor line.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DoctorLine {
+    /// File path concerned.
+    pub path: String,
+    /// Status text.
+    pub status: String,
+}
+
+/// Pure helper: sorted entry names of a directory (empty when absent).
+pub fn list_dir_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    names.sort();
+    names
+}
+
+/// Pure helper: first existing executable per name along a PATH value.
+/// `#[cfg(windows)]` also tries the `.exe` suffix.
+pub fn find_on_path(names: &[&str], path_var: Option<&std::ffi::OsStr>) -> Vec<String> {
+    let Some(path_var) = path_var else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for name in names {
+        for dir in std::env::split_paths(path_var) {
+            let mut candidates = vec![dir.join(name)];
+            #[cfg(windows)]
+            candidates.push(dir.join(format!("{name}.exe")));
+            if let Some(hit) = candidates.iter().find(|p| p.is_file()) {
+                found.push(hit.display().to_string());
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// Managed browser runtimes directory (`~/.nyx/runtimes`).
+pub fn managed_runtimes_dir() -> PathBuf {
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".nyx").join("runtimes"),
+        None => PathBuf::from(".nyx/runtimes"),
+    }
+}
+
+/// System browser executable names probed on PATH (doctor).
+pub const SYSTEM_BROWSER_NAMES: [&str; 4] = [
+    "chromium",
+    "google-chrome",
+    "chromium-browser",
+    "microsoft-edge",
+];
+
+/// Run doctor checks. Hard failures (config parse, DB integrity) are
+/// `Err`; everything else is reported as warnings inside the report.
+pub async fn doctor() -> Result<DoctorReport, DoctorError> {
+    let cfg_path = config_path();
+    let config_status = if cfg_path.exists() {
+        match load_config_from(&cfg_path) {
+            Ok(map) => format!("ok ({} keys)", map.len()),
+            Err(e) => return Err(DoctorError::Config(e.to_string())),
+        }
+    } else {
+        "absent (defaults in use)".to_string()
+    };
+    let db_path = default_db_path();
+    let storage_status = if db_path.exists() {
+        let store = Store::connect(&db_path)
+            .await
+            .map_err(|e| DoctorError::Storage(e.to_string()))?;
+        let integrity = store
+            .integrity_check()
+            .await
+            .map_err(|e| DoctorError::Storage(e.to_string()))?;
+        if integrity != "ok" {
+            return Err(DoctorError::Storage(format!(
+                "integrity check failed for {}: {integrity}",
+                db_path.display()
+            )));
+        }
+        "present, integrity ok".to_string()
+    } else {
+        "absent (will be created on first use)".to_string()
+    };
+    let remote = match std::env::var_os("NYX_BROWSER_REMOTE") {
+        Some(v) if !v.is_empty() => "configured via NYX_BROWSER_REMOTE (value hidden)",
+        _ => "not configured",
+    };
+    Ok(DoctorReport {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        config: DoctorLine {
+            path: cfg_path.display().to_string(),
+            status: config_status,
+        },
+        storage: DoctorLine {
+            path: db_path.display().to_string(),
+            status: storage_status,
+        },
+        browser_managed: list_dir_names(&managed_runtimes_dir()),
+        browser_system: find_on_path(&SYSTEM_BROWSER_NAMES, std::env::var_os("PATH").as_deref()),
+        browser_remote: remote.to_string(),
+        network: vec![
+            "no Nyx-operated hosts are contacted in any mode".to_string(),
+            "fetch/render egress goes only to operator-chosen targets".to_string(),
+        ],
+    })
 }
 
 /// Run (or resume) a crawl against the store at `store_path`
@@ -275,5 +656,104 @@ mod tests {
         assert_eq!(host_of("https://user@example.com:8080/a"), "example.com");
         assert_eq!(host_of("http://127.0.0.1:9/x"), "127.0.0.1");
         assert_eq!(host_of("https://[::1]:443/x"), "::1");
+    }
+
+    fn temp_config_path(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "nyx-config-{tag}-{}-{nanos}.toml",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn config_round_trip_on_temp_file() {
+        let path = temp_config_path("roundtrip");
+        let _ = std::fs::remove_file(&path);
+        // Missing file loads as empty.
+        assert!(load_config_from(&path).unwrap().is_empty());
+        set_config_value(&path, "user_agent", "nyx-test/1.0").unwrap();
+        set_config_value(&path, "timeout_ms", "7000").unwrap();
+        set_config_value(&path, "db", "/tmp/somewhere.db").unwrap();
+        let map = load_config_from(&path).unwrap();
+        assert_eq!(
+            map.get("user_agent").map(String::as_str),
+            Some("nyx-test/1.0")
+        );
+        assert_eq!(map.get("timeout_ms").map(String::as_str), Some("7000"));
+        assert_eq!(map.get("db").map(String::as_str), Some("/tmp/somewhere.db"));
+        // Unknown keys and bad values are usage errors.
+        assert!(matches!(
+            set_config_value(&path, "nope", "x"),
+            Err(ConfigError::Usage(_))
+        ));
+        assert!(matches!(
+            set_config_value(&path, "timeout_ms", "soon"),
+            Err(ConfigError::Usage(_))
+        ));
+        // Rewriting preserves other keys and stays parseable.
+        set_config_value(&path, "timeout_ms", "9000").unwrap();
+        let map = load_config_from(&path).unwrap();
+        assert_eq!(map.get("timeout_ms").map(String::as_str), Some("9000"));
+        assert_eq!(
+            map.get("user_agent").map(String::as_str),
+            Some("nyx-test/1.0")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn config_corrupt_file_is_parse_error() {
+        let path = temp_config_path("corrupt");
+        std::fs::write(&path, "this line has no equals sign\n").unwrap();
+        let err = load_config_from(&path).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::Parse(_)),
+            "expected Parse error, got {err:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn find_on_path_uses_injected_path_entries() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("nyx-doctor-path-{}-{nanos}", std::process::id()));
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_b.join("chromium"), "").unwrap();
+        std::fs::write(dir_a.join("google-chrome"), "").unwrap();
+        let path_var = std::env::join_paths([&dir_a, &dir_b]).unwrap();
+        let found = find_on_path(
+            &["chromium", "google-chrome", "microsoft-edge"],
+            Some(path_var.as_os_str()),
+        );
+        assert_eq!(found.len(), 2, "found: {found:?}");
+        assert!(found[0].ends_with("chromium"), "found: {found:?}");
+        assert!(found[1].ends_with("google-chrome"), "found: {found:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn map_url_on_loopback_fixture() {
+        let url = serve_fixture();
+        let grants = vec![PrivateHostGrant {
+            hosts: vec!["127.0.0.1".to_string()],
+            reason: "loopback map fixture".to_string(),
+        }];
+        let (final_url, links) = map_url(&url, grants, None, 5_000).await.unwrap();
+        assert_eq!(final_url, url);
+        assert!(
+            links.iter().any(|l| l.ends_with("/next")),
+            "links: {links:?}"
+        );
     }
 }
