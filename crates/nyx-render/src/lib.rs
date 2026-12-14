@@ -376,7 +376,9 @@ impl FileAuditSink {
                 state.file = Some(f);
                 state.size = 0;
             }
-            Err(_) => self.dropped.fetch_add(1, Ordering::Relaxed),
+            Err(_) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -791,7 +793,7 @@ async fn handle_proxy_conn(
             if decision == PolicyDecision::Allow {
                 // Connect to a pinned validated IP (never re-resolve).
                 match connect_pinned(&ips, port).await {
-                    Ok(mut upstream) => {
+                    Ok(upstream) => {
                         emit_audit(&audit, PolicyDecision::Allow);
                         forward_and_tunnel(
                             client,
@@ -876,8 +878,8 @@ async fn connect_pinned(ips: &[IpAddr], port: u16) -> std::io::Result<tokio::net
 /// counters and tears the tunnel down. Single-task select pump so a
 /// budget trip closes both directions immediately.
 async fn forward_and_tunnel(
-    client: tokio::net::TcpStream,
-    upstream: tokio::net::TcpStream,
+    mut client: tokio::net::TcpStream,
+    mut upstream: tokio::net::TcpStream,
     leftover: Vec<u8>,
     _forward_line: &str,
     counters: Arc<ProxyCounters>,
@@ -1647,20 +1649,14 @@ impl BrowserRuntime for ChromiumCdpRuntime {
         &mut self,
     ) -> impl std::future::Future<Output = Result<Vec<u8>, RenderError>> + Send {
         async move {
-            use chromiumoxide::cdp::browser_protocol::page::{
-                CaptureScreenshotFormat, ScreenshotParams,
-            };
+            use chromiumoxide::page::ScreenshotParams;
             let page = self
                 .page
                 .as_ref()
                 .ok_or(RenderError::UnsupportedCapability("no page loaded"))?;
-            page.screenshot(
-                ScreenshotParams::builder()
-                    .format(CaptureScreenshotFormat::Png)
-                    .build(),
-            )
-            .await
-            .map_err(|e| RenderError::NavigationFailed(format!("screenshot: {e}")))
+            page.screenshot(ScreenshotParams::default())
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("screenshot: {e}")))
         }
     }
 }
