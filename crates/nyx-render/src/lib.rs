@@ -315,19 +315,19 @@ async fn handle_proxy_conn(
             .lines()
             .find(|l| l.to_lowercase().starts_with("host:"))
             .map(|l| l[5..].trim().to_string());
-        host_line.and_then(|hp| match parse_host_port(&hp) {
-            Some((h, p)) => Some((
+        host_line.map(|hp| match parse_host_port(&hp) {
+            Some((h, p)) => (
                 "http".to_string(),
                 h,
                 p,
                 format!("{method} {target} HTTP/1.1"),
-            )),
-            None => Some((
+            ),
+            None => (
                 "http".to_string(),
                 hp.trim_end_matches(']').to_string(),
                 80,
                 format!("{method} {target} HTTP/1.1"),
-            )),
+            ),
         })
     } else {
         None
@@ -496,8 +496,8 @@ pub struct ChromiumCdpRuntime {
     browser: Option<Browser>,
     page: Option<chromiumoxide::Page>,
     capabilities: Capabilities,
-    policy_grants: Vec<RenderGrant>,
-    audit: Option<PolicyAudit>,
+    // Grants/audit live in the proxy task (cloned at launch); the
+    // runtime itself only tracks enforcement health.
     proxy_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -517,8 +517,6 @@ impl ChromiumCdpRuntime {
             browser: None,
             page: None,
             capabilities: Capabilities::default(),
-            policy_grants: Vec::new(),
-            audit: None,
             proxy_task: None,
         }
     }
@@ -629,8 +627,6 @@ impl ChromiumCdpRuntime {
                 navigate: true,
                 ..Capabilities::default()
             },
-            policy_grants: grants,
-            audit,
             proxy_task: Some(proxy_task),
         })
     }
