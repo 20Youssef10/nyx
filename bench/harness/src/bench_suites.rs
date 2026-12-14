@@ -610,7 +610,7 @@ async fn finish_crawl100k(f: Crawl100kFinish<'_>) -> Result<i32, String> {
             "Set hash compares origin-normalised URLs (ephemeral loopback port replaced by https://fixture.nyx.test) against the generator definition in generate_fixture.py.".to_string(),
         ],
         limitations: vec![
-            format!("Per-page rows carry duration_ms=0: the CLI crawl path records no per-page timings (counts/taxonomy come from the store). Temp store removed after assertions unless NYX_BENCH_KEEP_TMP is set; child log tail is in aggregates."),
+            "Per-page rows carry duration_ms=0: the CLI crawl path records no per-page timings (counts/taxonomy come from the store). Temp store removed after assertions unless NYX_BENCH_KEEP_TMP is set; child log tail is in aggregates.".to_string(),
             "throughput under the zero-delay profile measures engine+fixture, not production politeness behaviour.".to_string(),
         ],
     };

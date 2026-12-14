@@ -1,0 +1,7 @@
+# Pinned competitor dependency (bench-v0-plan §3.5 procedure).
+# Probed against the PyPI JSON API on 2026-12-14: crawl4ai latest
+# stable was 0.9.6 (requires Python >= 3.10). Exact pin only — CI
+# never floats to latest. A bump is a deliberate PR that re-runs the
+# paired comparison. Browser install: run `crawl4ai-setup` once after
+# installing (installs the Playwright Chromium build).
+crawl4ai==0.9.6
