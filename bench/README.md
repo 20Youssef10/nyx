@@ -11,3 +11,27 @@ Every corpus page must carry a rights-ledger entry (source permission,
 redistribution licence, capture date, robots status) before it lands —
 robots-friendly is not a redistribution licence. Phase 1 grows this into
 the nightly NyxBench gates (markdown fidelity, throughput floors).
+
+## v0 slice 1 (14 Dec 2026)
+
+- Harness crate `harness/` (`nyx-bench`, workspace member): manifest +
+  rights-ledger validation, fidelity scorer v1, failure taxonomy,
+  `fidelity` (embedded replay vs goldens + committed baseline gate) and
+  `scrape-smoke` (CLI subprocess) suites. Throughput/100k/soak/competitor
+  suites are later slices (bench-v0-plan §4.4) and are absent on purpose.
+- Corpus: `corpora/manifest.json` — **16 pages: 14 scored** (static-article
+  ×3, docs ×3, listing-template ×3, product-jsonld ×2, pagination ×3)
+  **+ 2 render-required** (the Phase 0 JS apps). Goldens in
+  `corpora/golden/` are intent-authored references, never extractor
+  snapshots. `baselines.json` starts report-only (null) until the first
+  nightly's means are committed.
+- Fixture server v1 (`fixture-server/server.py`): ephemeral port with a
+  `NYX_FIXTURE_PORT=<n>` stdout line, HTTP/1.1 keep-alive, no directory
+  listing, `/__healthz`, deterministic dynamic routes (`/gen/<host>/<n>`
+  SplitMix64 pages, redirect chain/loop, auth wall, hostile routes,
+  robots modes). Usage:
+  `python3 bench/fixture-server/server.py [--robots-mode MODE]`.
+- Nightly: `.github/workflows/bench.yml` (03:17 UTC + dispatch) runs
+  fidelity-replay (blocking vs baseline) and scrape-smoke (blocking
+  taxonomy); artefacts retained 30 days, methodology appended to the
+  step summary. PR CI compiles/tests the harness via the workspace.

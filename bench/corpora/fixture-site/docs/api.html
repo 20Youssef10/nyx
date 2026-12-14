@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>API Reference</title></head>
+<body>
+<header><nav>Nyx Fixture Navigation</nav></header>
+<main>
+<h1>API Reference</h1>
+<p>The extraction entry point takes <code>html</code>, a base URL, and
+options, and returns <code>ExtractionResult</code>.</p>
+<h2>Options</h2>
+<table>
+<tr><th>Option</th><th>Default</th></tr>
+<tr><td>only_main_content</td><td>true</td></tr>
+<tr><td>include_tags</td><td>empty</td></tr>
+</table>
+<h2>Returns</h2>
+<p>Markdown, absolute links in document order, and page metadata.
+Determinism contract: same bytes, same output.
+See <a href="/docs/faq.html">the FAQ</a> for edge cases.</p>
+</main>
+<footer>(c) Nyx Fixture Co. All rights reserved.</footer>
+</body>
+</html>

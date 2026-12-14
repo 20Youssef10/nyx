@@ -1,0 +1,8 @@
+{
+  "suite": "fidelity-replay",
+  "scorer": "fidelity-scorer-v1",
+  "overall_mean": null,
+  "per_class": {},
+  "held_out_mean": null,
+  "source_run": null
+}

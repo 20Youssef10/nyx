@@ -29,3 +29,7 @@ sdks/nyx-python/dist/
 .idea/
 .DS_Store
 *.swp
+
+# NyxBench run outputs (committed exit evidence is force-added)
+bench/results/*
+!bench/results/.gitkeep
