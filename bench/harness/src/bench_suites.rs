@@ -1461,3 +1461,179 @@ mod tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// extract-memory (Spike S5)
+// ---------------------------------------------------------------------------
+
+/// Parameters for the `extract-memory` suite.
+pub struct ExtractMemoryParams {
+    pub reps: usize,
+    pub out: PathBuf,
+}
+
+/// Page-size classes profiled by Spike S5 (bytes).
+pub const EXTRACT_MEMORY_SIZES: [usize; 4] = [128 * 1024, 1 << 20, 5 << 20, 10 << 20];
+
+/// Deterministic generated HTML document of (at least) `size` bytes,
+/// truncated to exactly `size` (ASCII only, so truncation is safe).
+fn generated_html(size: usize) -> String {
+    let mut s = String::with_capacity(size + 256);
+    s.push_str(
+        "<html><head><title>Memory Fixture</title></head><body><main><h1>Memory Fixture</h1>",
+    );
+    let block = "<p>The quick brown fox jumps over the lazy dog near the riverbank. \
+         See <a href=\"https://example.com/x\">a reference link</a> for details.</p>\n";
+    while s.len() < size {
+        s.push_str(block);
+    }
+    s.push_str("</main></body></html>");
+    s.truncate(size);
+    s
+}
+
+/// Hidden worker: extract one generated document and report peak RSS.
+/// Prints `NYX_EXTRACT_MD_CHARS=<n>` and `NYX_PEAK_RSS_KIB=<n|unavailable>`.
+pub fn run_extract_memory_worker(size_bytes: usize) -> Result<i32, String> {
+    let html = generated_html(size_bytes);
+    let extraction = nyx_extract::extract(
+        &html,
+        Some("https://fixture.nyx.test/"),
+        &nyx_extract::ExtractOptions::default(),
+    );
+    println!("NYX_EXTRACT_MD_CHARS={}", extraction.markdown.len());
+    match peak_rss_kib() {
+        Some(kib) => println!("NYX_PEAK_RSS_KIB={kib}"),
+        None => println!("NYX_PEAK_RSS_KIB=unavailable"),
+    }
+    Ok(0)
+}
+
+#[cfg(target_os = "linux")]
+fn peak_rss_kib() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peak_rss_kib() -> Option<u64> {
+    None
+}
+
+/// `extract-memory` suite (Spike S5): child-process-per-size/rep
+/// measurement of peak RSS (VmHWM on Linux) for the DOM extraction
+/// pipeline, median of reps. DOM-only profile: no streaming
+/// (lol_html) comparison is measured — stated plainly in the
+/// methodology rather than implied. Warning-tier gate.
+pub fn run_extract_memory(p: &ExtractMemoryParams) -> Result<i32, String> {
+    let started = unix_now();
+    let suite_started = Instant::now();
+    let self_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let reps = p.reps.max(1);
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    let mut pages: Vec<PageResult> = Vec::new();
+    let mut all_measured = true;
+
+    for size in EXTRACT_MEMORY_SIZES {
+        let mut peaks: Vec<f64> = Vec::new();
+        let mut md_chars: Vec<usize> = Vec::new();
+        for _rep in 0..reps {
+            let t0 = Instant::now();
+            let output = Command::new(&self_exe)
+                .args(["extract-memory-worker", "--size-bytes", &size.to_string()])
+                .output()
+                .map_err(|e| format!("spawn extract-memory worker: {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "extract-memory worker failed for size {size}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let mut peak: Option<f64> = None;
+            for line in stdout.lines() {
+                if let Some(v) = line.strip_prefix("NYX_PEAK_RSS_KIB=") {
+                    peak = v.trim().parse::<f64>().ok();
+                }
+                if let Some(v) = line.strip_prefix("NYX_EXTRACT_MD_CHARS=") {
+                    md_chars.push(v.trim().parse().unwrap_or(0));
+                }
+            }
+            match peak {
+                Some(kib) => peaks.push(kib),
+                None => all_measured = false,
+            }
+            pages.push(PageResult::new(
+                &format!("size-{size}"),
+                "extract-memory",
+                if peak.is_some() {
+                    Taxonomy::Ok
+                } else {
+                    Taxonomy::HarnessError
+                },
+                t0.elapsed().as_millis() as u64,
+            ));
+        }
+        let med = median(&peaks);
+        rows.push(serde_json::json!({
+            "size_bytes": size,
+            "peak_rss_kib_reps": peaks,
+            "median_peak_rss_kib": med,
+            "median_peak_rss_mib": med.map(|v| v / 1024.0),
+            "rss_to_size_ratio": med.map(|v| (v * 1024.0) / size as f64),
+            "markdown_chars": md_chars,
+        }));
+    }
+
+    let verdict = if all_measured { "pass" } else { "warn" };
+    let record = RunRecord {
+        schema: "nyxbench-result-v1",
+        run_id: run_id("extract-memory", started),
+        suite: "extract-memory".to_string(),
+        started_at: started,
+        duration_secs: suite_started.elapsed().as_secs_f64(),
+        git_sha: bench_git_sha(),
+        scorer: SCORER_VERSION,
+        host: host_info(),
+        corpus_manifest_sha256: None,
+        aggregates: serde_json::json!({
+            "sizes": rows,
+            "reps_per_size": reps,
+            "pipeline": "nyx-extract DOM (scraper)",
+            "streaming_comparison": "omitted (DOM-only profile; see limitations)",
+            "metric": "VmHWM peak RSS KiB (Linux); unavailable elsewhere",
+        }),
+        failure_taxonomy: taxonomy_counts(&pages),
+        gates: vec![Gate {
+            criterion: "s5-memory-profile".to_string(),
+            suite: "extract-memory".to_string(),
+            threshold: "peak RSS measured per size class (warning tier; numeric NFR-5 bound derived in Spike S5)".to_string(),
+            observed: format!(
+                "{}",
+                rows.iter()
+                    .filter_map(|r| r.get("median_peak_rss_mib").and_then(|v| v.as_f64()))
+                    .map(|m| format!("{m:.1}MiB"))
+                    .collect::<Vec<_>>()
+                    .join("/")
+            ),
+            tier: "warning".to_string(),
+            verdict: verdict.to_string(),
+        }],
+        fairness_notes: vec![
+            "Child-process-per-size/rep: each measurement is a fresh allocator and process, so peaks are not contaminated by prior documents in the same process.".to_string(),
+            "Documents are generated deterministically in-process (repeated article blocks, ASCII) at exactly the target byte sizes.".to_string(),
+            "DOM-only profile: the scraper DOM pipeline is measured as-is; no streaming (lol_html) baseline is included in this suite.".to_string(),
+        ],
+        limitations: vec![
+            "VmHWM is Linux-only; on macOS/Windows the metric is reported unavailable (verdict warn), never fabricated.".to_string(),
+            "Peak RSS includes the harness binary's baseline footprint; per-page incremental cost is derived as (peak − 128KiB-class peak) in the Spike S5 analysis, not gated here.".to_string(),
+        ],
+    };
+    write_run(&p.out, &record, &pages)?;
+    Ok(0)
+}

@@ -417,3 +417,53 @@ jobs:
           path: bench/results/
           retention-days: 30
           if-no-files-found: warn
+
+  extract-memory-nightly:
+    name: extract-memory (Spike S5 profile, warning tier)
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '17 3 * * *') ||
+      (github.event_name == 'workflow_dispatch' && inputs.profile == 'nightly')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: bench-extract-memory-nightly
+      cancel-in-progress: false
+    env:
+      NYX_GIT_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build nyx-bench (release)
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo build --release --locked -p nyx-bench
+          else
+            echo "::warning::Cargo.lock not committed yet - resolving fresh."
+            cargo build --release -p nyx-bench
+          fi
+
+      - name: Extract-memory profile (DOM pipeline peak RSS per size class)
+        shell: bash
+        run: |
+          ./target/release/nyx-bench extract-memory \
+            --reps 3 \
+            --out bench/results/extract-memory
+
+      - name: Publish methodology to the run summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f bench/results/extract-memory/methodology.md ]; then
+            cat bench/results/extract-memory/methodology.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "nyx-bench extract-memory produced no methodology.md (see job log)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nyxbench-extract-memory-${{ github.run_id }}
+          path: bench/results/extract-memory/
+          retention-days: 30
+          if-no-files-found: warn

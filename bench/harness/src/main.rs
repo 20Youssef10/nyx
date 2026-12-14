@@ -140,6 +140,24 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Peak-RSS profile of the DOM extraction pipeline per page-size
+    /// class (Spike S5; child-process-per-size, median of reps).
+    ExtractMemory {
+        /// Repetitions per size class (default 3, median).
+        #[arg(long, default_value_t = 3)]
+        reps: usize,
+        /// Run output directory.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Internal worker for `extract-memory` (hidden): extract one
+    /// generated document of `--size-bytes` and report peak RSS.
+    #[command(name = "extract-memory-worker", hide = true)]
+    ExtractMemoryWorker {
+        /// Target document size in bytes.
+        #[arg(long = "size-bytes")]
+        size_bytes: usize,
+    },
     /// CLI scrape smoke against a running fixture server.
     ScrapeSmoke {
         /// Fixture server base URL (e.g. http://127.0.0.1:PORT).
@@ -251,6 +269,12 @@ async fn main() -> ExitCode {
                 out,
             })
             .await
+        }
+        Cmd::ExtractMemory { reps, out } => nyx_bench::bench_suites::run_extract_memory(
+            &nyx_bench::bench_suites::ExtractMemoryParams { reps, out },
+        ),
+        Cmd::ExtractMemoryWorker { size_bytes } => {
+            nyx_bench::bench_suites::run_extract_memory_worker(size_bytes)
         }
         Cmd::Compete {
             competitor_jsonl,
