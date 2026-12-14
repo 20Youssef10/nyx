@@ -368,9 +368,14 @@ async fn process_claim(
                 if appended {
                     shared.dataset_items.fetch_add(1, Ordering::SeqCst);
                 }
-                if claim.depth < cfg.max_depth as i64
-                    && shared.done_total.load(Ordering::SeqCst) < cfg.max_pages
-                {
+                // Enqueue is gated by depth/scope only — NOT by the
+                // done gate. Gating enqueue on done<max_pages starves
+                // the frontier at the boundary (the last completed
+                // pages' links never enqueue, so a later resume with a
+                // higher max_pages has nothing to claim: observed in
+                // parallel_resume on the msrv runner). The done gate
+                // limits *fetching* (claim loop), not bookkeeping.
+                if claim.depth < cfg.max_depth as i64 {
                     let new_urls: Vec<String> = extraction
                         .links
                         .iter()
