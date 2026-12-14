@@ -11,10 +11,10 @@
 
 ## Entry spikes (hard gates)
 
-| Spike | Plan | Exit evidence required |
-|---|---|---|
-| S1 Storage/execution | [`spike-s1-plan.md`](spike-s1-plan.md) | `serve`+stdio+CLI on one DB under `kill -9`: zero double-fired schedules, zero duplicate dataset items, bounded `SQLITE_BUSY` |
-| S3 CDP capability/profile | [`spike-s3-inventory.md`](spike-s3-inventory.md) | Capability inventory executed against a real pinned Chromium in CI; profile mechanism decided; live-view screencast ack flow proven |
+| Spike | Plan | Exit evidence required | Status (14 Dec 2026) |
+|---|---|---|---|
+| S1 Storage/execution | [`spike-s1-plan.md`](spike-s1-plan.md) | `serve`+stdio+CLI on one DB under `kill -9`: zero double-fired schedules, zero duplicate dataset items, bounded `SQLITE_BUSY` | Implemented. Exit criteria proven for double-fire, bounded `SQLITE_BUSY` and fencing; the kill-9 criterion is partially proven per the QA structural caveat (see [`reviews/qa-s1-review.md`](reviews/qa-s1-review.md)) — the `(job_id, url_key)` primary key makes duplicates structurally impossible, so the test proves no loss, lease reclaim and cross-process commit visibility rather than resume behaviour alone. Evidence recorded in `spike-s1-plan.md`. |
+| S3 CDP capability/profile | [`spike-s3-inventory.md`](spike-s3-inventory.md) | Capability inventory executed against a real pinned Chromium in CI; profile mechanism decided; live-view screencast ack flow proven | Adapter skeleton landed in `nyx-render`, capability-off pending the filtering proxy. Inventory execution against a real Chromium still pending. |
 
 S4 (render settle thresholds) and S5 (memory profile → NFR-5 target) run
 *inside* Phase 1 per roadmap exit criteria 5.
@@ -56,3 +56,24 @@ S4 (render settle thresholds) and S5 (memory profile → NFR-5 target) run
 
 - 13 Dec 2026: Phase 1 opened on Phase 0 exit (commit `58cb08f` + naming
   decisions + ADR stamps). S1/S3 spike plans written; no engine code yet.
+- 14 Dec 2026: Phase 1 implementation batches landed by the backend lead:
+  S1 store spike (`nyx-store`) plus QA P0 closers (multi-Store races,
+  stale-token fencing, idempotency isolation after watermark reset and
+  mid-retry busy recovery — see `docs/phase1/reviews/qa-s1-review.md` and
+  the evidence recorded in `spike-s1-plan.md`); `nyx-fetch` security
+  M1–M11 overhaul (grant-scoped private hosts, complete deny list,
+  peer-verified pinned-IP connect, single deadline, RFC 9309 robots);
+  `nyx-render` Chromium/CDP adapter skeleton kept capability-off pending
+  the render-path filtering proxy (M1); `nyx-extract` v0; `nyx-crawl`
+  core (frontier, canonicalisation, dedup, strategies, resume); and CLI
+  `scrape` wiring on the real engine (per-host private grants, robots
+  override flags, trust banner, error/exit mapping). Phase 1 exit is
+  **not** declared.
+- 14 Dec 2026: Dependency upgrade — sqlx 0.8.6 → 0.9.1 and MSRV floor
+  raised to 1.94 (RUSTSEC-2026-0459 cleared; `libsqlite3-sys` 0.40.0;
+  `msrv` CI job added).
+- 14 Dec 2026: Final green runs at `c25ece3` — Rust
+  [49199873694](https://github.com/20Youssef10/nyx/actions/runs/49199873694)
+  (including the `msrv` job) and Security
+  [49199873632](https://github.com/20Youssef10/nyx/actions/runs/49199873632),
+  both green.
