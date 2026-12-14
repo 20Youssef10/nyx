@@ -997,13 +997,7 @@ mod tests {
             for stream in evil_listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 evil_thread.fetch_add(1, Ordering::SeqCst);
-                std::thread::spawn(move || {
-                    respond(
-                        stream,
-                        "postMessage('from-worker')",
-                        "application/javascript",
-                    )
-                });
+                std::thread::spawn(move || respond(stream, "EVIL-DATA", "text/plain"));
             }
         });
         let evil_base = format!("http://127.0.0.2:{evil_port}/");
@@ -1016,19 +1010,46 @@ mod tests {
              <h1>NyxS3Fixture</h1>\
              <img src=\"{evil_base}evil.png\">\
              <script src=\"{evil_base}evil.js\"></script>\
-             <script>window.__nyxWorker='pending'; try {{ const w=new Worker('{evil_base}w.js'); \
-             w.onmessage=()=>window.__nyxWorker='loaded'; w.onerror=()=>window.__nyxWorker='error'; }} \
+             <script>window.__nyxWorker='pending'; try {{ const w=new Worker('/w.js'); \
+             w.onmessage=(e)=>window.__nyxWorker=e.data; w.onerror=()=>window.__nyxWorker='error'; w.postMessage('go'); }} \
              catch(e) {{ window.__nyxWorker='error'; }} \
              window.__nyxWs='pending'; try {{ const s=new WebSocket('ws://127.0.0.2:{evil_port}/ws'); \
              s.onopen=()=>window.__nyxWs='open'; s.onerror=()=>window.__nyxWs='error'; }} \
              catch(e) {{ window.__nyxWs='error'; }}</script>\
              </body></html>"
         );
+        // Same-origin worker script: the worker *egress* fetch to the
+        // denied host is what the proxy must block (a cross-origin
+        // Worker() URL would be SOP-refused before any network policy
+        // applies — observed in spike run 49275761872).
+        let worker_js = format!(
+            "self.onmessage = async () => {{ try {{ const r = await fetch('{evil_base}data'); \
+             self.postMessage(r.ok ? 'ok' : 'http-' + r.status); }} \
+             catch (e) {{ self.postMessage('fetch-error'); }} }};"
+        );
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let Ok(stream) = stream else { continue };
+                let Ok(mut stream) = stream else { continue };
                 let body = body.clone();
-                std::thread::spawn(move || respond(stream, &body, "text/html"));
+                let worker_js = worker_js.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    let (text, ctype) = if path.starts_with("/w.js") {
+                        (worker_js.as_str(), "application/javascript")
+                    } else {
+                        (body.as_str(), "text/html")
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        text.len(),
+                        text
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                });
             }
         });
         (
@@ -1109,7 +1130,7 @@ mod tests {
             || async {
                 let state = eval_string(&control_page, "window.__nyxWorker").await;
                 match state.as_deref() {
-                    Some("loaded") | Some("error") => state,
+                    Some("ok") | Some("fetch-error") | Some("error") => state,
                     _ => None,
                 }
             },
@@ -1118,8 +1139,8 @@ mod tests {
         .await;
         assert_eq!(
             worker_state.as_deref(),
-            Some("loaded"),
-            "positive control worker should load when granted (hits so far: {})",
+            Some("ok"),
+            "positive control worker fetch should succeed when granted (hits so far: {})",
             evil_hits.load(Ordering::SeqCst)
         );
         assert!(
@@ -1165,6 +1186,14 @@ mod tests {
         assert!(
             settled.is_some(),
             "worker/ws probes never settled (expected denied errors)"
+        );
+        // The same-origin worker script itself loaded (it ran and
+        // reported), but its fetch to the denied host was blocked at
+        // the proxy — attribution: script load ≠ egress success.
+        let (worker_outcome, _ws_outcome) = settled.clone().unwrap();
+        assert_eq!(
+            worker_outcome, "fetch-error",
+            "denied worker fetch should fail at the proxy, got {worker_outcome}"
         );
         assert_eq!(
             evil_hits.load(Ordering::SeqCst),
