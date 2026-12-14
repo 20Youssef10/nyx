@@ -16,9 +16,15 @@ the nightly NyxBench gates (markdown fidelity, throughput floors).
 
 - Harness crate `harness/` (`nyx-bench`, workspace member): manifest +
   rights-ledger validation, fidelity scorer v1, failure taxonomy,
-  `fidelity` (embedded replay vs goldens + committed baseline gate) and
-  `scrape-smoke` (CLI subprocess) suites. Throughput/100k/soak/competitor
-  suites are later slices (bench-v0-plan §4.4) and are absent on purpose.
+  `fidelity` (embedded replay vs goldens + committed baseline gate),
+  `scrape-smoke` (CLI subprocess), `crawl100k` (real `nyx crawl`
+  subprocess over the generated fixture, optional kill-at SIGKILL +
+  identical restart, set-hash vs `fixture100k.expected.json`),
+  `throughput` (in-process driver, duration window, median of reps;
+  warning-tier probe by default, `--exit-mode` blocking),
+  `soak` (repeated crawl-lite, RSS slope verdict, `samples.jsonl`;
+  dispatch-only) and `compete` (paired Nyx-vs-competitor scoring over
+  a competitor JSONL). Suites 3–6 landed in Batch C1 (14 Dec 2026).
 - Corpus: `corpora/manifest.json` — **16 pages: 14 scored** (static-article
   ×3, docs ×3, listing-template ×3, product-jsonld ×2, pagination ×3)
   **+ 2 render-required** (the Phase 0 JS apps). Goldens in
@@ -33,16 +39,40 @@ the nightly NyxBench gates (markdown fidelity, throughput floors).
   SplitMix64 pages, redirect chain/loop, auth wall, hostile routes,
   robots modes). Usage:
   `python3 bench/fixture-server/server.py [--robots-mode MODE]`.
-- Nightly: `.github/workflows/bench.yml` (03:17 UTC + dispatch) runs
-  fidelity-replay (blocking vs baseline) and scrape-smoke (blocking
-  taxonomy); artefacts retained 30 days, methodology appended to the
-  step summary. PR CI compiles/tests the harness via the workspace.
+- Nightly/weekly: `.github/workflows/bench.yml` — nightly 03:17 UTC
+  runs fidelity-replay (blocking), scrape-smoke (blocking) and
+  throughput-nightly (60s probe + 30s warmup, warning tier);
+  Sun 06:17 UTC runs crawl100k-weekly (real 100000 pages, kill-at
+  50000, 120-minute job timeout); Sun 07:17 UTC + dispatch runs the
+  competitor job (pinned Crawl4AI 0.9.6). Artefacts retained 30 days,
+  methodology appended to the step summary, per-job non-cancelling
+  concurrency. PR CI compiles/tests the harness via the workspace.
+  Heavy exit-evidence runs are Batch C2 (after review), not C1.
+- Generated corpus (Batch C1): ONE shared model implementation in
+  `fixture-server/genmodel.py` (SplitMix64, seed 20261214) imported by
+  both the server `/gen/<host>/<n>` routes (`--pages/--hosts` shape,
+  default 100000/20) and `fixture-server/generate_fixture.py`, which
+  emits hashes only — `corpora/fixture100k.expected.json`
+  (`url_set_sha256` bb00d6e0…, `content_root_hash` 01862527…).
+  Reachability: seeds `(h,0)` + per-host `i→i+1` chain reaches every
+  page by induction; deterministic cross-host jumps are shortcuts.
+- Competitor runner: `competitors/crawl4ai_run.py` +
+  `competitors/requirements.txt` (exact pin `crawl4ai==0.9.6`, probed
+  PyPI 2026-12-14; header docstring carries install/run instructions
+  incl. the one-time `crawl4ai-setup` browser install).
+- Platform cells (`.github/workflows/rust.yml` `test-platform`,
+  weekly/dispatch): linux-x86_64, linux-arm64 (`ubuntu-24.04-arm`),
+  macos-arm64 (`macos-latest`), macos-x86_64 (`macos-15-intel` — a
+  real executed Intel leg; GitHub still offers Intel macOS runners
+  per its hosted-runner reference, fetched 2026-12-14) and
+  windows-x86_64, each with an executed scrape-smoke and
+  checkout→scrape timing in the job summary. `wsl2-smoke` is a
+  dispatch-only probe that fails loudly (`WSL2-DISTRO-ABSENT`) when
+  no distro exists on the runner.
 
-**Not yet delivered (declared, plan §4.4 later slices):** the
-`server-ceiling` suite (≥120 pps preflight, §3.3 step 6) and the 100k
-generator (`corpora/generate_fixture.py` + `fixture100k.expected.json`)
-do not exist yet — the `/gen/<host>/<n>` serving routes are in place,
-but reachable-set hash validation lands with the crawl suites.
-Throughput, crawl-100k/kill-9, soak and competitor suites are likewise
-absent until their slices land; the nightly above is exactly
-fidelity-replay + scrape-smoke and nothing more.
+**Still deferred (declared):** the `server-ceiling` preflight suite
+(≥120 pps fixture-ceiling probe, plan §3.3 step 6) is not implemented
+— the throughput suite records this as a limitation. Soak has no
+schedule yet (dispatch-only; the C2 exit workflow owns it). The
+heavy evidence runs themselves (100k weekly result, 3×600s exit
+throughput, 1h soak, competitor pairing at exit scale) are C2.

@@ -1,10 +1,10 @@
 //! `nyx-bench` library: NyxBench v0 harness (bench/harness).
 //!
-//! Slice 1 scope (bench-v0-plan §4.1 + Batch 2 brief): corpus
-//! manifest/rights-ledger validation, fidelity scorer v1, failure
-//! taxonomy, results/methodology writers, and the `fidelity-replay` +
-//! `scrape-smoke` suites. Throughput/crawl/soak/competitor suites are
-//! later slices (§4.4 of the plan) and deliberately absent.
+//! Scope: corpus manifest/rights-ledger validation, fidelity scorer
+//! v1, failure taxonomy, results/methodology writers, and the suites
+//! `fidelity-replay`, `scrape-smoke`, `crawl100k`, `throughput`,
+//! `soak`, `compete` (bench-v0-plan §3–§4; the last four landed in
+//! Batch C1, 14 Dec 2026 — see `bench_suites`).
 
 pub mod bench_suites;
 pub mod manifest;

@@ -175,3 +175,36 @@ S4 (render settle thresholds) and S5 (memory profile → NFR-5 target) run
   2–3 (throughput/100k at scale) remain ahead — this lands the
   concurrency those suites need, not the measurements. Exit is
   **not** declared.
+- 14 Dec 2026: **Batch C1** — bench completion suites + platform cells
+  (code and workflows only; heavy exit-evidence runs are C2 after
+  review). Deterministic 100k fixture: ONE shared Python model
+  (`bench/fixture-server/genmodel.py`, SplitMix64 seed 20261214)
+  imported by both server `/gen` routes and
+  `bench/fixture-server/generate_fixture.py` (hashes only;
+  `fixture100k.expected.json`: `url_set_sha256` bb00d6e0…,
+  `content_root_hash` 01862527…; per-host chain from `(h,0)` seeds
+  reaches every page, cross-host jumps are shortcuts). Suites:
+  `crawl100k` (real CLI subprocess, stable `--job-id`, SIGKILL-at-count
+  + identical restart, set-hash/integrity assertions over new store
+  read-backs), `throughput` (in-process, driver-deadline window,
+  median-of-reps, warning probe / blocking `--exit-mode`),
+  `soak` (crawl-lite loop, 10s RSS samples, published leak constants,
+  warning tier until S5), `compete` (shared-scorer pairing vs pinned
+  Crawl4AI 0.9.6 runner, PyPI-probed 2026-12-14). Workflows:
+  `bench.yml` adds throughput-nightly, crawl100k-weekly (Sun 06:17,
+  real 100k, kill-at 50000, 120m) and competitor (Sun 07:17 +
+  dispatch) with per-job non-cancelling concurrency; `rust.yml`
+  test-platform gains labelled linux-arm64/macos-arm64/macos-x86_64
+  (`macos-15-intel`, real exec leg) cells with executed scrape-smoke
+  and checkout→scrape timing, plus a dispatch-only `wsl2-smoke`
+  probe that fails loudly when no distro exists. Supporting plumbing:
+  driver cooperative deadline, CLI crawl `--job-id`/grants/
+  `--politeness-delay-secs`, server `--pages/--hosts`. One small
+  nightly-path dispatch proved the wiring (bench
+  [49342182817](https://github.com/20Youssef10/nyx/actions/runs/49342182817)
+  success; throughput probe 115.01 pps over a 5s window, warning tier
+  — a wiring proof, **not** criterion-2 exit evidence). Rust
+  [49341546626](https://github.com/20Youssef10/nyx/actions/runs/49341546626)
+  green at the workflow commit. Remaining for C2: weekly 100k result,
+  3×600s exit throughput, 1h soak, competitor exit pairing, platform
+  cell results. Phase 1 exit is **not** declared.
