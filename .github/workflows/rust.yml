@@ -278,7 +278,7 @@ jobs:
         shell: pwsh
         run: |
           wsl --status
-          $distros = @(wsl --list --quiet | Where-Object { $_ -ne "" })
+          $distros = @(wsl --list --quiet | ForEach-Object { "$($_.Replace([char]0, '').Trim())" } | Where-Object { $_ -ne "" })
           Write-Host "distros: $distros"
           if ($distros.Count -eq 0) {
             if ($env:INSTALL_DISTRO -ne 'true') {
@@ -289,7 +289,7 @@ jobs:
             wsl --install -d Ubuntu-24.04 --no-launch
             $installCode = $LASTEXITCODE
             Write-Host "wsl --install exit code: $installCode"
-            $distros = @(wsl --list --quiet | Where-Object { $_ -ne "" })
+            $distros = @(wsl --list --quiet | ForEach-Object { "$($_.Replace([char]0, '').Trim())" } | Where-Object { $_ -ne "" })
             Write-Host "distros after install attempt: $distros"
             if ($distros.Count -eq 0) {
               Write-Host "::error::WSL2-INSTALL-FAILED: still no distro after install attempt (exit $installCode)"
@@ -347,7 +347,8 @@ jobs:
           [IO.File]::WriteAllText("$env:GITHUB_WORKSPACE\wsl-smoke.sh", $script)
           $userArgs = @()
           if ($env:WSL_AS_ROOT -eq 'true') { $userArgs = @('-u', 'root') }
-          $mnt = (wsl -d $env:WSL_DISTRO @userArgs -- wslpath -a "$env:GITHUB_WORKSPACE").Trim()
+          $mntRaw = wsl -d $env:WSL_DISTRO @userArgs -- wslpath -a "$env:GITHUB_WORKSPACE"
+          $mnt = "$mntRaw".Replace([char]0, '').Trim()
           Write-Host "distro workspace path: $mnt"
           wsl -d $env:WSL_DISTRO @userArgs -- bash -lc "tr -d '\r' < $mnt/wsl-smoke.sh | bash -s -- '$env:GITHUB_WORKSPACE'"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
