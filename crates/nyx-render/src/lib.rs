@@ -724,13 +724,16 @@ impl ChromiumCdpRuntime {
             // UDP-egress effectiveness remains a documented residual
             // (no counting-UDP probe yet — see spike inventory).
             "force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
-            format!(
-                "user-data-dir={}",
-                std::env::temp_dir()
-                    .join(format!("nyx-chromium-{}-{proxy_port}", std::process::id()))
-                    .display()
-            ),
         ]);
+        // Dedicated builder field (not an arg): chromiumoxide appends
+        // its own --user-data-dir later in the command line, which
+        // would override an --user-data-dir switch passed via args.
+        builder = builder.user_data_dir(
+            std::env::temp_dir()
+                .join(format!("nyx-chromium-{}-{proxy_port}", std::process::id()))
+                .display()
+                .to_string(),
+        );
         let config = match builder.build() {
             Ok(config) => config,
             Err(e) => {
@@ -1300,6 +1303,10 @@ mod tests {
             vec![
                 rgrant("http", "127.0.0.1", Some(good_port), "s3 fixture page"),
                 rgrant("http", "127.0.0.2", Some(evil_port), "s3 positive control"),
+                // WebSocket handshakes traverse the proxy as CONNECT
+                // (scheme https) even for ws:// — grant that too or
+                // the WS leg is denied before reaching the server.
+                rgrant("https", "127.0.0.2", Some(evil_port), "s3 ws control"),
             ],
             control_audit,
         )
