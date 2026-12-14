@@ -117,6 +117,813 @@ pub fn extract_markdown(html: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Structured extraction ladder v0 (extraction-spec §3)
+// ---------------------------------------------------------------------------
+//
+// Schema convention (the spec leaves the selector binding open; this is
+// the v0 convention, chosen simplest-spec-consistent and documented
+// here): the schema is plain JSON Schema (draft 2020-12) per api-spec
+// §3.2. Per-field strategy bindings ride on extension keys inside each
+// property subschema:
+//
+//   "x-css":    "<css selector>"        (css strategy; auto step 1)
+//   "x-xpath":  "<xpath expression>"    (xpath strategy)
+//   "x-jsonld": "<json-ld key>"         (jsonld projection key;
+//                                        default: the field name itself)
+//   "x-jsonld-type": "<@type>"          (optional top-level schema key:
+//                                        prefer JSON-LD objects of this type)
+//
+// Semantics: scalar fields take the first match; `type: "array"` fields
+// collect every match (items coerced per the `items` subschema).
+// Missing stays missing (§3.3 anti-hallucination): absent fields are
+// absent from the record (never null-invented, never defaulted), and
+// validation lists missing `required` fields. Coercion follows §3.3:
+// string→number when numeric, string→boolean for true/false; other
+// type mismatches are validation failures, not guesses. Confidences
+// (spec §3.2 + api-spec §3.2 example): css 1.0 (explicit selector hit),
+// xpath 0.9 (explicit locator, smaller grammar), jsonld 0.98 (typed
+// source content). v0 emits at most one candidate record per page.
+
+/// Provenance of one extracted record (mirrors `nyx-iface::Provenance`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordProvenance {
+    /// Strategy that produced the record (`"css"`, `"xpath"`, `"jsonld"`).
+    pub strategy: String,
+    /// Selector/locator that matched (first matched field's, for
+    /// css/xpath; the ld+json script selector for jsonld).
+    pub selector: Option<String>,
+    /// Confidence in `[0, 1]`.
+    pub confidence: f64,
+}
+
+/// One candidate record from a ladder strategy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Record {
+    /// Extracted field values (absent fields are simply missing).
+    pub data: serde_json::Value,
+    /// How the record was produced.
+    pub provenance: RecordProvenance,
+    /// `"ok"`, `"coerced"`, or a `"failed: …"` diagnostic (§3.3).
+    pub validation: String,
+}
+
+/// Outcome of [`extract_record`]: candidate records (0 or 1 in v0)
+/// plus the overall validation summary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtractRecordOutcome {
+    /// Candidate records (ladder winner first; empty when none matched).
+    pub records: Vec<Record>,
+    /// Overall validation (`"ok" | "coerced" | "failed: ..."`).
+    pub validation: String,
+}
+
+fn schema_fields(schema: &serde_json::Value) -> Vec<(String, serde_json::Value)> {
+    match schema.get("properties").and_then(|p| p.as_object()) {
+        Some(props) => props.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        None => Vec::new(),
+    }
+}
+
+fn required_fields(schema: &serde_json::Value) -> std::collections::HashSet<String> {
+    schema
+        .get("required")
+        .and_then(|r| r.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn collapse_ws_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn node_text(node: NodeRef<Node>) -> String {
+    collapse_ws_text(&node.text().collect::<String>())
+}
+
+/// Coerce extracted text to the schema-declared type (§3.3 coercion).
+/// Returns (value, coerced, failed).
+fn coerce_text(text: &str, prop: &serde_json::Value) -> (serde_json::Value, bool, bool) {
+    let trimmed = text.trim();
+    match prop.get("type").and_then(|t| t.as_str()) {
+        Some("number") => {
+            let cleaned: String = trimmed
+                .trim_start_matches(['£', '$', '€'])
+                .trim()
+                .chars()
+                .filter(|c| *c != ',')
+                .collect();
+            match cleaned.parse::<f64>() {
+                Ok(n) if n.is_finite() => (serde_json::json!(n), true, false),
+                _ => (serde_json::Value::Null, false, true),
+            }
+        }
+        Some("integer") => {
+            let cleaned: String = trimmed
+                .trim_start_matches(['£', '$', '€'])
+                .trim()
+                .chars()
+                .filter(|c| *c != ',')
+                .collect();
+            if let Ok(i) = cleaned.parse::<i64>() {
+                (serde_json::json!(i), true, false)
+            } else if let Ok(f) = cleaned.parse::<f64>() {
+                if f.fract() == 0.0 && f.is_finite() {
+                    (serde_json::json!(f as i64), true, false)
+                } else {
+                    (serde_json::Value::Null, false, true)
+                }
+            } else {
+                (serde_json::Value::Null, false, true)
+            }
+        }
+        Some("boolean") => match trimmed.to_lowercase().as_str() {
+            "true" => (serde_json::json!(true), true, false),
+            "false" => (serde_json::json!(false), true, false),
+            _ => (serde_json::Value::Null, false, true),
+        },
+        _ => (serde_json::Value::String(trimmed.to_string()), false, false),
+    }
+}
+
+/// Coerce an already-typed JSON value (JSON-LD) to the schema type.
+fn coerce_value(
+    value: serde_json::Value,
+    prop: &serde_json::Value,
+) -> (serde_json::Value, bool, bool) {
+    let want = prop.get("type").and_then(|t| t.as_str());
+    let ok = match (want, &value) {
+        (Some("string"), serde_json::Value::String(_))
+        | (Some("number"), serde_json::Value::Number(_))
+        | (Some("integer"), serde_json::Value::Number(_))
+        | (Some("boolean"), serde_json::Value::Bool(_))
+        | (Some("array"), serde_json::Value::Array(_))
+        | (Some("object"), serde_json::Value::Object(_))
+        | (None, _) => return (value, false, false),
+        (Some("number"), serde_json::Value::String(s)) => {
+            let (v, coerced, failed) = coerce_text(s, prop);
+            return (v, coerced, failed);
+        }
+        (Some("integer"), serde_json::Value::String(s)) => {
+            let (v, coerced, failed) = coerce_text(s, prop);
+            return (v, coerced, failed);
+        }
+        (Some("boolean"), serde_json::Value::String(s)) => {
+            let (v, coerced, failed) = coerce_text(s, prop);
+            return (v, coerced, failed);
+        }
+        _ => false,
+    };
+    if ok {
+        (value, false, false)
+    } else {
+        (serde_json::Value::Null, false, true)
+    }
+}
+
+fn validate_candidate(
+    data: &serde_json::Map<String, serde_json::Value>,
+    required: &std::collections::HashSet<String>,
+    failures: &[String],
+    coerced_any: bool,
+) -> String {
+    let missing: Vec<String> = required
+        .iter()
+        .filter(|f| !data.contains_key(f.as_str()))
+        .cloned()
+        .collect();
+    let mut problems: Vec<String> = Vec::new();
+    if !missing.is_empty() {
+        let mut sorted = missing;
+        sorted.sort();
+        problems.push(format!("missing required fields: {}", sorted.join(", ")));
+    }
+    problems.extend(failures.iter().cloned());
+    if !problems.is_empty() {
+        format!("failed: {}", problems.join("; "))
+    } else if coerced_any {
+        "coerced".to_string()
+    } else {
+        "ok".to_string()
+    }
+}
+
+fn record_from_data(
+    strategy: &str,
+    confidence: f64,
+    selector: Option<String>,
+    data: serde_json::Map<String, serde_json::Value>,
+    required: &std::collections::HashSet<String>,
+    failures: Vec<String>,
+    coerced_any: bool,
+) -> Record {
+    let validation = validate_candidate(&data, required, &failures, coerced_any);
+    Record {
+        data: serde_json::Value::Object(data),
+        provenance: RecordProvenance {
+            strategy: strategy.to_string(),
+            selector,
+            confidence,
+        },
+        validation,
+    }
+}
+
+fn satisfied_required(record: &Record, required: &std::collections::HashSet<String>) -> usize {
+    record
+        .data
+        .as_object()
+        .map(|obj| {
+            required
+                .iter()
+                .filter(|f| obj.contains_key(f.as_str()))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// CSS strategy: per-field `x-css` selectors (first match for scalars,
+/// all matches for `type: "array"`).
+fn extract_css(
+    document: &Html,
+    fields: &[(String, serde_json::Value)],
+    required: &std::collections::HashSet<String>,
+) -> Option<Record> {
+    let mut data = serde_json::Map::new();
+    let mut failures: Vec<String> = Vec::new();
+    let mut coerced_any = false;
+    let mut first_selector: Option<String> = None;
+    let mut any_selector = false;
+    for (name, prop) in fields {
+        let Some(selector_str) = prop.get("x-css").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        any_selector = true;
+        let Ok(selector) = Selector::parse(selector_str) else {
+            failures.push(format!("{name}: invalid css selector {selector_str:?}"));
+            continue;
+        };
+        let matches: Vec<String> = document
+            .select(&selector)
+            .map(|el| collapse_ws_text(&el.text().collect::<String>()))
+            .collect();
+        if matches.is_empty() {
+            continue;
+        }
+        if first_selector.is_none() {
+            first_selector = Some(selector_str.to_string());
+        }
+        if prop.get("type").and_then(|t| t.as_str()) == Some("array") {
+            let item_schema = prop
+                .get("items")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({"type": "string"}));
+            let mut items = Vec::new();
+            for text in &matches {
+                let (value, coerced, failed) = coerce_text(text, &item_schema);
+                coerced_any |= coerced;
+                if failed {
+                    failures.push(format!("{name}: cannot coerce {text:?} to array item type"));
+                } else {
+                    items.push(value);
+                }
+            }
+            data.insert(name.clone(), serde_json::Value::Array(items));
+        } else {
+            let (value, coerced, failed) = coerce_text(&matches[0], prop);
+            coerced_any |= coerced;
+            if failed {
+                failures.push(format!(
+                    "{name}: cannot coerce {:?} to declared type",
+                    matches[0]
+                ));
+            } else {
+                data.insert(name.clone(), value);
+            }
+        }
+    }
+    if !any_selector || data.is_empty() {
+        return None;
+    }
+    Some(record_from_data(
+        "css",
+        1.0,
+        first_selector,
+        data,
+        required,
+        failures,
+        coerced_any,
+    ))
+}
+
+// --- Minimal XPath subset -------------------------------------------------
+//
+// Supported grammar (anything else is a validation error, never a panic):
+//   expr      := ("/" step)+ | ("//" step) [("/" | "//") step]*
+//   step      := (tag | "*") [predicate]
+//   predicate := "[" "@" attr "=" quoted-value "]"   (single or double quotes)
+// Leading "/" is absolute from the document root element; a leading
+// "//" searches descendant-or-self from the root. Mid-expression "/"
+// is the child axis, "//" the descendant axis (excluding the context
+// node itself, per XPath semantics).
+
+struct XStep {
+    descendant: bool,
+    tag: String,
+    attr_predicate: Option<(String, String)>,
+}
+
+fn parse_xpath(expr: &str) -> Result<Vec<XStep>, String> {
+    let expr = expr.trim();
+    if expr.is_empty() || !expr.starts_with('/') {
+        return Err(format!(
+            "unsupported xpath (must start with / or //): {expr}"
+        ));
+    }
+    let mut steps = Vec::new();
+    let mut rest = expr;
+    let mut descendant = false;
+    // Tokenise by axis separators at bracket depth 0.
+    let mut tokens: Vec<(bool, &str)> = Vec::new();
+    loop {
+        if let Some(stripped) = rest.strip_prefix("//") {
+            descendant = true;
+            rest = stripped;
+        } else if let Some(stripped) = rest.strip_prefix('/') {
+            descendant = false;
+            rest = stripped;
+        } else if !steps.is_empty() && !tokens.is_empty() || !rest.is_empty() && !tokens.is_empty()
+        {
+            break;
+        }
+        if rest.is_empty() {
+            return Err(format!("unsupported xpath (trailing separator): {expr}"));
+        }
+        // Step text runs to the next '/' outside brackets/quotes.
+        let mut depth = 0i32;
+        let mut in_quote: Option<char> = None;
+        let mut end = rest.len();
+        for (i, ch) in rest.char_indices() {
+            match in_quote {
+                Some(q) => {
+                    if ch == q {
+                        in_quote = None;
+                    }
+                }
+                None => match ch {
+                    '\'' | '"' => in_quote = Some(ch),
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    '/' if depth == 0 => {
+                        end = i;
+                        break;
+                    }
+                    _ => {}
+                },
+            }
+        }
+        tokens.push((descendant, &rest[..end]));
+        rest = &rest[end..];
+        if rest.is_empty() {
+            break;
+        }
+    }
+    if tokens.is_empty() {
+        return Err(format!("unsupported xpath: {expr}"));
+    }
+    for (descendant, token) in tokens {
+        let (tag_part, predicate) = match token.split_once('[') {
+            Some((tag, rest)) => {
+                let inner = rest
+                    .strip_suffix(']')
+                    .ok_or_else(|| format!("unsupported xpath predicate in {token:?}"))?;
+                (tag, Some(inner))
+            }
+            None => (token, None),
+        };
+        if tag_part.is_empty()
+            || tag_part.contains('(')
+            || tag_part.contains('@')
+            || !tag_part
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '*'))
+        {
+            return Err(format!("unsupported xpath step: {token:?}"));
+        }
+        let attr_predicate = match predicate {
+            None => None,
+            Some(inner) => {
+                let inner = inner.trim();
+                let Some(eq) = inner.find('=') else {
+                    return Err(format!("unsupported xpath predicate: [{inner}]"));
+                };
+                let (attr, raw_value) = (&inner[..eq], inner[eq + 1..].trim());
+                let Some(attr_name) = attr.strip_prefix('@') else {
+                    return Err(format!("unsupported xpath predicate: [{inner}]"));
+                };
+                let value = raw_value
+                    .strip_prefix('\'')
+                    .and_then(|v| v.strip_suffix('\''))
+                    .or_else(|| {
+                        raw_value
+                            .strip_prefix('"')
+                            .and_then(|v| v.strip_suffix('"'))
+                    })
+                    .ok_or_else(|| {
+                        format!("unsupported xpath predicate (quoted value required): [{inner}]")
+                    })?;
+                Some((attr_name.to_string(), value.to_string()))
+            }
+        };
+        steps.push(XStep {
+            descendant,
+            tag: tag_part.to_lowercase(),
+            attr_predicate,
+        });
+    }
+    Ok(steps)
+}
+
+fn xpath_step_matches(node: NodeRef<Node>, step: &XStep) -> bool {
+    let Node::Element(el) = node.value() else {
+        return false;
+    };
+    if step.tag != "*" && !el.name.local.eq_ignore_ascii_case(&step.tag) {
+        return false;
+    }
+    match &step.attr_predicate {
+        None => true,
+        Some((attr, value)) => el
+            .attrs
+            .iter()
+            .any(|(name, val)| name.local.eq_ignore_ascii_case(attr) && val.to_string() == *value),
+    }
+}
+
+fn eval_xpath<'a>(document: &'a Html, steps: &[XStep]) -> Vec<NodeRef<'a, Node>> {
+    let root = document
+        .select(&Selector::parse("html").expect("static selector"))
+        .next()
+        .map(|el| *el);
+    let mut current: Vec<NodeRef<Node>> = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        let mut next: Vec<NodeRef<Node>> = Vec::new();
+        if index == 0 && !step.descendant {
+            // Absolute path: first step matches the root element itself.
+            if let Some(root) = root {
+                if xpath_step_matches(root, step) {
+                    next.push(root);
+                }
+            }
+        } else if step.descendant {
+            let contexts: Vec<NodeRef<Node>> = if index == 0 {
+                match root {
+                    Some(r) => vec![r],
+                    None => Vec::new(),
+                }
+            } else {
+                current.clone()
+            };
+            for ctx in &contexts {
+                for desc in ctx.descendants() {
+                    // Mid-expression // excludes the context node itself.
+                    if index > 0 && desc.id() == ctx.id() {
+                        continue;
+                    }
+                    if xpath_step_matches(desc, step) {
+                        next.push(desc);
+                    }
+                }
+            }
+        } else {
+            for ctx in &current {
+                for child in ctx.children() {
+                    if xpath_step_matches(child, step) {
+                        next.push(child);
+                    }
+                }
+            }
+        }
+        // Deduplicate preserving order (overlapping descendant contexts).
+        let mut seen = std::collections::HashSet::new();
+        next.retain(|node| seen.insert(node.id()));
+        current = next;
+        if current.is_empty() {
+            break;
+        }
+    }
+    current
+}
+
+/// XPath strategy: per-field `x-xpath` expressions.
+fn extract_xpath(
+    document: &Html,
+    fields: &[(String, serde_json::Value)],
+    required: &std::collections::HashSet<String>,
+) -> Result<Option<Record>, String> {
+    let mut data = serde_json::Map::new();
+    let mut failures: Vec<String> = Vec::new();
+    let mut coerced_any = false;
+    let mut first_selector: Option<String> = None;
+    let mut any_selector = false;
+    for (name, prop) in fields {
+        let Some(expr) = prop.get("x-xpath").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        any_selector = true;
+        let steps = parse_xpath(expr)?;
+        let matches: Vec<String> = eval_xpath(document, &steps)
+            .iter()
+            .map(|node| node_text(*node))
+            .collect();
+        if matches.is_empty() {
+            continue;
+        }
+        if first_selector.is_none() {
+            first_selector = Some(expr.to_string());
+        }
+        if prop.get("type").and_then(|t| t.as_str()) == Some("array") {
+            let item_schema = prop
+                .get("items")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({"type": "string"}));
+            let mut items = Vec::new();
+            for text in &matches {
+                let (value, coerced, failed) = coerce_text(text, &item_schema);
+                coerced_any |= coerced;
+                if failed {
+                    failures.push(format!("{name}: cannot coerce {text:?} to array item type"));
+                } else {
+                    items.push(value);
+                }
+            }
+            data.insert(name.clone(), serde_json::Value::Array(items));
+        } else {
+            let (value, coerced, failed) = coerce_text(&matches[0], prop);
+            coerced_any |= coerced;
+            if failed {
+                failures.push(format!(
+                    "{name}: cannot coerce {:?} to declared type",
+                    matches[0]
+                ));
+            } else {
+                data.insert(name.clone(), value);
+            }
+        }
+    }
+    if !any_selector || data.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(record_from_data(
+        "xpath",
+        0.9,
+        first_selector,
+        data,
+        required,
+        failures,
+        coerced_any,
+    )))
+}
+
+/// JSON-LD strategy: `application/ld+json` blocks → schema-matched
+/// projection by field name (or `x-jsonld` override), with `@value`
+/// and price-like value-object unwrapping (§3.2).
+fn extract_jsonld(
+    document: &Html,
+    fields: &[(String, serde_json::Value)],
+    required: &std::collections::HashSet<String>,
+    schema: &serde_json::Value,
+) -> Option<Record> {
+    let selector = Selector::parse("script[type=\"application/ld+json\"]").ok()?;
+    let mut objects: Vec<serde_json::Value> = Vec::new();
+    fn collect_objects(value: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+        match value {
+            serde_json::Value::Object(_) => {
+                out.push(value.clone());
+                if let serde_json::Value::Object(map) = value {
+                    for child in map.values() {
+                        collect_objects(child, out);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect_objects(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for el in document.select(&selector) {
+        let text: String = el.text().collect();
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
+            collect_objects(&parsed, &mut objects);
+        }
+    }
+    if objects.is_empty() {
+        return None;
+    }
+    let wanted_type = schema.get("x-jsonld-type").and_then(|v| v.as_str());
+    let type_matches = |obj: &serde_json::Value| -> bool {
+        let Some(want) = wanted_type else {
+            return false;
+        };
+        match obj.get("@type") {
+            Some(serde_json::Value::String(t)) => t == want,
+            Some(serde_json::Value::Array(types)) => types.iter().any(|t| t.as_str() == Some(want)),
+            _ => false,
+        }
+    };
+    let projected = |obj: &serde_json::Value| -> (
+        serde_json::Map<String, serde_json::Value>,
+        Vec<String>,
+        bool,
+    ) {
+        let mut data = serde_json::Map::new();
+        let mut failures = Vec::new();
+        let mut coerced_any = false;
+        for (name, prop) in fields {
+            let key = prop
+                .get("x-jsonld")
+                .and_then(|v| v.as_str())
+                .unwrap_or(name.as_str());
+            let Some(raw) = obj.get(key) else {
+                continue;
+            };
+            let unwrapped = unwrap_jsonld_value(raw);
+            let (value, coerced, failed) = coerce_value(unwrapped, prop);
+            coerced_any |= coerced;
+            if failed {
+                failures.push(format!(
+                    "{name}: cannot coerce JSON-LD value to declared type"
+                ));
+            } else {
+                data.insert(name.clone(), value);
+            }
+        }
+        (data, failures, coerced_any)
+    };
+    // Prefer an object of the requested @type with ≥1 projected field;
+    // otherwise the first object projecting ≥1 field.
+    let mut chosen: Option<(
+        serde_json::Map<String, serde_json::Value>,
+        Vec<String>,
+        bool,
+    )> = None;
+    if wanted_type.is_some() {
+        for obj in &objects {
+            if type_matches(obj) {
+                let candidate = projected(obj);
+                if !candidate.0.is_empty() {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+        }
+    }
+    if chosen.is_none() {
+        for obj in &objects {
+            let candidate = projected(obj);
+            if !candidate.0.is_empty() {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+    }
+    let (data, failures, coerced_any) = chosen?;
+    Some(record_from_data(
+        "jsonld",
+        0.98,
+        Some("script[type=\"application/ld+json\"]".to_string()),
+        data,
+        required,
+        failures,
+        coerced_any,
+    ))
+}
+
+fn unwrap_jsonld_value(raw: &serde_json::Value) -> serde_json::Value {
+    match raw {
+        serde_json::Value::Object(map) => {
+            if let Some(v) = map.get("@value") {
+                return v.clone();
+            }
+            for key in ["price", "value", "amount"] {
+                if let Some(v) = map.get(key) {
+                    if !v.is_object() && !v.is_array() {
+                        return v.clone();
+                    }
+                }
+            }
+            raw.clone()
+        }
+        serde_json::Value::Array(items) => items
+            .first()
+            .map(unwrap_jsonld_value)
+            .unwrap_or(serde_json::Value::Null),
+        other => other.clone(),
+    }
+}
+
+/// Extract structured records from HTML by JSON Schema (extraction-spec §3).
+///
+/// `strategy` is `"css"`, `"xpath"`, `"jsonld"`, or `"auto"`
+/// (css → jsonld ladder order: first validated candidate wins,
+/// else the candidate satisfying the most required fields, ladder
+/// order breaking ties). Unsupported expressions/strategies produce
+/// a `failed:` validation outcome, never a panic. `base_url` is
+/// currently unused by the v0 ladder (values are text/coerced
+/// scalars; link-typed absolute-URI resolution lands with recipes)
+/// and kept for signature stability with the v0 pipeline.
+pub fn extract_record(
+    html: &str,
+    _base_url: Option<&str>,
+    schema: &serde_json::Value,
+    strategy: &str,
+) -> ExtractRecordOutcome {
+    let document = Html::parse_document(html);
+    let fields = schema_fields(schema);
+    let required = required_fields(schema);
+    let empty_failed = |validation: String| ExtractRecordOutcome {
+        records: Vec::new(),
+        validation,
+    };
+    match strategy {
+        "css" => match extract_css(&document, &fields, &required) {
+            Some(record) => {
+                let validation = record.validation.clone();
+                ExtractRecordOutcome {
+                    records: vec![record],
+                    validation,
+                }
+            }
+            None => empty_failed("failed: no x-css selectors matched any field".to_string()),
+        },
+        "xpath" => match extract_xpath(&document, &fields, &required) {
+            Ok(Some(record)) => {
+                let validation = record.validation.clone();
+                ExtractRecordOutcome {
+                    records: vec![record],
+                    validation,
+                }
+            }
+            Ok(None) => {
+                empty_failed("failed: no x-xpath expressions matched any field".to_string())
+            }
+            Err(e) => empty_failed(format!("failed: unsupported xpath: {e}")),
+        },
+        "jsonld" => match extract_jsonld(&document, &fields, &required, schema) {
+            Some(record) => {
+                let validation = record.validation.clone();
+                ExtractRecordOutcome {
+                    records: vec![record],
+                    validation,
+                }
+            }
+            None => {
+                empty_failed("failed: no application/ld+json object matched the schema".to_string())
+            }
+        },
+        "auto" => {
+            let mut candidates: Vec<Record> = Vec::new();
+            if let Some(record) = extract_css(&document, &fields, &required) {
+                candidates.push(record);
+            }
+            if let Some(record) = extract_jsonld(&document, &fields, &required, schema) {
+                candidates.push(record);
+            }
+            if candidates.is_empty() {
+                return empty_failed(
+                    "failed: no strategy produced a candidate (css/jsonld missed)".to_string(),
+                );
+            }
+            let winner = candidates
+                .iter()
+                .find(|r| r.validation == "ok" || r.validation == "coerced")
+                .cloned()
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .max_by_key(|r| satisfied_required(r, &required))
+                        .cloned()
+                })
+                .expect("candidates non-empty");
+            let validation = winner.validation.clone();
+            ExtractRecordOutcome {
+                records: vec![winner],
+                validation,
+            }
+        }
+        other => empty_failed(format!(
+            "failed: unsupported strategy {other:?} (v0 supports css|xpath|jsonld|auto)"
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Metadata + links
 // ---------------------------------------------------------------------------
 
@@ -699,5 +1506,149 @@ mod tests {
         );
         assert_eq!(absolutize(base, "#frag"), "#frag");
         assert_eq!(absolutize(None, "/root"), "/root");
+    }
+
+    // --- Ladder v0 ---------------------------------------------------
+
+    const RECORD_PAGE: &str = r#"<!DOCTYPE html>
+<html><head><title>Widget</title>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"Organization","name":"Acme Corp"}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"Product","name":"Fixture Widget",
+ "price":{"@type":"PriceSpecification","price":42.5},"availability":"InStock"}
+</script>
+</head><body><main>
+<div class="product"><h1>Fixture Widget</h1><span class="price">£42.50</span></div>
+<p class="desc">A fine widget.</p>
+</main></body></html>"#;
+
+    #[test]
+    fn css_strategy_extracts_and_coerces() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["title", "price"],
+            "properties": {
+                "title": {"type": "string", "x-css": "div.product h1"},
+                "price": {"type": "number", "x-css": ".price"}
+            }
+        });
+        let out = extract_record(RECORD_PAGE, None, &schema, "css");
+        assert_eq!(out.records.len(), 1);
+        let record = &out.records[0];
+        assert_eq!(record.data["title"], "Fixture Widget");
+        assert_eq!(record.data["price"], 42.5);
+        assert_eq!(record.validation, "coerced");
+        assert_eq!(record.provenance.strategy, "css");
+        assert_eq!(record.provenance.confidence, 1.0);
+        // First matched field alphabetically (price) names provenance.
+        assert_eq!(record.provenance.selector.as_deref(), Some(".price"));
+    }
+
+    #[test]
+    fn xpath_descendant_and_predicate() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["title"],
+            "properties": {
+                "title": {"type": "string", "x-xpath": "//div[@class='product']/h1"},
+                "price": {"type": "number", "x-xpath": "/html/body/main/div/span"}
+            }
+        });
+        let out = extract_record(RECORD_PAGE, None, &schema, "xpath");
+        assert_eq!(out.records.len(), 1);
+        let record = &out.records[0];
+        assert_eq!(record.data["title"], "Fixture Widget");
+        assert_eq!(record.data["price"], 42.5);
+        assert_eq!(record.provenance.strategy, "xpath");
+        assert_eq!(record.provenance.confidence, 0.9);
+    }
+
+    #[test]
+    fn jsonld_type_match_and_projection() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "x-jsonld-type": "Product",
+            "required": ["name", "price"],
+            "properties": {
+                "name": {"type": "string"},
+                "price": {"type": "number"},
+                "availability": {"type": "string"}
+            }
+        });
+        let out = extract_record(RECORD_PAGE, None, &schema, "jsonld");
+        assert_eq!(out.records.len(), 1);
+        let record = &out.records[0];
+        assert_eq!(record.data["name"], "Fixture Widget");
+        assert_eq!(record.data["price"], 42.5);
+        assert_eq!(record.data["availability"], "InStock");
+        assert_eq!(record.provenance.strategy, "jsonld");
+        assert_eq!(record.provenance.confidence, 0.98);
+        assert_eq!(
+            record.provenance.selector.as_deref(),
+            Some("script[type=\"application/ld+json\"]")
+        );
+        assert_eq!(record.validation, "ok");
+    }
+
+    #[test]
+    fn missing_required_stays_missing_and_fails_validation() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["title", "price"],
+            "properties": {
+                "title": {"type": "string", "x-css": "h1"},
+                "price": {"type": "number", "x-css": ".does-not-exist"}
+            }
+        });
+        let out = extract_record(RECORD_PAGE, None, &schema, "css");
+        assert_eq!(out.records.len(), 1);
+        let record = &out.records[0];
+        assert_eq!(record.data["title"], "Fixture Widget");
+        assert!(
+            !record.data.as_object().unwrap().contains_key("price"),
+            "missing stays missing (absent, not null/invented): {}",
+            record.data
+        );
+        assert!(
+            record.validation.starts_with("failed:") && record.validation.contains("price"),
+            "validation: {}",
+            record.validation
+        );
+    }
+
+    #[test]
+    fn auto_falls_back_css_miss_to_jsonld() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "x-jsonld-type": "Product",
+            "required": ["name"],
+            "properties": {
+                "name": {"type": "string", "x-css": ".missing-name"}
+            }
+        });
+        let out = extract_record(RECORD_PAGE, None, &schema, "auto");
+        assert_eq!(out.records.len(), 1);
+        let record = &out.records[0];
+        assert_eq!(record.provenance.strategy, "jsonld");
+        assert_eq!(record.data["name"], "Fixture Widget");
+    }
+
+    #[test]
+    fn unsupported_xpath_is_validation_error_not_panic() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "x-xpath": "//div[contains(@class,'product')]"}
+            }
+        });
+        let out = extract_record(RECORD_PAGE, None, &schema, "xpath");
+        assert!(out.records.is_empty(), "records: {:?}", out.records);
+        assert!(
+            out.validation.contains("unsupported xpath"),
+            "validation: {}",
+            out.validation
+        );
     }
 }
