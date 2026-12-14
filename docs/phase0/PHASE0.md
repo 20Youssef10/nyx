@@ -111,3 +111,14 @@ launch + contract tests per cell.
 - 13 Dec 2026: publishing names decided (`publishing-names.md`); SDK model
   generation wired + artefacts committed (`58cb08f`, gen-clean incl. SDKs,
   run 49159276378); ADRs stamped Accepted; Phase 1 opened.
+- 14 Dec 2026: sqlx 0.8.6 → 0.9.1 upgrade (`14f1744`, lock `24b56e9`;
+  assessment `docs/phase1/reviews/dependency-sqlx-audit.md`): MSRV floor
+  1.89 → 1.94 (never published under 1.89; toolchain stays 1.100.1),
+  `libsqlite3-sys` 0.30.1 → 0.40.0 clears RUSTSEC-2026-0459, explicit
+  `sqlite-bundled` + `sqlite-unlock-notify` features (no
+  deserialize/load-extension), new `msrv` CI job at toolchain 1.94,
+  Dockerfile builder 1.88 → 1.94. Rust
+  [49198747588](https://github.com/20Youssef10/nyx/actions/runs/49198747588)
+  all green incl. `msrv` (`--locked`); Security
+  [49198747595](https://github.com/20Youssef10/nyx/actions/runs/49198747595)
+  cargo-audit clean (334 deps, 0 vulnerabilities).
