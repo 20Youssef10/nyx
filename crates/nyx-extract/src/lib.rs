@@ -201,7 +201,7 @@ fn collapse_ws_text(text: &str) -> String {
 }
 
 fn node_text(node: NodeRef<Node>) -> String {
-    collapse_ws_text(&node.text().collect::<String>())
+    collapse_ws_text(&raw_text(node))
 }
 
 /// Coerce extracted text to the schema-declared type (§3.3 coercion).
@@ -551,15 +551,14 @@ fn xpath_step_matches(node: NodeRef<Node>, step: &XStep) -> bool {
     let Node::Element(el) = node.value() else {
         return false;
     };
-    if step.tag != "*" && !el.name.local.eq_ignore_ascii_case(&step.tag) {
+    if step.tag != "*" && !str::eq_ignore_ascii_case(&el.name.local, &step.tag) {
         return false;
     }
     match &step.attr_predicate {
         None => true,
-        Some((attr, value)) => el
-            .attrs
-            .iter()
-            .any(|(name, val)| name.local.eq_ignore_ascii_case(attr) && val.to_string() == *value),
+        Some((attr, value)) => el.attrs.iter().any(|(name, val)| {
+            str::eq_ignore_ascii_case(&name.local, attr) && val.to_string() == *value
+        }),
     }
 }
 
