@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use nyx_store::{FrontierOutcome, Store};
+use sqlx::Row as _;
 
 fn temp_db(tag: &str) -> PathBuf {
     // Unique directory per test: the blob store lives at
