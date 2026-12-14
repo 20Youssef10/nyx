@@ -447,15 +447,43 @@ fn method_is_connect(forward_line: &str) -> bool {
     forward_line.starts_with("CONNECT ")
 }
 
-/// Start the filtering proxy on an ephemeral loopback port. Returns
-/// (port, accept-loop task). Binding happens before the browser
+/// Best local non-loopback IPv4 (via a UDP connect probe; no traffic
+/// is sent). Chromium implicitly bypasses proxies for loopback
+/// targets (`<-loopback>` notwithstanding in spike run 49279648693:
+/// zero proxy decisions while denied hits landed), so the proxy is
+/// bound to this address instead. Falls back to 127.0.0.1.
+fn local_proxy_host() -> String {
+    let fallback = || "127.0.0.1".to_string();
+    let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+        return fallback();
+    };
+    if socket.connect("8.8.8.8:80").is_err() {
+        return fallback();
+    }
+    match socket.local_addr() {
+        Ok(addr) => {
+            let ip = addr.ip();
+            if ip.is_loopback() || ip.is_unspecified() {
+                fallback()
+            } else {
+                ip.to_string()
+            }
+        }
+        Err(_) => fallback(),
+    }
+}
+
+/// Start the filtering proxy on an ephemeral port bound to the
+/// machine's non-loopback local IP (see `local_proxy_host`). Returns
+/// (host, port, accept-loop task). Binding happens before the browser
 /// launches, so there is no readiness race: Chromium is pointed at
 /// the proxy from its first byte.
 async fn start_filtering_proxy(
     grants: Vec<RenderGrant>,
     audit: Option<PolicyAudit>,
-) -> Result<(u16, tokio::task::JoinHandle<()>), RenderError> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+) -> Result<(String, u16, tokio::task::JoinHandle<()>), RenderError> {
+    let host = local_proxy_host();
+    let listener = tokio::net::TcpListener::bind((host.as_str(), 0))
         .await
         .map_err(|e| RenderError::BrowserGone(format!("render proxy bind: {e}")))?;
     let port = listener
@@ -477,7 +505,7 @@ async fn start_filtering_proxy(
             }
         }
     });
-    Ok((port, task))
+    Ok((host, port, task))
 }
 
 /// Chromium-family adapter over raw CDP via chromiumoxide (pinned `=0.9.1`).
@@ -598,7 +626,8 @@ impl ChromiumCdpRuntime {
         }
         // Proxy first: bind + spawn before Chromium starts, so the
         // browser's first byte already traverses enforcement.
-        let (proxy_port, proxy_task) = start_filtering_proxy(grants.clone(), audit.clone()).await?;
+        let (proxy_host, proxy_port, proxy_task) =
+            start_filtering_proxy(grants.clone(), audit.clone()).await?;
         let mut builder = BrowserConfig::builder();
         if no_sandbox {
             builder = builder.no_sandbox();
@@ -618,7 +647,7 @@ impl ChromiumCdpRuntime {
         // chromiumoxide's shared default collides when two runtimes
         // coexist (SingletonLock). Profiles are not persisted (v0).
         builder = builder.args(vec![
-            format!("--proxy-server=http://127.0.0.1:{proxy_port}"),
+            format!("--proxy-server=http://{proxy_host}:{proxy_port}"),
             "--proxy-bypass-list=<-loopback>".to_string(),
             "--disable-features=DnsOverHttps,AsyncDns,BuiltInDnsClient".to_string(),
             "--disable-dns-over-https".to_string(),
@@ -891,10 +920,10 @@ mod tests {
     async fn proxy_denies_connect_without_connecting() {
         let (evil_port, evil_hits) = serve_counting("127.0.0.2", "EVIL");
         let (decisions, audit) = capturing_audit();
-        let (proxy_port, _task) = start_filtering_proxy(Vec::new(), Some(audit))
+        let (proxy_host, proxy_port, _task) = start_filtering_proxy(Vec::new(), Some(audit))
             .await
             .unwrap();
-        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+        let mut client = tokio::net::TcpStream::connect((proxy_host.as_str(), proxy_port))
             .await
             .unwrap();
         client
@@ -931,10 +960,11 @@ mod tests {
             rgrant("http", "127.0.0.1", Some(good_port), "http fixture"),
         ];
         let (decisions, audit) = capturing_audit();
-        let (proxy_port, _task) = start_filtering_proxy(grants, Some(audit)).await.unwrap();
+        let (proxy_host, proxy_port, _task) =
+            start_filtering_proxy(grants, Some(audit)).await.unwrap();
 
         // CONNECT tunnel: 200, then bytes round-trip through the tunnel.
-        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+        let mut client = tokio::net::TcpStream::connect((proxy_host.as_str(), proxy_port))
             .await
             .unwrap();
         client
@@ -962,7 +992,7 @@ mod tests {
         assert_eq!(&echo, b"ping");
 
         // Absolute-URI GET forwarded to the pinned server.
-        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+        let mut client = tokio::net::TcpStream::connect((proxy_host.as_str(), proxy_port))
             .await
             .unwrap();
         client
@@ -1250,6 +1280,21 @@ mod tests {
         assert!(
             rt.capabilities().navigate,
             "proxy alive: navigate stays claimed"
+        );
+
+        // Enforcement health: killing the proxy task drops the
+        // capability claim immediately and fails navigation closed.
+        if let Some(task) = rt.proxy_task.take() {
+            task.abort();
+        }
+        assert!(
+            !rt.capabilities().navigate,
+            "dead proxy must drop the navigate claim"
+        );
+        let err = rt.navigate(&base).await.unwrap_err();
+        assert!(
+            matches!(err, RenderError::NavigationFailed(_)),
+            "proxy-down navigation should fail closed, got {err:?}"
         );
 
         // Direct navigation to the denied host is refused at the proxy
