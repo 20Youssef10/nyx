@@ -31,7 +31,7 @@ ALLOWED: dict[str, set[str]] = {
     "nyx-render": set(),
     "nyx-extract": {"nyx-plugin-api"},
     "nyx-plugin-api": {"nyx-iface"},
-    "nyx-crawl": {"nyx-fetch", "nyx-render"},
+    "nyx-crawl": {"nyx-fetch", "nyx-render", "nyx-extract", "nyx-store"},
     "nyx-jobs": {"nyx-store", "nyx-iface"},
     "nyx-auth": {"nyx-store", "nyx-iface"},
     "nyx-monitors": {"nyx-store", "nyx-extract", "nyx-jobs", "nyx-iface"},
@@ -40,7 +40,15 @@ ALLOWED: dict[str, set[str]] = {
     # nyx-cli is the binary shell: direct personalities (embedded engine,
     # architecture §4.1) may call engine crates; serve/mcp personalities
     # go through their own surface crates.
-    "nyx-cli": {"nyx-iface", "nyx-server", "nyx-mcp", "nyx-fetch", "nyx-extract"},
+    "nyx-cli": {
+        "nyx-iface",
+        "nyx-server",
+        "nyx-mcp",
+        "nyx-fetch",
+        "nyx-extract",
+        "nyx-crawl",
+        "nyx-store",
+    },
 }
 
 IFACE_DEFAULT_ALLOWED_EXTERNAL = {"serde", "serde_json", "schemars"}

@@ -11,8 +11,12 @@
 //!   frontier in `nyx-store` lands with the Phase 1 store v0; this is the
 //!   scheduling core it will persist).
 //!
-//! The crawl driver (fetch/render loop over `nyx-fetch`/`nyx-render`)
-//! builds on these primitives in the next Phase 1 slice.
+//! The sequential crawl driver lives in [`driver`] (durable frontier
+//! in `nyx-store`, fetching via `nyx-fetch`, extraction via
+//! `nyx-extract`); the in-memory frontier above remains the scheduling
+//! core for the future parallel driver.
+
+pub mod driver;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 

@@ -10,6 +10,14 @@ description = "Nyx crawl orchestration: frontier, politeness, canonicalization, 
 
 [dependencies]
 url.workspace = true
+tokio.workspace = true
+nyx-fetch = { path = "../nyx-fetch" }
+nyx-extract = { path = "../nyx-extract" }
+nyx-store = { path = "../nyx-store" }
+
+[dev-dependencies]
+sqlx.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
