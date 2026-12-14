@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nyx_crawl::driver::{run_crawl, CrawlConfig};
@@ -77,24 +77,21 @@ fn hit(hits: &Hits, path: &str) -> i64 {
 }
 
 fn temp_db(tag: &str) -> PathBuf {
+    // Unique directory per test: the blob store lives at
+    // <db_dir>/blobs, so parallel tests must not share a db_dir.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let path =
-        std::env::temp_dir().join(format!("nyx-crawl-{tag}-{}-{nanos}.db", std::process::id()));
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
-    path
+    let dir = std::env::temp_dir().join(format!("nyx-crawl-{tag}-{}-{nanos}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("test.db")
 }
 
-fn cleanup_db(path: &PathBuf) {
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-    }
-    if let Some(blobs) = path.parent().map(|p| p.join("blobs")) {
-        let _ = std::fs::remove_dir_all(blobs);
+fn cleanup_db(path: &Path) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
