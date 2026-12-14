@@ -357,7 +357,7 @@ jobs:
           # mangling, UTF-16 captures, --env unsupported, WSLENV empty). The GH
           # windows workspace layout is <drive>:\a\nyx\nyx, so glob candidates
           # under /mnt and verify Cargo.toml; pipefail keeps failures loud.
-          wsl -d $env:WSL_DISTRO @userArgs -- bash -lc 'WSROOT=""; for d in /mnt/*/a/nyx/nyx /mnt/*/Users/*/a/nyx/nyx /mnt/*/home/*/a/nyx/nyx /mnt/*/a/*/nyx; do if [ -f "$d/Cargo.toml" ]; then WSROOT="$d"; break; fi; done; echo "WSROOT=$WSROOT"; test -n "$WSROOT" || { echo "WSL2-SMOKE-BLOCKED: no workspace candidate with Cargo.toml under /mnt"; exit 1; }; set -o pipefail; tr -d "\r" < "$WSROOT/wsl-smoke.sh" | WSROOT="$WSROOT" bash -s'
+          wsl -d $env:WSL_DISTRO @userArgs -- bash -lc 'WSROOT=""; for i in $(seq 1 30); do for d in /mnt/*/a/nyx/nyx /mnt/*/Users/*/a/nyx/nyx /mnt/*/home/*/a/nyx/nyx /mnt/*/a/*/nyx; do if [ -f "$d/Cargo.toml" ]; then WSROOT="$d"; break 2; fi; done; sleep 2; done; echo "WSROOT=$WSROOT"; ls -la /mnt 2>&1 | head -20; test -n "$WSROOT" || { echo "WSL2-SMOKE-BLOCKED: no workspace candidate with Cargo.toml under /mnt after 60s"; exit 1; }; set -o pipefail; tr -d "\r" < "$WSROOT/wsl-smoke.sh" | WSROOT="$WSROOT" bash -s'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   gen:
