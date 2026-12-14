@@ -20,6 +20,7 @@ nyx-fetch = { path = "../nyx-fetch" }
 nyx-extract = { path = "../nyx-extract" }
 nyx-crawl = { path = "../nyx-crawl" }
 nyx-store = { path = "../nyx-store" }
+nyx-render = { path = "../nyx-render" }
 clap.workspace = true
 serde.workspace = true
 tokio.workspace = true

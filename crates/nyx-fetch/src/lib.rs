@@ -857,6 +857,60 @@ async fn fetch_robots(
     }
 }
 
+/// Robots pre-check for one URL without fetching it (Gate B wiring):
+/// resolves the origin's robots.txt through the shared cache (same
+/// TTL/failure semantics as the fetch path) and reports whether this
+/// agent may fetch `url`'s path. A complete [`RobotsOverride`] in
+/// `opts` allows unconditionally (callers audit the bypass; this fn
+/// itself never fetches the page). Only `Timeout`/`InvalidUrl` (and
+/// nothing else) surface as errors — transient robots failures follow
+/// the fetch path's short-negative-cache allow-all semantics.
+pub async fn check_robots(
+    url: &str,
+    opts: &FetchOptions,
+    cache: &RobotsCache,
+) -> Result<(), FetchError> {
+    let mut current =
+        reqwest::Url::parse(url).map_err(|e| FetchError::InvalidUrl(format!("{url}: {e}")))?;
+    if !matches!(current.scheme(), "http" | "https") {
+        return Err(FetchError::InvalidUrl(format!(
+            "unsupported scheme in {url}"
+        )));
+    }
+    if opts
+        .robots_override
+        .as_ref()
+        .map(RobotsOverride::allows_bypass)
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    // One overall deadline for the robots lookup (same discipline as
+    // the fetch path's shared deadline).
+    let deadline = Instant::now() + opts.timeout;
+    let mut origin = current.clone();
+    origin.set_path("/");
+    origin.set_query(None);
+    origin.set_fragment(None);
+    let _ = origin.set_username("").is_ok();
+    let _ = origin.set_password(None).is_ok();
+    let mut robots_requests = 0u64;
+    let rules = fetch_robots(cache, &origin, opts, deadline, &mut robots_requests).await?;
+    let path_and_query = format!(
+        "{}{}",
+        current.path(),
+        current.query().map(|q| format!("?{q}")).unwrap_or_default()
+    );
+    if rules.is_allowed(&path_and_query) {
+        Ok(())
+    } else {
+        let host = typed_host(&current).unwrap_or_default();
+        Err(FetchError::RobotsDisallowed(format!(
+            "{host}{path_and_query}"
+        )))
+    }
+}
+
 /// Fetch one URL with SSRF guard, robots, conditional GET, redirect
 /// revalidation, and the size guard. Thin wrapper over
 /// [`fetch_url_with_cache`] with a throwaway robots cache.

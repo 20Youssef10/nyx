@@ -410,10 +410,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => {
                     eprintln!(
                         "nyx: scrape failed [{}]: {e}",
-                        nyx_cli::scrape_error_code(&e)
+                        nyx_cli::scrape_render_error_code(&e)
                     );
-                    // Exit 4 = policy/robots block, 3 = target error (§5).
-                    std::process::exit(nyx_cli::scrape_exit_code(&e));
+                    // Exit 4 = policy/robots block, 3 = target/config error (§5);
+                    // absent browser under --render always exits 3 with the
+                    // configuration_required hint above (never a silent HTTP
+                    // fallback, never a panic).
+                    std::process::exit(nyx_cli::scrape_render_exit_code(&e));
                 }
             }
         }

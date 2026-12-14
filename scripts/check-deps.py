@@ -50,6 +50,7 @@ ALLOWED: dict[str, set[str]] = {
         "nyx-extract",
         "nyx-crawl",
         "nyx-store",
+        "nyx-render",
     },
     # nyx-bench is a top-of-tree test surface (bench-v0-plan §1.1): it may
     # link engine crates directly for embedded replay measurement.

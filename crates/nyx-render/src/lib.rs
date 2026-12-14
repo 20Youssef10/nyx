@@ -51,6 +51,12 @@ pub enum RenderError {
     NavigationFailed(String),
     /// The browser process died or detached.
     BrowserGone(String),
+    /// Main-URL robots.txt disallows the navigation (Gate B pre-check).
+    RobotsDisallowed(String),
+    /// Per-navigation deadline exceeded.
+    NavigationTimeout(String),
+    /// Page/byte budget exhausted (policy accounting).
+    BudgetExceeded(String),
 }
 
 impl std::fmt::Display for RenderError {
@@ -61,6 +67,9 @@ impl std::fmt::Display for RenderError {
             }
             RenderError::NavigationFailed(why) => write!(f, "navigation failed: {why}"),
             RenderError::BrowserGone(why) => write!(f, "browser gone: {why}"),
+            RenderError::RobotsDisallowed(why) => write!(f, "robots.txt disallows: {why}"),
+            RenderError::NavigationTimeout(why) => write!(f, "navigation timed out: {why}"),
+            RenderError::BudgetExceeded(why) => write!(f, "render budget exceeded: {why}"),
         }
     }
 }
@@ -84,16 +93,77 @@ pub trait BrowserRuntime {
         &mut self,
         url: &str,
     ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send;
+
+    /// Actions v0 (Gate B): trusted-input operations. Default impls
+    /// fail honestly with `UnsupportedCapability` until an adapter
+    /// implements and probes them (capabilities().input gates claims).
+    fn click(
+        &mut self,
+        _selector: &str,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("click")) }
+    }
+
+    /// Focus `selector` and type `text` into it.
+    fn fill(
+        &mut self,
+        _selector: &str,
+        _text: &str,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("fill")) }
+    }
+
+    /// Wait until `selector` matches an element (bounded by `timeout`).
+    fn wait_for(
+        &mut self,
+        _selector: &str,
+        _timeout: Duration,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("wait_for")) }
+    }
+
+    /// Capture a PNG screenshot of the current page.
+    fn screenshot(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>, RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("screenshot")) }
+    }
+}
+
+/// Settle polling interval for [`ChromiumCdpRuntime::wait_for_settled_content`]
+/// (Spike S4 constants; tuned from spike measurements, see
+/// docs/phase1/spike-s4-settle.md).
+pub const SETTLE_POLL_MS: u64 = 100;
+/// Settle timeout after which the last non-empty content is returned.
+pub const SETTLE_TIMEOUT_MS: u64 = 5_000;
+
+/// Runtime accounting snapshot (`ChromiumCdpRuntime::stats`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RenderStats {
+    /// Pages successfully loaded (navigations completed).
+    pub pages: u64,
+    /// Proxy connections accepted.
+    pub connections: u64,
+    /// Bytes forwarded upstream→browser (responses/tunnel payload).
+    pub bytes_in: u64,
+    /// Bytes forwarded browser→upstream (requests/tunnel payload).
+    pub bytes_out: u64,
+    /// Audit events dropped by the installed sink (bounded ring
+    /// evictions / file write failures), when the sink exposes a counter.
+    pub audit_dropped: u64,
 }
 
 // ---------------------------------------------------------------------------
 // Render-path filtering proxy (Gate A, security review R-01/R-02)
 // ---------------------------------------------------------------------------
 
+use std::collections::VecDeque;
+use std::io::Write as _;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chromiumoxide::{Browser, BrowserConfig};
 use futures_util::StreamExt;
@@ -113,6 +183,28 @@ pub enum PolicyDecision {
     /// Audit-only event (never a proxy verdict): Chromium sandbox was
     /// disabled via the container opt-in at launch.
     SandboxDisabled,
+    /// Audit-only event: a navigation proceeded under a robots
+    /// override grant (reason recorded; bypass counted via these events).
+    RobotsBypass(String),
+}
+
+/// Shared proxy/runtime accounting counters.
+#[derive(Debug, Default)]
+pub struct ProxyCounters {
+    /// Accepted proxy connections.
+    pub connections: AtomicU64,
+    /// Bytes forwarded upstream→browser.
+    pub bytes_in: AtomicU64,
+    /// Bytes forwarded browser→upstream.
+    pub bytes_out: AtomicU64,
+    /// Set when the byte budget trips; cleared at each navigation start.
+    pub budget_exceeded: AtomicBool,
+}
+
+impl ProxyCounters {
+    fn total_bytes(&self) -> u64 {
+        self.bytes_in.load(Ordering::Relaxed) + self.bytes_out.load(Ordering::Relaxed)
+    }
 }
 
 /// Audit callback invoked for every proxy policy decision (allow and
@@ -122,20 +214,215 @@ pub enum PolicyDecision {
 /// cannot consume events may pass [`discarding_audit`] explicitly.
 pub type PolicyAudit = Arc<dyn Fn(PolicyDecision) + Send + Sync>;
 
-/// An explicitly-discarding audit sink (still mandatory to pass).
+/// TEST-ONLY explicitly-discarding audit sink (still mandatory to
+/// pass). Production surfaces (CLI/server/MCP) must install a
+/// recording or file sink — discarding voids §10 audit stamping
+/// (Gate B M-E leftover). Hidden from docs to discourage surface use.
+#[doc(hidden)]
 pub fn discarding_audit() -> PolicyAudit {
     Arc::new(|_| {})
 }
 
-/// An in-memory recording sink: returns the captured decisions
-/// (shared) plus the callback to hand to a launch constructor.
-pub fn recording_audit() -> (Arc<std::sync::Mutex<Vec<PolicyDecision>>>, PolicyAudit) {
-    let decisions = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = Arc::clone(&decisions);
+/// Bounded in-memory audit log behind [`bounded_recording_audit`]:
+/// a ring of the most recent `capacity` decisions; evictions are
+/// counted in `dropped` (surfaced via `RenderStats::audit_dropped`
+/// when its counter is wired into the policy).
+#[derive(Debug, Clone)]
+pub struct AuditLog {
+    entries: VecDeque<PolicyDecision>,
+    dropped: u64,
+    capacity: usize,
+}
+
+impl AuditLog {
+    /// Snapshot of retained decisions, oldest first.
+    pub fn snapshot(&self) -> Vec<PolicyDecision> {
+        self.entries.iter().cloned().collect()
+    }
+    /// Decisions evicted (or rejected) because the ring was full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+    /// Retained decision count.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    /// Whether no decisions are retained.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Bounded recording sink (Gate B): capacity-bounded ring + dropped
+/// counter, replacing the former unbounded test recorder semantics
+/// for production-shaped use. `recording_audit` keeps its name as a
+/// 1024-capacity alias; tests that need exact streams should use
+/// [`AuditLog::snapshot`].
+pub fn bounded_recording_audit(capacity: usize) -> (Arc<std::sync::Mutex<AuditLog>>, PolicyAudit) {
+    let log = Arc::new(std::sync::Mutex::new(AuditLog {
+        entries: VecDeque::new(),
+        dropped: 0,
+        capacity,
+    }));
+    let sink = Arc::clone(&log);
     (
-        decisions,
-        Arc::new(move |d: PolicyDecision| sink.lock().unwrap().push(d)),
+        log,
+        Arc::new(move |d: PolicyDecision| {
+            let mut guard = sink.lock().unwrap();
+            guard.entries.push_back(d);
+            while guard.entries.len() > guard.capacity {
+                guard.entries.pop_front();
+                guard.dropped += 1;
+            }
+        }),
     )
+}
+
+/// In-memory recording sink with a 1024-decision ring (see
+/// [`bounded_recording_audit`]). Returns the shared log plus the
+/// callback to hand to a launch constructor.
+pub fn recording_audit() -> (Arc<std::sync::Mutex<AuditLog>>, PolicyAudit) {
+    bounded_recording_audit(1024)
+}
+
+/// Rotation threshold for [`FileAuditSink`]: at 10 MiB the current
+/// file is renamed to `<path>.1` (single retained archive; further
+/// rotations overwrite it) and a fresh file started — disk use stays
+/// bounded at roughly 2× the cap plus one line.
+pub const FILE_AUDIT_CAP_BYTES: u64 = 10 * 1024 * 1024;
+
+struct FileSinkState {
+    file: Option<std::fs::File>,
+    size: u64,
+}
+
+/// Persistent JSONL audit sink (Gate B M-E): appends one JSON object
+/// per decision to `path`, rotating once at [`FILE_AUDIT_CAP_BYTES`].
+/// Write failures increment `dropped` instead of panicking the proxy
+/// path (auditing must never take down enforcement).
+pub struct FileAuditSink {
+    path: PathBuf,
+    state: std::sync::Mutex<FileSinkState>,
+    dropped: Arc<AtomicU64>,
+}
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+impl FileAuditSink {
+    /// Open (creating parent dirs + file) the JSONL sink at `path`.
+    pub fn new(path: PathBuf) -> Result<Arc<Self>, RenderError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| RenderError::BrowserGone(format!("audit dir: {e}")))?;
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| RenderError::BrowserGone(format!("audit file {}: {e}", path.display())))?;
+        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Arc::new(FileAuditSink {
+            path,
+            state: std::sync::Mutex::new(FileSinkState {
+                file: Some(file),
+                size,
+            }),
+            dropped: Arc::new(AtomicU64::new(0)),
+        }))
+    }
+
+    /// Audit decisions dropped by this sink (write/rotation failures).
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Shared dropped counter (wire into `RenderPolicy::audit_dropped_counter`).
+    pub fn dropped_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.dropped)
+    }
+
+    /// The callback to hand to a launch constructor.
+    pub fn audit(self: &Arc<Self>) -> PolicyAudit {
+        let sink = Arc::clone(self);
+        Arc::new(move |d: PolicyDecision| sink.record(&d))
+    }
+
+    fn rotate_locked(&self, state: &mut FileSinkState) {
+        state.file = None;
+        let backup = PathBuf::from(format!("{}.1", self.path.display()));
+        let _ = std::fs::rename(&self.path, &backup);
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            Ok(f) => {
+                state.file = Some(f);
+                state.size = 0;
+            }
+            Err(_) => self.dropped.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    fn record(&self, decision: &PolicyDecision) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let line = match decision {
+            PolicyDecision::Allow => format!("{{\"ts\":{ts},\"decision\":\"allow\"}}"),
+            PolicyDecision::Deny(r) => format!(
+                "{{\"ts\":{ts},\"decision\":\"deny\",\"reason\":\"{}\"}}",
+                json_escape_str(r)
+            ),
+            PolicyDecision::SandboxDisabled => {
+                format!("{{\"ts\":{ts},\"decision\":\"sandbox_disabled\"}}")
+            }
+            PolicyDecision::RobotsBypass(r) => format!(
+                "{{\"ts\":{ts},\"decision\":\"robots_bypass\",\"reason\":\"{}\"}}",
+                json_escape_str(r)
+            ),
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.size >= FILE_AUDIT_CAP_BYTES && state.file.is_some() {
+            self.rotate_locked(&mut state);
+        }
+        match state.file.as_mut() {
+            Some(file) => {
+                if file.write_all(line.as_bytes()).is_ok() && file.write_all(b"\n").is_ok() {
+                    state.size += line.len() as u64 + 1;
+                } else {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            None => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Create a [`FileAuditSink`] at `path` plus its callback.
+pub fn file_audit_sink(path: PathBuf) -> Result<(Arc<FileAuditSink>, PolicyAudit), RenderError> {
+    let sink = FileAuditSink::new(path)?;
+    let audit = sink.audit();
+    Ok((sink, audit))
 }
 
 /// Per-runtime render grant: exact scheme + host + optional port, with
@@ -166,6 +453,80 @@ impl RenderGrant {
             && self.scheme.eq_ignore_ascii_case(scheme)
             && normalise_render_host(&self.host) == normalise_render_host(host)
             && self.port.is_none_or(|p| p == port)
+    }
+}
+
+/// Runtime policy bundle for one launched browser (Gate B): grants,
+/// robots handling, budgets and deadlines live here instead of in
+/// scattered constructor parameters. Grants are (re)evaluated at
+/// every navigation and every proxied connection.
+#[derive(Debug, Clone)]
+pub struct RenderPolicy {
+    /// Exact scheme+host(+port) private-target grants with reasons.
+    pub grants: Vec<RenderGrant>,
+    /// Robots bypass grant; when complete, main navigations skip the
+    /// robots pre-check and the bypass is audit-counted per navigation.
+    pub robots_override: Option<nyx_fetch::RobotsOverride>,
+    /// Honour robots.txt for main navigations (default true).
+    /// Subresource robots remains the crawler's job, not the
+    /// browser's: the proxy classifies subresources by SSRF policy
+    /// only, exactly as it does for worker/fetch egress.
+    pub respect_robots: bool,
+    /// Per-navigation deadline (navigate + page creation; default 30s).
+    pub navigation_timeout: Duration,
+    /// Maximum pages loaded by this runtime (default 100).
+    pub max_pages: usize,
+    /// Byte budget across all proxy tunnels (default 50 MiB; 0 =
+    /// unlimited counting-only). Exceeding it denies new connections
+    /// and fails the in-flight navigation with `BudgetExceeded`.
+    pub max_bytes: u64,
+    /// Optional shared dropped-audit counter (e.g. from
+    /// `FileAuditSink::dropped_counter`), surfaced in `stats()`.
+    pub audit_dropped_counter: Option<Arc<AtomicU64>>,
+}
+
+impl Default for RenderPolicy {
+    fn default() -> Self {
+        RenderPolicy {
+            grants: Vec::new(),
+            robots_override: None,
+            respect_robots: true,
+            navigation_timeout: Duration::from_secs(30),
+            max_pages: 100,
+            max_bytes: 50 * 1024 * 1024,
+            audit_dropped_counter: None,
+        }
+    }
+}
+
+/// Launch configuration for [`ChromiumCdpRuntime::launch_config`].
+#[derive(Debug, Clone)]
+pub struct LaunchConfig {
+    /// Specific browser executable; `None` = chromiumoxide detection.
+    pub executable: Option<PathBuf>,
+    /// Disable Chromium's sandbox (containerised deployments only;
+    /// audited via `SandboxDisabled`).
+    pub no_sandbox: bool,
+    /// Grants/robots/budgets for this runtime.
+    pub policy: RenderPolicy,
+    /// Persistent profile directory (cookies/localStorage survive
+    /// across launches sharing it). `None` + `ephemeral_profile`
+    /// creates a per-launch temp profile removed on drop.
+    pub user_data_dir: Option<PathBuf>,
+    /// Create + clean up an ephemeral profile when no
+    /// `user_data_dir` is given (default true).
+    pub ephemeral_profile: bool,
+}
+
+impl Default for LaunchConfig {
+    fn default() -> Self {
+        LaunchConfig {
+            executable: None,
+            no_sandbox: false,
+            policy: RenderPolicy::default(),
+            user_data_dir: None,
+            ephemeral_profile: true,
+        }
     }
 }
 
@@ -254,7 +615,24 @@ async fn handle_proxy_conn(
     mut client: tokio::net::TcpStream,
     grants: Arc<Vec<RenderGrant>>,
     audit: PolicyAudit,
+    counters: Arc<ProxyCounters>,
+    max_bytes: u64,
 ) {
+    counters.connections.fetch_add(1, Ordering::Relaxed);
+    if max_bytes > 0 && counters.total_bytes() >= max_bytes {
+        counters.budget_exceeded.store(true, Ordering::Relaxed);
+        emit_audit(
+            &audit,
+            PolicyDecision::Deny(format!(
+                "byte budget exceeded ({}/{max_bytes} bytes); new connections denied",
+                counters.total_bytes()
+            )),
+        );
+        let _ = client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
     // Read the request head (bounded, timed out).
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
@@ -416,10 +794,12 @@ async fn handle_proxy_conn(
                     Ok(mut upstream) => {
                         emit_audit(&audit, PolicyDecision::Allow);
                         forward_and_tunnel(
-                            &mut client,
-                            &mut upstream,
+                            client,
+                            upstream,
                             leftover,
                             &forward_line,
+                            counters.clone(),
+                            max_bytes,
                             if method == "CONNECT" {
                                 Some(b"HTTP/1.1 200 Connection Established\r\n\r\n".to_vec())
                             } else {
@@ -490,35 +870,95 @@ async fn connect_pinned(ips: &[IpAddr], port: u16) -> std::io::Result<tokio::net
     }))
 }
 
-/// Write the initial response/forward bytes, then tunnel both ways.
+/// Write the initial response/forward bytes, then tunnel both ways
+/// with byte accounting (Gate B M-G): every chunk in both directions
+/// is counted; exceeding `max_bytes` (when > 0) flags the shared
+/// counters and tears the tunnel down. Single-task select pump so a
+/// budget trip closes both directions immediately.
 async fn forward_and_tunnel(
-    client: &mut tokio::net::TcpStream,
-    upstream: &mut tokio::net::TcpStream,
+    client: tokio::net::TcpStream,
+    upstream: tokio::net::TcpStream,
     leftover: Vec<u8>,
     _forward_line: &str,
+    counters: Arc<ProxyCounters>,
+    max_bytes: u64,
     initial_to_upstream: Option<Vec<u8>>,
 ) {
+    let over_budget = |counters: &ProxyCounters| -> bool {
+        if max_bytes > 0 && counters.total_bytes() >= max_bytes {
+            counters.budget_exceeded.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    };
     if method_is_connect(_forward_line) {
-        // initial bytes go to the client (200 response), leftover to upstream.
         if let Some(bytes) = &initial_to_upstream {
+            counters
+                .bytes_in
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             if client.write_all(bytes).await.is_err() {
                 return;
             }
         }
-        if !leftover.is_empty() && upstream.write_all(&leftover).await.is_err() {
-            return;
+        if !leftover.is_empty() {
+            counters
+                .bytes_out
+                .fetch_add(leftover.len() as u64, Ordering::Relaxed);
+            if upstream.write_all(&leftover).await.is_err() {
+                return;
+            }
         }
     } else {
         if let Some(bytes) = &initial_to_upstream {
+            counters
+                .bytes_out
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             if upstream.write_all(bytes).await.is_err() {
                 return;
             }
         }
-        if !leftover.is_empty() && upstream.write_all(&leftover).await.is_err() {
-            return;
+        if !leftover.is_empty() {
+            counters
+                .bytes_out
+                .fetch_add(leftover.len() as u64, Ordering::Relaxed);
+            if upstream.write_all(&leftover).await.is_err() {
+                return;
+            }
         }
     }
-    let _ = tokio::io::copy_bidirectional(client, upstream).await;
+    if over_budget(&counters) {
+        return;
+    }
+    let (mut client_r, mut client_w) = tokio::io::split(client);
+    let (mut upstream_r, mut upstream_w) = tokio::io::split(upstream);
+    let mut buf_c = [0u8; 8192];
+    let mut buf_u = [0u8; 8192];
+    loop {
+        tokio::select! {
+            res = client_r.read(&mut buf_c) => {
+                match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        counters.bytes_out.fetch_add(n as u64, Ordering::Relaxed);
+                        if over_budget(&counters) || upstream_w.write_all(&buf_c[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            res = upstream_r.read(&mut buf_u) => {
+                match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        counters.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
+                        if over_budget(&counters) || client_w.write_all(&buf_u[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn method_is_connect(forward_line: &str) -> bool {
@@ -537,6 +977,8 @@ fn method_is_connect(forward_line: &str) -> bool {
 async fn start_filtering_proxy(
     grants: Vec<RenderGrant>,
     audit: PolicyAudit,
+    counters: Arc<ProxyCounters>,
+    max_bytes: u64,
 ) -> Result<(String, u16, tokio::task::JoinHandle<()>), RenderError> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -563,8 +1005,9 @@ async fn start_filtering_proxy(
                     while conns.try_join_next().is_some() {}
                     let grants = Arc::clone(&grants);
                     let audit = audit.clone();
+                    let counters = Arc::clone(&counters);
                     conns.spawn(async move {
-                        handle_proxy_conn(stream, grants, audit).await;
+                        handle_proxy_conn(stream, grants, audit, counters, max_bytes).await;
                     });
                 }
                 Err(_) => {
@@ -597,9 +1040,14 @@ pub struct ChromiumCdpRuntime {
     browser: Option<Browser>,
     page: Option<chromiumoxide::Page>,
     capabilities: Capabilities,
+    policy: RenderPolicy,
+    counters: Arc<ProxyCounters>,
+    robots_cache: Arc<nyx_fetch::RobotsCache>,
+    pages_done: AtomicU64,
+    profile_dir: Option<PathBuf>,
+    profile_ephemeral: bool,
     // Grants/audit are cloned into the proxy task at launch; the
-    // runtime keeps its own copies for the navigate() pre-check.
-    policy_grants: Vec<RenderGrant>,
+    // runtime keeps its own policy copy for navigate-time checks.
     audit: PolicyAudit,
     proxy_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -608,6 +1056,18 @@ impl Drop for ChromiumCdpRuntime {
     fn drop(&mut self) {
         if let Some(task) = &self.proxy_task {
             task.abort();
+        }
+        if self.profile_ephemeral {
+            if let Some(dir) = self.profile_dir.clone() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    // Best-effort ephemeral profile cleanup (Gate B):
+                    // failure leaves a temp dir for the OS to reap;
+                    // no async context here means the dir also stays.
+                    handle.spawn(async move {
+                        let _ = tokio::fs::remove_dir_all(dir).await;
+                    });
+                }
+            }
         }
     }
 }
@@ -620,7 +1080,12 @@ impl ChromiumCdpRuntime {
             browser: None,
             page: None,
             capabilities: Capabilities::default(),
-            policy_grants: Vec::new(),
+            policy: RenderPolicy::default(),
+            counters: Arc::new(ProxyCounters::default()),
+            robots_cache: Arc::new(nyx_fetch::RobotsCache::new()),
+            pages_done: AtomicU64::new(0),
+            profile_dir: None,
+            profile_ephemeral: false,
             audit: discarding_audit(),
             proxy_task: None,
         }
@@ -638,12 +1103,19 @@ impl ChromiumCdpRuntime {
     /// (managed/system, resolved by upper layers); `None` uses
     /// chromiumoxide's detection. Downloading a browser is never
     /// mandatory at this layer. **Audit is mandatory** (M-L): pass a
-    /// recording sink, or [`discarding_audit`] explicitly.
+    /// recording sink, or [`discarding_audit`] explicitly (tests only).
     pub async fn launch(
         executable: Option<&Path>,
         audit: PolicyAudit,
     ) -> Result<Self, RenderError> {
-        Self::launch_inner(executable, false, Vec::new(), audit).await
+        Self::launch_config(
+            LaunchConfig {
+                executable: executable.map(Path::to_path_buf),
+                ..LaunchConfig::default()
+            },
+            audit,
+        )
+        .await
     }
 
     /// Launch with per-host render grants (exact scheme/host/port +
@@ -654,7 +1126,18 @@ impl ChromiumCdpRuntime {
         grants: Vec<RenderGrant>,
         audit: PolicyAudit,
     ) -> Result<Self, RenderError> {
-        Self::launch_inner(executable, false, grants, audit).await
+        Self::launch_config(
+            LaunchConfig {
+                executable: executable.map(Path::to_path_buf),
+                policy: RenderPolicy {
+                    grants,
+                    ..RenderPolicy::default()
+                },
+                ..LaunchConfig::default()
+            },
+            audit,
+        )
+        .await
     }
 
     /// Launch with Chromium's sandbox disabled — **containerised
@@ -667,7 +1150,15 @@ impl ChromiumCdpRuntime {
         executable: Option<&Path>,
         audit: PolicyAudit,
     ) -> Result<Self, RenderError> {
-        Self::launch_inner(executable, true, Vec::new(), audit).await
+        Self::launch_config(
+            LaunchConfig {
+                executable: executable.map(Path::to_path_buf),
+                no_sandbox: true,
+                ..LaunchConfig::default()
+            },
+            audit,
+        )
+        .await
     }
 
     /// Containerised launch with grants (see `launch_no_sandbox`).
@@ -676,27 +1167,50 @@ impl ChromiumCdpRuntime {
         grants: Vec<RenderGrant>,
         audit: PolicyAudit,
     ) -> Result<Self, RenderError> {
-        Self::launch_inner(executable, true, grants, audit).await
+        Self::launch_config(
+            LaunchConfig {
+                executable: executable.map(Path::to_path_buf),
+                no_sandbox: true,
+                policy: RenderPolicy {
+                    grants,
+                    ..RenderPolicy::default()
+                },
+                ..LaunchConfig::default()
+            },
+            audit,
+        )
+        .await
     }
 
-    async fn launch_inner(
-        executable: Option<&Path>,
-        no_sandbox: bool,
-        grants: Vec<RenderGrant>,
-        audit: PolicyAudit,
-    ) -> Result<Self, RenderError> {
-        if no_sandbox {
+    /// Launch from a full [`LaunchConfig`] (policy, profile, sandbox).
+    /// Per-launch browser process gives per-principal isolation (no
+    /// shared cookie/cache between concurrent runtimes); two launches
+    /// sharing one `user_data_dir` share its profile persistence
+    /// (probed in the S3 spike before any claim is made).
+    pub async fn launch_config(cfg: LaunchConfig, audit: PolicyAudit) -> Result<Self, RenderError> {
+        Self::launch_inner(cfg, audit).await
+    }
+
+    async fn launch_inner(cfg: LaunchConfig, audit: PolicyAudit) -> Result<Self, RenderError> {
+        if cfg.no_sandbox {
             emit_audit(&audit, PolicyDecision::SandboxDisabled);
         }
+        let grants = cfg.policy.grants.clone();
+        let counters = Arc::new(ProxyCounters::default());
         // Proxy first: bind + spawn before Chromium starts, so the
         // browser's first byte already traverses enforcement.
-        let (proxy_host, proxy_port, proxy_task) =
-            start_filtering_proxy(grants.clone(), audit.clone()).await?;
+        let (proxy_host, proxy_port, proxy_task) = start_filtering_proxy(
+            grants,
+            audit.clone(),
+            Arc::clone(&counters),
+            cfg.policy.max_bytes,
+        )
+        .await?;
         let mut builder = BrowserConfig::builder();
-        if no_sandbox {
+        if cfg.no_sandbox {
             builder = builder.no_sandbox();
         }
-        if let Some(path) = executable {
+        if let Some(path) = &cfg.executable {
             builder = builder.chrome_executable(path);
         }
         // Force all TCP/HTTP(S) browser egress through the filtering proxy (incl.
@@ -706,10 +1220,7 @@ impl ChromiumCdpRuntime {
         // matters. Flags are inert if a given build ignores one.
         // Single .args(vec) setter (not chained .arg pushes, whose
         // accumulation semantics may not survive — spike run
-        // 49278527344 suggested earlier flags were lost). Unique
-        // profile dir per launch (proxy port is unique):
-        // chromiumoxide's shared default collides when two runtimes
-        // coexist (SingletonLock). Profiles are not persisted (v0).
+        // 49278527344 suggested earlier flags were lost).
         // NOTE: chromiumoxide prepends "--" to every config arg
         // (observed in spike run 49281207742's /proc cmdline dump:
         // our "--proxy-server=…" arrived as "----proxy-server=…"
@@ -726,15 +1237,26 @@ impl ChromiumCdpRuntime {
             // (no counting-UDP probe yet — see spike inventory).
             "force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
         ]);
+        // Profile: explicit user_data_dir wins (persistent, never
+        // cleaned); otherwise an ephemeral per-launch temp dir
+        // (created by Chromium, removed on Drop via the runtime).
         // Dedicated builder field (not an arg): chromiumoxide appends
         // its own --user-data-dir later in the command line, which
         // would override an --user-data-dir switch passed via args.
-        builder = builder.user_data_dir(
-            std::env::temp_dir()
-                .join(format!("nyx-chromium-{}-{proxy_port}", std::process::id()))
-                .display()
-                .to_string(),
-        );
+        let (profile_dir, profile_ephemeral) = match (&cfg.user_data_dir, cfg.ephemeral_profile) {
+            (Some(dir), _) => (Some(dir.clone()), false),
+            (None, true) => (
+                Some(
+                    std::env::temp_dir()
+                        .join(format!("nyx-chromium-{}-{proxy_port}", std::process::id())),
+                ),
+                true,
+            ),
+            (None, false) => (None, false),
+        };
+        if let Some(dir) = &profile_dir {
+            builder = builder.user_data_dir(dir.display().to_string());
+        }
         let config = match builder.build() {
             Ok(config) => config,
             Err(e) => {
@@ -756,15 +1278,80 @@ impl ChromiumCdpRuntime {
             browser: Some(browser),
             page: None,
             // Claimed only while the proxy task is alive (see
-            // `capabilities()`); everything else stays unprobed/false.
+            // `capabilities()`); input/screenshot stay unclaimed until
+            // the S3 spike actions legs pass (Gate B, Batch D).
             capabilities: Capabilities {
                 navigate: true,
                 ..Capabilities::default()
             },
-            policy_grants: grants,
+            policy: cfg.policy,
+            counters,
+            robots_cache: Arc::new(nyx_fetch::RobotsCache::new()),
+            pages_done: AtomicU64::new(0),
+            profile_dir,
+            profile_ephemeral,
             audit,
             proxy_task: Some(proxy_task),
         })
+    }
+
+    /// Accounting snapshot (Gate B M-G): pages loaded, proxy
+    /// connections, forwarded bytes both ways, dropped audit events.
+    pub fn stats(&self) -> RenderStats {
+        RenderStats {
+            pages: self.pages_done.load(Ordering::Relaxed),
+            connections: self.counters.connections.load(Ordering::Relaxed),
+            bytes_in: self.counters.bytes_in.load(Ordering::Relaxed),
+            bytes_out: self.counters.bytes_out.load(Ordering::Relaxed),
+            audit_dropped: self
+                .policy
+                .audit_dropped_counter
+                .as_ref()
+                .map(|c| c.load(Ordering::Relaxed))
+                .unwrap_or(0),
+        }
+    }
+
+    /// Current page URL after redirects, when known.
+    pub async fn page_url(&self) -> Option<String> {
+        let page = self.page.as_ref()?;
+        page.url().await.ok().flatten()
+    }
+
+    /// Poll page content until non-empty and stable across two
+    /// consecutive polls (Spike S4 settle helper), bounded by
+    /// [`SETTLE_TIMEOUT_MS`]; on timeout the last non-empty content
+    /// is returned (best effort) — extraction quality gates upstream
+    /// decide whether thin content is acceptable.
+    pub async fn wait_for_settled_content(&self) -> Result<String, RenderError> {
+        let deadline = Instant::now() + Duration::from_millis(SETTLE_TIMEOUT_MS);
+        let mut prev: Option<String> = None;
+        let mut stable = 0u32;
+        let mut last = String::new();
+        loop {
+            let content = self.page_content().await?;
+            if !content.trim().is_empty() {
+                if prev.as_deref() == Some(content.as_str()) {
+                    stable += 1;
+                    if stable >= 2 {
+                        return Ok(content);
+                    }
+                } else {
+                    stable = 0;
+                }
+                last = content.clone();
+                prev = Some(content);
+            }
+            if Instant::now() >= deadline {
+                if last.trim().is_empty() {
+                    return Err(RenderError::NavigationTimeout(
+                        "page content never became non-empty within settle window".to_string(),
+                    ));
+                }
+                return Ok(last);
+            }
+            tokio::time::sleep(Duration::from_millis(SETTLE_POLL_MS)).await;
+        }
     }
 
     /// HTML of the current page, after [`BrowserRuntime::navigate`].
@@ -806,10 +1393,10 @@ impl BrowserRuntime for ChromiumCdpRuntime {
     ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
         let url = url.to_string();
         async move {
-            // Gate order: scheme → capability claim → enforcement
-            // health → browser existence. Every refusal below emits
-            // exactly one audit Deny before returning (closeout M-L
-            // residual: scheme and proxy-down refusals were silent).
+            // Gate order: scheme -> capability claim -> enforcement
+            // health -> browser existence -> page budget -> SSRF
+            // pre-check -> robots pre-check -> deadline-bounded load.
+            // Every refusal emits exactly one audit decision.
             if !is_navigation_scheme_allowed(&url) {
                 let reason = format!("navigation scheme not allowed (http/https only): {url}");
                 emit_audit(&self.audit, PolicyDecision::Deny(reason.clone()));
@@ -833,15 +1420,27 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                     "render proxy unavailable (enforcement down)".to_string(),
                 ));
             }
+            if self.pages_done.load(Ordering::Relaxed) >= self.policy.max_pages as u64 {
+                let reason = format!(
+                    "page budget exceeded ({}/{})",
+                    self.pages_done.load(Ordering::Relaxed),
+                    self.policy.max_pages
+                );
+                emit_audit(&self.audit, PolicyDecision::Deny(reason.clone()));
+                return Err(RenderError::BudgetExceeded(reason));
+            }
+            self.counters
+                .budget_exceeded
+                .store(false, Ordering::Relaxed);
             let browser = self
                 .browser
                 .as_ref()
                 .ok_or_else(|| RenderError::BrowserGone("browser not launched".to_string()))?;
             // Main-URL policy pre-check BEFORE touching the current
-            // page (QA Gate A §A4): a policy-denied navigation leaves
-            // the previous page intact. The proxy re-classifies the
-            // same URL on the wire regardless; this pre-check only
-            // decides page survival + gives a precise refusal cause.
+            // page: a policy-denied navigation leaves the previous
+            // page intact. The proxy re-classifies the same URL on
+            // the wire regardless; this pre-check only decides page
+            // survival + gives a precise refusal cause.
             {
                 let parsed = url::Url::parse(&url).map_err(|e| {
                     RenderError::NavigationFailed(format!("unparseable URL {url}: {e}"))
@@ -859,7 +1458,7 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                         &host,
                         port,
                         &ips,
-                        &self.policy_grants,
+                        &self.policy.grants,
                     ),
                     Err(reason) => PolicyDecision::Deny(reason),
                 };
@@ -869,27 +1468,199 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                         "blocked by render policy: {reason}"
                     )));
                 }
+                // Robots pre-check for the MAIN navigation only (Gate B
+                // M-H; subresource robots is the crawler's job — the
+                // proxy classifies subresources by SSRF policy only).
+                if self.policy.respect_robots {
+                    let overridden = self
+                        .policy
+                        .robots_override
+                        .as_ref()
+                        .map(nyx_fetch::RobotsOverride::allows_bypass)
+                        .unwrap_or(false);
+                    if overridden {
+                        let reason = self
+                            .policy
+                            .robots_override
+                            .as_ref()
+                            .map(|o| o.reason.clone())
+                            .unwrap_or_default();
+                        emit_audit(&self.audit, PolicyDecision::RobotsBypass(reason));
+                    } else {
+                        let fetch_opts = nyx_fetch::FetchOptions {
+                            private_grants: self
+                                .policy
+                                .grants
+                                .iter()
+                                .map(|g| nyx_fetch::PrivateHostGrant {
+                                    hosts: vec![g.host.clone()],
+                                    reason: g.reason.clone(),
+                                })
+                                .collect(),
+                            robots_override: self.policy.robots_override.clone(),
+                            timeout: self.policy.navigation_timeout,
+                            ..nyx_fetch::FetchOptions::default()
+                        };
+                        match nyx_fetch::check_robots(&url, &fetch_opts, &self.robots_cache).await {
+                            Ok(()) => {}
+                            Err(nyx_fetch::FetchError::RobotsDisallowed(path)) => {
+                                emit_audit(
+                                    &self.audit,
+                                    PolicyDecision::Deny(format!("robots: {path}")),
+                                );
+                                return Err(RenderError::RobotsDisallowed(path));
+                            }
+                            Err(e) => {
+                                emit_audit(
+                                    &self.audit,
+                                    PolicyDecision::Deny(format!("robots check failed: {e}")),
+                                );
+                                return Err(RenderError::NavigationFailed(format!(
+                                    "robots check failed: {e}"
+                                )));
+                            }
+                        }
+                    }
+                }
             }
-            // Close the superseded page explicitly (no leaked pages
-            // holding paused sockets/DOM), then load fresh. All egress
+            // Deadline-bounded load: close the superseded page
+            // explicitly (no leaked pages), then goto. All egress
             // from `goto` traverses the filtering proxy.
-            if let Some(old) = self.page.take() {
-                let _ = old.close().await;
-            }
-            let page = browser
-                .new_page("about:blank")
-                .await
-                .map_err(|e| RenderError::NavigationFailed(format!("new page: {e}")))?;
-            match page.goto(url.as_str()).await {
-                Ok(_) => {
+            let timeout_dur = self.policy.navigation_timeout;
+            let mut old_page = self.page.take();
+            let load = async {
+                if let Some(old) = old_page.take() {
+                    let _ = old.close().await;
+                }
+                let page = browser
+                    .new_page("about:blank")
+                    .await
+                    .map_err(|e| RenderError::NavigationFailed(format!("new page: {e}")))?;
+                match page.goto(url.as_str()).await {
+                    Ok(_) => Ok(page),
+                    Err(e) => {
+                        let _ = page.close().await;
+                        Err(RenderError::NavigationFailed(format!("goto {url}: {e}")))
+                    }
+                }
+            };
+            match tokio::time::timeout(timeout_dur, load).await {
+                Err(_elapsed) => {
+                    let reason = format!("navigation deadline exceeded ({timeout_dur:?}): {url}");
+                    emit_audit(&self.audit, PolicyDecision::Deny(reason.clone()));
+                    Err(RenderError::NavigationTimeout(reason))
+                }
+                Ok(Err(e)) => Err(e),
+                Ok(Ok(page)) => {
                     self.page = Some(page);
+                    self.pages_done.fetch_add(1, Ordering::Relaxed);
+                    if self.counters.budget_exceeded.load(Ordering::Relaxed) {
+                        let reason = format!(
+                            "byte budget exceeded during navigation to {url} ({} bytes)",
+                            self.counters.total_bytes()
+                        );
+                        emit_audit(&self.audit, PolicyDecision::Deny(reason.clone()));
+                        return Err(RenderError::BudgetExceeded(reason));
+                    }
                     Ok(())
                 }
-                Err(e) => {
-                    let _ = page.close().await;
-                    Err(RenderError::NavigationFailed(format!("goto {url}: {e}")))
-                }
             }
+        }
+    }
+
+    fn click(
+        &mut self,
+        selector: &str,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        let selector = selector.to_string();
+        async move {
+            let page = self
+                .page
+                .as_ref()
+                .ok_or(RenderError::UnsupportedCapability("no page loaded"))?;
+            page.find_element(selector.as_str())
+                .await
+                .map_err(|e| {
+                    RenderError::NavigationFailed(format!("find_element {selector}: {e}"))
+                })?
+                .click()
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("click {selector}: {e}")))?;
+            Ok(())
+        }
+    }
+
+    fn fill(
+        &mut self,
+        selector: &str,
+        text: &str,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        let selector = selector.to_string();
+        let text = text.to_string();
+        async move {
+            let page = self
+                .page
+                .as_ref()
+                .ok_or(RenderError::UnsupportedCapability("no page loaded"))?;
+            let element = page.find_element(selector.as_str()).await.map_err(|e| {
+                RenderError::NavigationFailed(format!("find_element {selector}: {e}"))
+            })?;
+            element
+                .click()
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("click {selector}: {e}")))?;
+            element
+                .type_str(text.as_str())
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("fill {selector}: {e}")))?;
+            Ok(())
+        }
+    }
+
+    fn wait_for(
+        &mut self,
+        selector: &str,
+        timeout: Duration,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        let selector = selector.to_string();
+        async move {
+            let page = self
+                .page
+                .as_ref()
+                .ok_or(RenderError::UnsupportedCapability("no page loaded"))?;
+            let deadline = Instant::now() + timeout;
+            loop {
+                if page.find_element(selector.as_str()).await.is_ok() {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(RenderError::NavigationTimeout(format!(
+                        "wait_for {selector} timed out after {timeout:?}"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    fn screenshot(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>, RenderError>> + Send {
+        async move {
+            use chromiumoxide::cdp::browser_protocol::page::{
+                CaptureScreenshotFormat, ScreenshotParams,
+            };
+            let page = self
+                .page
+                .as_ref()
+                .ok_or(RenderError::UnsupportedCapability("no page loaded"))?;
+            page.screenshot(
+                ScreenshotParams::builder()
+                    .format(CaptureScreenshotFormat::Png)
+                    .build(),
+            )
+            .await
+            .map_err(|e| RenderError::NavigationFailed(format!("screenshot: {e}")))
         }
     }
 }
@@ -932,7 +1703,12 @@ mod tests {
                 navigate: navigate_claimed,
                 ..Capabilities::default()
             },
-            policy_grants: Vec::new(),
+            policy: RenderPolicy::default(),
+            counters: Arc::new(ProxyCounters::default()),
+            robots_cache: Arc::new(nyx_fetch::RobotsCache::new()),
+            pages_done: AtomicU64::new(0),
+            profile_dir: None,
+            profile_ephemeral: false,
             audit,
             proxy_task,
         }
@@ -953,7 +1729,7 @@ mod tests {
             matches!(err, RenderError::NavigationFailed(_)),
             "got {err:?}"
         );
-        let seen = decisions.lock().unwrap();
+        let seen = decisions.lock().unwrap().snapshot();
         assert_eq!(seen.len(), 1, "exactly one audit event expected: {seen:?}");
         assert!(
             matches!(&seen[0], PolicyDecision::Deny(r) if r.contains("scheme")),
@@ -983,7 +1759,7 @@ mod tests {
             err.to_string().contains("render proxy unavailable"),
             "refusal cause should name the dead proxy, got {err:?}"
         );
-        let seen = decisions.lock().unwrap();
+        let seen = decisions.lock().unwrap().snapshot();
         assert_eq!(seen.len(), 1, "exactly one audit event expected: {seen:?}");
         assert!(
             matches!(&seen[0], PolicyDecision::Deny(r) if r.contains("proxy unavailable")),
@@ -1157,7 +1933,9 @@ mod tests {
         let (evil_port, evil_hits) = serve_counting("127.0.0.1", "EVIL");
         let (decisions, audit) = capturing_audit();
         let (proxy_host, proxy_port, _task) =
-            start_filtering_proxy(Vec::new(), audit).await.unwrap();
+            start_filtering_proxy(Vec::new(), audit, Arc::new(ProxyCounters::default()), 0)
+                .await
+                .unwrap();
         // G-01: the proxy must bind loopback only, never a LAN address.
         assert!(
             proxy_host
@@ -1202,7 +1980,10 @@ mod tests {
             rgrant("http", "127.0.0.1", Some(good_port), "http fixture"),
         ];
         let (decisions, audit) = capturing_audit();
-        let (proxy_host, proxy_port, _task) = start_filtering_proxy(grants, audit).await.unwrap();
+        let (proxy_host, proxy_port, _task) =
+            start_filtering_proxy(grants, audit, Arc::new(ProxyCounters::default()), 0)
+                .await
+                .unwrap();
 
         // CONNECT tunnel: 200, then bytes round-trip through the tunnel.
         let mut client = tokio::net::TcpStream::connect((proxy_host.as_str(), proxy_port))

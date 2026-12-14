@@ -3,10 +3,12 @@
 //!
 //! Phase 1 slice: `scrape` runs the real HTTP fetch path (`nyx-fetch`,
 //! SSRF-guarded) plus the v0 extraction pipeline (`nyx-extract`) and
-//! returns the canonical `nyx-iface` `ScrapeResult`. Browser rendering
-//! (`render=auto|always`) lands with the `nyx-render` adapter wiring; the
-//! HTTP slice reports that honestly in `usage.render_reason` instead of
-//! pretending to render.
+//! returns the canonical `nyx-iface` `ScrapeResult`. `--render always`
+//! drives the real `nyx-render` Chromium adapter (rendering behind
+//! the Gate B filtering proxy, file audit sink, robots pre-check);
+//! `--render auto` falls back to rendering only when HTTP extraction
+//! is thin ([`RENDER_AUTO_MIN_MARKDOWN_CHARS`]). Every path reports
+//! what it did honestly in `usage.render_reason`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -43,7 +45,85 @@ pub fn scrape_exit_code(error: &FetchError) -> i32 {
     }
 }
 
-/// Scrape one URL over HTTP and extract Markdown (Phase 1 slice).
+/// Minimum HTTP-extraction markdown length for `--render auto` to
+/// accept the HTTP result without rendering (Batch D Gate B wiring).
+pub const RENDER_AUTO_MIN_MARKDOWN_CHARS: u64 = 200;
+
+/// Scrape failure across HTTP/render paths (mapped to api-spec §8
+/// codes + CLI exits by [`scrape_render_error_code`] /
+/// [`scrape_render_exit_code`]).
+#[derive(Debug)]
+pub enum ScrapeRenderError {
+    /// HTTP fetch-layer failure.
+    Fetch(FetchError),
+    /// No usable browser found for a render-required scrape
+    /// (`configuration_required`): hint carries the remedy.
+    NoBrowser(String),
+    /// Browser/render-layer failure.
+    Render(nyx_render::RenderError),
+}
+
+impl std::fmt::Display for ScrapeRenderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ScrapeRenderError::Fetch(e) => write!(f, "{e}"),
+            ScrapeRenderError::NoBrowser(h) => write!(f, "{h}"),
+            ScrapeRenderError::Render(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for ScrapeRenderError {}
+
+impl From<FetchError> for ScrapeRenderError {
+    fn from(e: FetchError) -> Self {
+        ScrapeRenderError::Fetch(e)
+    }
+}
+
+impl From<nyx_render::RenderError> for ScrapeRenderError {
+    fn from(e: nyx_render::RenderError) -> Self {
+        ScrapeRenderError::Render(e)
+    }
+}
+
+/// Canonical bracket code for a scrape failure (api-spec §8 shape).
+pub fn scrape_render_error_code(error: &ScrapeRenderError) -> &'static str {
+    match error {
+        ScrapeRenderError::Fetch(e) => scrape_error_code(e),
+        ScrapeRenderError::NoBrowser(_) => "configuration_required",
+        ScrapeRenderError::Render(nyx_render::RenderError::RobotsDisallowed(_)) => {
+            "robots_disallow"
+        }
+        ScrapeRenderError::Render(nyx_render::RenderError::NavigationTimeout(_)) => "timeout",
+        ScrapeRenderError::Render(nyx_render::RenderError::BudgetExceeded(_)) => "budget_exceeded",
+        ScrapeRenderError::Render(nyx_render::RenderError::UnsupportedCapability(_)) => {
+            "configuration_required"
+        }
+        ScrapeRenderError::Render(nyx_render::RenderError::NavigationFailed(_)) => "http_error",
+        ScrapeRenderError::Render(nyx_render::RenderError::BrowserGone(_)) => "browser_gone",
+    }
+}
+
+/// CLI exit code for a scrape failure: 4 = policy/robots block,
+/// 3 = target/configuration error (incl. absent browser), matching
+/// the long-standing scrape mapping.
+pub fn scrape_render_exit_code(error: &ScrapeRenderError) -> i32 {
+    match error {
+        ScrapeRenderError::Fetch(e) => scrape_exit_code(e),
+        ScrapeRenderError::NoBrowser(_) => 3,
+        ScrapeRenderError::Render(nyx_render::RenderError::RobotsDisallowed(_))
+        | ScrapeRenderError::Render(nyx_render::RenderError::BudgetExceeded(_)) => 4,
+        ScrapeRenderError::Render(_) => 3,
+    }
+}
+
+/// Scrape one URL honoring the render mode (Phase 1, Gate B wired):
+/// `never` = HTTP only; `always` = browser render required (absent
+/// browser fails `NoBrowser`, never silently falls back to HTTP);
+/// `auto` = HTTP first, render only when extraction is thin
+/// (< [`RENDER_AUTO_MIN_MARKDOWN_CHARS`] chars), keeping the HTTP
+/// result with an honest reason if rendering is unavailable.
 ///
 /// Private/loopback targets are reachable only under a per-host
 /// [`PrivateHostGrant`] with a recorded reason (security §10
@@ -56,6 +136,79 @@ pub async fn scrape_url(
     private_grants: Vec<PrivateHostGrant>,
     robots_override: Option<RobotsOverride>,
     timeout_ms: u32,
+) -> Result<ScrapeResult, ScrapeRenderError> {
+    match render {
+        RenderMode::Always => {
+            render_scrape(
+                url,
+                only_main_content,
+                private_grants,
+                robots_override,
+                timeout_ms,
+                "render requested (--render always); rendered via Chromium".to_string(),
+            )
+            .await
+        }
+        RenderMode::Auto => {
+            let http = http_scrape(
+                url,
+                only_main_content,
+                private_grants.clone(),
+                robots_override.clone(),
+                timeout_ms,
+                None,
+            )
+            .await?;
+            if http.usage.markdown_chars >= RENDER_AUTO_MIN_MARKDOWN_CHARS {
+                Ok(http)
+            } else {
+                let thin = http.usage.markdown_chars;
+                match render_scrape(
+                    url,
+                    only_main_content,
+                    private_grants,
+                    robots_override,
+                    timeout_ms,
+                    format!(
+                        "auto: HTTP extraction thin ({thin} chars < {RENDER_AUTO_MIN_MARKDOWN_CHARS}); rendered"
+                    ),
+                )
+                .await
+                {
+                    Ok(rendered) => Ok(rendered),
+                    Err(e) => {
+                        let mut http = http;
+                        http.usage.render_reason = Some(format!(
+                            "auto: HTTP extraction thin ({thin} chars); render unavailable: {e}; HTTP result used"
+                        ));
+                        Ok(http)
+                    }
+                }
+            }
+        }
+        RenderMode::Never => {
+            let result = http_scrape(
+                url,
+                only_main_content,
+                private_grants,
+                robots_override,
+                timeout_ms,
+                None,
+            )
+            .await?;
+            Ok(result)
+        }
+    }
+}
+
+/// HTTP scrape (extract path shared by all render modes).
+async fn http_scrape(
+    url: &str,
+    only_main_content: bool,
+    private_grants: Vec<PrivateHostGrant>,
+    robots_override: Option<RobotsOverride>,
+    timeout_ms: u32,
+    render_reason: Option<String>,
 ) -> Result<ScrapeResult, FetchError> {
     let started = Instant::now();
     let opts = fetch_options(timeout_ms, private_grants, robots_override);
@@ -107,11 +260,7 @@ pub async fn scrape_url(
         source_trust: nyx_iface::SOURCE_TRUST.to_string(),
         usage: Usage {
             render: false,
-            render_reason: if render == RenderMode::Never {
-                None
-            } else {
-                Some("render requested; Phase 1 HTTP slice used (browser rendering lands with nyx-render wiring)".to_string())
-            },
+            render_reason,
             requests: outcome.requests,
             retries: 0,
             bytes_in: outcome.body.len() as u64,
@@ -120,6 +269,170 @@ pub async fn scrape_url(
             token_estimate: markdown_chars / 4,
         },
     })
+}
+
+/// Render scrape via the Chromium adapter behind the Gate B
+/// filtering proxy. Browser discovery: `$NYX_CHROMIUM_PATH`, then
+/// doctor's system-browser PATH probe, then the managed runtimes
+/// dir; absent everywhere is `NoBrowser` with a remedy hint.
+/// Audit persists to `<state_dir>/render-audit.jsonl` (state dir =
+/// `$NYX_DB` parent, else `~/.nyx`); never the discarding sink.
+async fn render_scrape(
+    url: &str,
+    only_main_content: bool,
+    private_grants: Vec<PrivateHostGrant>,
+    robots_override: Option<RobotsOverride>,
+    timeout_ms: u32,
+    render_reason: String,
+) -> Result<ScrapeResult, ScrapeRenderError> {
+    use nyx_render::BrowserRuntime as _;
+
+    let started = Instant::now();
+    let executable = discover_browser().ok_or_else(|| {
+        ScrapeRenderError::NoBrowser(
+            "no Chromium browser found: install Chromium/Chrome, set NYX_CHROMIUM_PATH, or run `nyx doctor` to see discovery paths"
+                .to_string(),
+        )
+    })?;
+    let state_dir = render_state_dir();
+    let (audit_sink, audit) =
+        match nyx_render::file_audit_sink(state_dir.join("render-audit.jsonl")) {
+            Ok(pair) => (Some(pair.0), pair.1),
+            Err(_) => {
+                let (_log, audit) = nyx_render::bounded_recording_audit(1024);
+                (None, audit)
+            }
+        };
+    let effective_timeout_ms = config_timeout_ms()
+        .unwrap_or(timeout_ms)
+        .clamp(1, MAX_SCRAPE_TIMEOUT_MS);
+    let mut grants = Vec::new();
+    for grant in &private_grants {
+        for host in &grant.hosts {
+            for scheme in ["http", "https"] {
+                grants.push(nyx_render::RenderGrant {
+                    scheme: scheme.to_string(),
+                    host: host.clone(),
+                    port: None,
+                    reason: grant.reason.clone(),
+                });
+            }
+        }
+    }
+    let policy = nyx_render::RenderPolicy {
+        grants,
+        robots_override,
+        navigation_timeout: Duration::from_millis(u64::from(effective_timeout_ms)),
+        max_pages: 1,
+        audit_dropped_counter: audit_sink.as_ref().map(|sink| sink.dropped_counter()),
+        ..nyx_render::RenderPolicy::default()
+    };
+    let cfg = nyx_render::LaunchConfig {
+        executable: Some(executable),
+        no_sandbox: std::env::var("NYX_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1"),
+        policy,
+        ..nyx_render::LaunchConfig::default()
+    };
+    let mut runtime = nyx_render::ChromiumCdpRuntime::launch_config(cfg, audit).await?;
+    runtime.navigate(url).await?;
+    let html = runtime.wait_for_settled_content().await?;
+    let final_url = runtime.page_url().await.unwrap_or_else(|| url.to_string());
+    let stats = runtime.stats();
+    let extract_opts = nyx_extract::ExtractOptions {
+        only_main_content,
+        ..nyx_extract::ExtractOptions::default()
+    };
+    let extraction = nyx_extract::extract(&html, Some(&final_url), &extract_opts);
+    let final_host = host_of(&final_url);
+    let internal = extraction
+        .links
+        .iter()
+        .filter(|link| host_of(link) == final_host)
+        .count() as u64;
+    let total = extraction.links.len() as u64;
+    let markdown_chars = extraction.markdown.chars().count() as u64;
+    let reason = if audit_sink.is_none() {
+        format!("{render_reason}; audit file unavailable, bounded in-memory audit used")
+    } else {
+        render_reason
+    };
+    Ok(ScrapeResult {
+        url: url.to_string(),
+        final_url,
+        snapshot_id: None,
+        status: 200,
+        markdown: Some(extraction.markdown),
+        links: Some(LinksInfo {
+            count: total,
+            internal,
+            external: total - internal,
+            items: extraction.links.clone(),
+        }),
+        screenshot_id: None,
+        extract: None,
+        metadata: PageMetadata {
+            title: extraction.metadata.title,
+            description: extraction.metadata.description,
+            og: extraction.metadata.og,
+            published_at: extraction.metadata.published_at,
+            lang: extraction.metadata.lang,
+            content_type: Some("text/html".to_string()),
+        },
+        source_trust: nyx_iface::SOURCE_TRUST.to_string(),
+        usage: Usage {
+            render: true,
+            render_reason: Some(reason),
+            requests: stats.connections,
+            retries: 0,
+            bytes_in: html.len() as u64,
+            duration_ms: started.elapsed().as_millis() as u64,
+            markdown_chars,
+            token_estimate: markdown_chars / 4,
+        },
+    })
+}
+
+/// Browser discovery for render scrapes (doctor-consistent):
+/// `$NYX_CHROMIUM_PATH` → system browsers on PATH → managed
+/// runtimes dir. Returns `None` (→ `NoBrowser` hint) when absent.
+fn discover_browser() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("NYX_CHROMIUM_PATH").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    let on_path = find_on_path(&SYSTEM_BROWSER_NAMES, std::env::var_os("PATH").as_deref());
+    if let Some(first) = on_path.into_iter().next() {
+        return Some(PathBuf::from(first));
+    }
+    let managed = managed_runtimes_dir();
+    if let Ok(entries) = std::fs::read_dir(&managed) {
+        let mut candidates: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        candidates.sort();
+        for dir in candidates {
+            for name in SYSTEM_BROWSER_NAMES {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// State dir for render audit persistence: `$NYX_DB` parent when set,
+/// else `~/.nyx` (doctor/store-consistent).
+fn render_state_dir() -> PathBuf {
+    if let Some(db) = std::env::var_os("NYX_DB") {
+        if let Some(parent) = Path::new(&db).parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".nyx"),
+        None => PathBuf::from(".nyx"),
+    }
 }
 
 // ---------------------------------------------------------------------------
