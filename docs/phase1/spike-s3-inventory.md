@@ -194,6 +194,57 @@ recorded only at this stage (M-E…M-I):**
   PRs once wired; complete the inventory exit criteria below
   honestly — every still-unprobed row keeps its flag `false`.
 
+### Gate A implementation (14 Dec 2026, Batch 2 Step 2): proxy pinning proven
+
+Design (review R-01, option (a)): a local Nyx filtering proxy owned by
+`nyx-render` is now the single enforcement point. Chromium is launched
+with `--proxy-server` pointing at it (bound to the machine's
+non-loopback local IP — Chrome implicitly bypasses proxies for
+loopback targets, which spike run 49279648693 proved empirically:
+zero proxy decisions while denied traffic flowed direct), the
+loopback bypass is removed (`<-loopback>`), and DoH/browser resolvers
+are disabled (`DnsOverHttps,AsyncDns,BuiltInDnsClient` +
+`--disable-dns-over-https`). The proxy resolves each CONNECT /
+absolute-URI target **once**, classifies with the shared `nyx-fetch`
+SSRF classifier under exact scheme+host+port `RenderGrant`s (blank
+reason = no grant), **connects to a pinned validated IP** (never
+re-resolves), then tunnels or forwards. Every decision (allow/deny)
+is emitted through the runtime's audit callback, including the
+sandbox-downgrade startup warning. `capabilities.navigate` is
+dynamic: claimed only while the proxy task is alive; proxy death
+fails navigation closed. Superseded pages are closed explicitly.
+CDP Fetch interception was **removed**: the proxy supersedes it — a
+check-then-continue design re-resolves in Chromium (TOCTOU R-01) and
+covers only the page session (R-02), while the proxy pins and sees
+all egress classes (workers, WebSockets via CONNECT/upgrade,
+popups/OOPIF) because the browser itself is pointed at it.
+
+Delivery bug found by spike evidence (run 49281207742, `/proc`
+cmdline dump): chromiumoxide prepends `--` to every config arg, so
+our `--proxy-server=…` arrived as `----proxy-server=…` and was inert
+(zero audit decisions, denied hits landing). Fixed by passing bare
+`name=value` switch bodies; the green run's cmdline shows the correct
+`--proxy-server=http://10.1.0.97:44483`.
+
+Evidence: [49281713186](https://github.com/20Youssef10/nyx/actions/runs/49281713186)
+**green** on pinned Chrome-for-Testing 159.0.8154.59 with the zip
+SHA-256 now **asserted** in-workflow (`90a50ae5…a423`, `sha256sum -c`
+OK). The strengthened test proves: positive control (granted
+same-origin worker's fetch to the formerly-denied host succeeds and
+registers hits — attribution anchor the previous run lacked), denied
+img/script/worker-fetch/WebSocket produce **zero** new hits on the
+counting server with deterministic settle (worker/ws state polling,
+no fixed sleep), direct denied navigation refused, and proxy death
+drops the capability claim + fails navigation closed.
+
+Still not proven (unchanged): redirect-to-private *during* load,
+service-worker network paths, prerender/speculation, preconnect
+socket pooling, robots pre-check for rendered navigations (Gate B
+M-H), per-principal contexts (M-H), request/byte accounting (M-G).
+Gate B items M-E…M-I above remain Phase-1-exit blockers and are not
+implemented by this step. The sandbox-on launch path still has no CI
+cell (M-F); the spike cell's `--no-sandbox` remains container-only.
+
 ## Exit criteria
 
 - [ ] Inventory table completed with per-capability evidence (CI run links,
@@ -208,8 +259,11 @@ recorded only at this stage (M-E…M-I):**
 
 **Status:** planned 13 Dec 2026; chromiumoxide pin verified
 (`=0.9.1`, rust-version 1.85). Adapter code landed (Phase 1 skeleton,
-capability-off per M1); **14 Dec 2026 (Batch 2 Step 1): CDP Fetch
-interception implemented and proven against pinned Chrome-for-Testing
-159.0.8154.59 in the `s3-spike` workflow (run 49262816387 green) —
-`navigate` capability claimed on the enforced path only; all other
-inventory rows still unprobed.**
+capability-off per M1). **14 Dec 2026 (Batch 2): Fetch-interception
+spike proven (49262816387), then security re-review NO-GO →
+containment (`navigate=false` everywhere) → Gate A filtering proxy
+implemented, Fetch interception removed (proxy supersedes), proven
+green on pinned Chrome-for-Testing 159.0.8154.59 with asserted
+SHA-256 (run 49281713186): `navigate` claimed only while the pinning
+proxy is alive. All other inventory rows still unprobed; Gate B
+(M-E…M-I) remains before Phase 1 exit.**

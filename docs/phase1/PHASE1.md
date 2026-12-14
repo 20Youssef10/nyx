@@ -101,3 +101,25 @@ S4 (render settle thresholds) and S5 (memory profile → NFR-5 target) run
   Still quota-blocked at commit time: `Cargo.lock` re-commit (harvest
   from the next green ubuntu leg), `baselines.json` population (needs
   the first fidelity artefact), and the first bench nightly.
+  *Verified same day after quota returned:* diet run
+  [49268488355](https://github.com/20Youssef10/nyx/actions/runs/49268488355)
+  green with `test-platform` correctly skipped on push; lock harvested
+  and committed (`9cc65a1`, locked green run
+  [49272003852](https://github.com/20Youssef10/nyx/actions/runs/49272003852));
+  bench nightly [49272921198](https://github.com/20Youssef10/nyx/actions/runs/49272921198)
+  green with the baseline gate armed and passing (all means 1.0 on the
+  skeleton-identical slice-1 corpus — alignment evidence, not external
+  validity).
+- 14 Dec 2026: **Batch 2** — NyxBench slice 1 (harness crate, scorer v1
+  with QA P0/P1 fixes, fixture server v1, 14-scored-page corpus +
+  ledger, nightly fidelity-replay + scrape-smoke, committed baselines)
+  and the render-path **Gate A filtering proxy** (resolve-once +
+  pinned-IP enforcement for all browser egress, dynamic navigate
+  capability, audit callback; Fetch interception removed as
+  superseded), proven on pinned Chrome-for-Testing 159.0.8154.59 in
+  the `s3-spike` workflow
+  [49281713186](https://github.com/20Youssef10/nyx/actions/runs/49281713186)
+  (SHA-256 asserted; positive control + zero denied hits incl.
+  worker/WebSocket probes). Security verdict + Gate A/B lists recorded
+  in `spike-s3-inventory.md`; Gate B (M-E…M-I) remains before Phase 1
+  exit. Phase 1 exit is **not** declared.
