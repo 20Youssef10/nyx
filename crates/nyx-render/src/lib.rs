@@ -921,6 +921,30 @@ mod tests {
     }
 
     #[test]
+    fn proxy_policy_rebinding_successive_answers() {
+        // Cheap rebinding evidence (M-A residual): the same host
+        // answered public on one connection (allowed, pinned to that
+        // answer) and private on the next must deny — classification
+        // runs per-connection on that connection's own answer set,
+        // never a cached earlier verdict.
+        let public: IpAddr = "8.8.8.8".parse().unwrap();
+        let private: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            proxy_policy_decision("https", "rebind.example", 443, &[public], &[]),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            proxy_policy_decision("https", "rebind.example", 443, &[private], &[]),
+            PolicyDecision::Deny(_)
+        ));
+        // And a mixed rebinding answer denies outright.
+        assert!(matches!(
+            proxy_policy_decision("https", "rebind.example", 443, &[public, private], &[]),
+            PolicyDecision::Deny(_)
+        ));
+    }
+
+    #[test]
     fn proxy_policy_grant_matching() {
         let public: IpAddr = "8.8.8.8".parse().unwrap();
         let private: IpAddr = "10.0.0.1".parse().unwrap();
