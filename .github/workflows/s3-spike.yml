@@ -17,7 +17,7 @@ jobs:
   s3:
     name: s3 (real Chromium + filtering proxy)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       # Pinned Chrome-for-Testing build (Stable channel, verified
       # 14 Dec 2026 via last-known-good-versions.json). The distribution
@@ -47,6 +47,20 @@ jobs:
           # Chromium sandbox (zygote exits 134 without it — observed in
           # run 49261432170). Container-only risk acceptance, scoped to
           # this throwaway spike cell; Fetch policy still applies.
+          # Test output includes SETTLE_MEASURE lines (Spike S4 evidence)
+          # and per-leg Gate B assertions (Batch D); read the log.
           NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
           NYX_CHROMIUM_NO_SANDBOX=1 \
             cargo test -p nyx-render launch_and_navigate_real_chromium -- --ignored --nocapture
+
+      - name: Sandbox-on launch attempt (environment finding, non-blocking)
+        continue-on-error: true
+        shell: bash
+        run: |
+          # Expected to FAIL in this container (no usable Chromium sandbox);
+          # the outcome is recorded evidence for M-F, not a gate. A pass
+          # here would mean sandbox-on works in CI after all.
+          set +e
+          NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
+            cargo test -p nyx-render sandbox_on_launch_smoke -- --ignored --nocapture
+          echo "SANDBOX_ON_SMOKE_EXIT=$?"

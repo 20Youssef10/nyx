@@ -1320,6 +1320,22 @@ impl ChromiumCdpRuntime {
         page.url().await.ok().flatten()
     }
 
+    /// Close the current page and terminate the browser process
+    /// cleanly (profile-dir persistence legs rely on a real shutdown
+    /// so locks flush before a same-dir relaunch).
+    pub async fn close(&mut self) -> Result<(), RenderError> {
+        if let Some(page) = self.page.take() {
+            let _ = page.close().await;
+        }
+        if let Some(browser) = self.browser.take() {
+            browser
+                .close()
+                .await
+                .map_err(|e| RenderError::BrowserGone(format!("browser close: {e}")))?;
+        }
+        Ok(())
+    }
+
     /// Poll page content until non-empty and stable across two
     /// consecutive polls (Spike S4 settle helper), bounded by
     /// [`SETTLE_TIMEOUT_MS`]; on timeout the last non-empty content
@@ -2094,11 +2110,41 @@ mod tests {
              catch (e) {{ self.postMessage('fetch-error'); }} }};"
         );
         let evil_base_thread = evil_base.clone();
+        let sw_js = format!(
+            "self.addEventListener('install', (e) => {{ self.skipWaiting(); }});\
+             self.addEventListener('activate', (e) => {{ e.waitUntil(self.clients.claim()); }});\
+             self.addEventListener('fetch', (e) => {{ \
+               if (e.request.url.includes('/sw-data')) {{ \
+                 e.respondWith((async () => {{ \
+                   try {{ const r = await fetch('{evil_base}data'); \
+                     return new Response(r.ok ? 'sw-ok' : 'sw-http-' + r.status); }} \
+                   catch (err) {{ return new Response('sw-fetch-error'); }} \
+                 }})()); \
+               }} \
+             }});"
+        );
+        let actions_html = format!(
+            "<html><head><title>Actions</title></head><body><h1>Actions</h1>\
+             <button id=\"counter-btn\">count</button><span id=\"counter\">0</span>\
+             <input id=\"name\" type=\"text\">\
+             <button id=\"popup-btn\">popup</button>\
+             <script>\
+             document.getElementById('counter-btn').onclick = () => {{ const c=document.getElementById('counter'); c.textContent = String(Number(c.textContent) + 1); }};\
+             document.getElementById('popup-btn').onclick = () => {{ window.open('{evil_base}popup', '_blank'); }};\
+             setTimeout(() => {{ const d=document.createElement('div'); d.id='delayed'; d.textContent='here'; document.body.appendChild(d); }}, 800);\
+             </script></body></html>"
+        );
+        let settle_html = "<html><head><title>Settle</title></head><body><div id=\"ready\">loading</div><script>\
+             setTimeout(() => {{ document.getElementById('ready').textContent = 'SETTLE-READY'; }}, 400);\
+             setTimeout(() => {{ document.getElementById('ready').textContent = 'SETTLE-READY MORE'; }}, 900);\
+             </script></body></html>";
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let body = body.clone();
                 let worker_js = worker_js.clone();
+                let sw_js = sw_js.clone();
+                let actions_html = actions_html.clone();
                 let evil_base = evil_base_thread.clone();
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 8192];
@@ -2115,6 +2161,12 @@ mod tests {
                     }
                     let (text, ctype) = if path.starts_with("/w.js") {
                         (worker_js.as_str(), "application/javascript")
+                    } else if path.starts_with("/sw.js") {
+                        (sw_js.as_str(), "application/javascript")
+                    } else if path.starts_with("/actions") {
+                        (actions_html.as_str(), "text/html")
+                    } else if path.starts_with("/settle") {
+                        (settle_html, "text/html")
                     } else {
                         (body.as_str(), "text/html")
                     };
@@ -2159,6 +2211,28 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Launch a runtime sharing `dir` as user_data_dir (profile leg).
+    async fn nyx_render_cfg(
+        exe: Option<PathBuf>,
+        no_sandbox: bool,
+        dir: &PathBuf,
+        good_port: u16,
+    ) -> ChromiumCdpRuntime {
+        let cfg = super::LaunchConfig {
+            executable: exe,
+            no_sandbox,
+            policy: super::RenderPolicy {
+                grants: vec![rgrant("http", "127.0.0.1", Some(good_port), "profile leg")],
+                ..super::RenderPolicy::default()
+            },
+            user_data_dir: Some(dir.clone()),
+            ephemeral_profile: false,
+        };
+        ChromiumCdpRuntime::launch_config(cfg, capturing_audit().1)
+            .await
+            .unwrap()
     }
 
     /// S3 inventory execution point (Gate A strengthened): positive
@@ -2406,6 +2480,312 @@ mod tests {
             "redirect hop reached the denied network"
         );
 
+        // ---- Gate B legs (Batch D): settle timing, service worker,
+        // popup, iframe, hostname-DNS, actions, profile persistence,
+        // counting-UDP. Each leg snapshots the denied-host hit counter
+        // and asserts zero delta (attribution by counting server).
+        let deny_hits_now = || evil_hits.load(Ordering::SeqCst);
+
+        // Settle measurements (Spike S4): goto -> first SETTLE-READY
+        // content, 3 reps on the /settle fixture (400ms delayed text).
+        for rep_idx in 0..3 {
+            let t0 = std::time::Instant::now();
+            rt.navigate(&format!("{base}settle")).await.unwrap();
+            let settle_page = rt.page.clone().expect("settle page");
+            let ready = poll_until(
+                || async {
+                    let c = eval_string(
+                        &settle_page,
+                        "document.getElementById('ready')?.textContent",
+                    )
+                    .await;
+                    match c.as_deref() {
+                        Some(t) if t.contains("SETTLE-READY") => Some(()),
+                        _ => None,
+                    }
+                },
+                Duration::from_secs(10),
+            )
+            .await;
+            assert!(
+                ready.is_some(),
+                "settle fixture never became ready (rep {rep_idx})"
+            );
+            eprintln!(
+                "SETTLE_MEASURE rep={rep_idx} ready_ms={}",
+                t0.elapsed().as_millis()
+            );
+            drop(settle_page);
+        }
+
+        // Service-worker egress leg: SW (same-origin) fetches the
+        // denied host; the fetch must fail at the proxy with zero hits.
+        {
+            let before = deny_hits_now();
+            rt.navigate(&base).await.unwrap();
+            let page = rt.page.clone().expect("page");
+            let _ = eval_string(&page, "window.__nyxSw = 'pending'").await;
+            let _ = eval_string(
+                &page,
+                "navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready)
+                 .then(() => fetch('/sw-data')).then((r) => r.text())
+                 .then((t) => { window.__nyxSw = t; })
+                 .catch((e) => { window.__nyxSw = 'register-or-fetch-error:' + e.message; })",
+            )
+            .await;
+            let outcome = poll_until(
+                || async {
+                    let v = eval_string(&page, "window.__nyxSw").await;
+                    match v.as_deref() {
+                        Some(t) if t != "pending" => Some(t.to_string()),
+                        _ => None,
+                    }
+                },
+                Duration::from_secs(15),
+            )
+            .await;
+            assert_eq!(
+                outcome.as_deref(),
+                Some("sw-fetch-error"),
+                "SW fetch to denied host should fail at the proxy, audit: {:?}",
+                denied_decisions.lock().unwrap()
+            );
+            assert_eq!(
+                deny_hits_now(),
+                before,
+                "SW egress reached the denied network"
+            );
+            drop(page);
+        }
+
+        // Popup leg: trusted click (CDP input via the actions API)
+        // opens a denied-host popup; zero hits must arrive.
+        {
+            let before = deny_hits_now();
+            rt.navigate(&base).await.unwrap();
+            let page = rt.page.clone().expect("page");
+            let _ = eval_string(
+                &page,
+                &format!(
+                    "const b = document.createElement('button'); b.id = 'popup-btn'; \
+                     b.textContent = 'popup'; \
+                     b.onclick = () => window.open('{evil_base}popup', '_blank'); \
+                     document.body.appendChild(b); 'injected'"
+                ),
+            )
+            .await;
+            drop(page);
+            rt.click("#popup-btn").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(
+                deny_hits_now(),
+                before,
+                "popup navigation reached the denied network"
+            );
+        }
+
+        // Iframe leg: a dynamically-added denied-host subframe must
+        // produce zero hits.
+        {
+            let before = deny_hits_now();
+            let page = rt.page.clone().expect("page");
+            let _ = eval_string(
+                &page,
+                &format!(
+                    "const f = document.createElement('iframe'); f.src = '{evil_base}frame'; \
+                     document.body.appendChild(f); 'framed'"
+                ),
+            )
+            .await;
+            drop(page);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(
+                deny_hits_now(),
+                before,
+                "iframe subframe reached the denied network"
+            );
+        }
+
+        // Hostname-DNS leg: `localhost` exact-host+port grant loads;
+        // the same navigation without the grant is policy-denied
+        // (resolver path through the proxy, not IP literals only).
+        {
+            let localhost_base = format!("http://localhost:{good_port}/");
+            let err = rt.navigate(&localhost_base).await.unwrap_err();
+            assert!(
+                err.to_string().contains("blocked by render policy"),
+                "ungranted localhost navigation should be refused by policy, got {err:?}"
+            );
+            let mut rt_local = ChromiumCdpRuntime::launch_with_policy(
+                exe.as_deref(),
+                vec![
+                    rgrant("http", "localhost", Some(good_port), "s3 hostname leg"),
+                    rgrant(
+                        "http",
+                        "127.0.0.1",
+                        Some(good_port),
+                        "s3 hostname subresources",
+                    ),
+                ],
+                capturing_audit().1,
+            )
+            .await
+            .unwrap();
+            rt_local.navigate(&localhost_base).await.unwrap();
+            let html = rt_local.page_content().await.unwrap();
+            assert!(
+                html.contains("NyxS3Fixture"),
+                "granted localhost navigation did not load the fixture: {html}"
+            );
+            rt_local.close().await.unwrap();
+        }
+
+        // Actions legs: click increments, fill writes the value,
+        // wait_for observes the delayed element, screenshot is PNG.
+        {
+            rt.navigate(&format!("{base}actions")).await.unwrap();
+            let page = rt.page.clone().expect("actions page");
+            rt.click("#counter-btn").await.unwrap();
+            let counted = poll_until(
+                || async {
+                    let v =
+                        eval_string(&page, "document.getElementById('counter')?.textContent").await;
+                    (v.as_deref() == Some("1")).then_some(())
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(counted.is_some(), "click did not increment the counter");
+            rt.fill("#name", "NyxActions").await.unwrap();
+            let filled = poll_until(
+                || async {
+                    let v = eval_string(&page, "document.getElementById('name')?.value").await;
+                    (v.as_deref() == Some("NyxActions")).then_some(())
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(filled.is_some(), "fill did not write the input value");
+            let t0 = std::time::Instant::now();
+            rt.wait_for("#delayed", Duration::from_secs(5))
+                .await
+                .unwrap();
+            eprintln!(
+                "SETTLE_MEASURE wait_for_delayed_ms={}",
+                t0.elapsed().as_millis()
+            );
+            let png = rt.screenshot().await.unwrap();
+            assert!(
+                png.len() > 8 && png[..4] == [0x89, b'P', b'N', b'G'],
+                "screenshot is not PNG ({} bytes)",
+                png.len()
+            );
+            drop(page);
+        }
+
+        // Profile persistence leg: localStorage survives a relaunch
+        // sharing one user_data_dir (ephemeral dirs are per-launch).
+        {
+            let dir = std::env::temp_dir().join(format!("nyx-profile-leg-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let make_cfg = |dir: &PathBuf| nyx_render_cfg(exe.clone(), no_sandbox, dir, good_port);
+            let mut rt_p1 = make_cfg(&dir).await;
+            rt_p1.navigate(&base).await.unwrap();
+            let p1 = rt_p1.page.clone().expect("profile page");
+            let _ = eval_string(
+                &p1,
+                "localStorage.setItem('nyx-profile', 'persisted'); 'set'",
+            )
+            .await;
+            drop(p1);
+            rt_p1.close().await.unwrap();
+            drop(rt_p1);
+            let mut rt_p2 = make_cfg(&dir).await;
+            rt_p2.navigate(&base).await.unwrap();
+            let p2 = rt_p2.page.clone().expect("profile page 2");
+            let stored = eval_string(&p2, "localStorage.getItem('nyx-profile')").await;
+            assert_eq!(
+                stored.as_deref(),
+                Some("persisted"),
+                "localStorage did not survive relaunch with same user_data_dir"
+            );
+            drop(p2);
+            rt_p2.close().await.unwrap();
+            drop(rt_p2);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Counting-UDP leg (M-K): a UDP listener sanity-checks its own
+        // counter, then a WebRTC attempt must deliver zero packets.
+        {
+            use std::net::UdpSocket;
+            let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let udp_addr = listener.local_addr().unwrap();
+            let udp_port = udp_addr.port();
+            let udp_hits = Arc::new(AtomicUsize::new(0));
+            let udp_thread = Arc::clone(&udp_hits);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                loop {
+                    match listener.recv_from(&mut buf) {
+                        Ok(_) => {
+                            udp_thread.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            // Counter sanity: a direct packet must be counted.
+            let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+            sender.send_to(b"ping", udp_addr).unwrap();
+            let sanity = poll_until(
+                || async { (udp_hits.load(Ordering::SeqCst) >= 1).then_some(()) },
+                Duration::from_secs(3),
+            )
+            .await;
+            assert!(
+                sanity.is_some(),
+                "UDP counting listener never counted its sanity packet"
+            );
+            let before_udp = udp_hits.load(Ordering::SeqCst);
+            rt.navigate(&base).await.unwrap();
+            let page = rt.page.clone().expect("udp page");
+            let _ = eval_string(&page, "window.__nyxIce = 'pending'").await;
+            let _ = eval_string(
+                &page,
+                &format!(
+                    "(async () => {{ try {{ \
+                       const pc = new RTCPeerConnection({{ iceServers: [{{ urls: 'stun:127.0.0.1:{udp_port}' }}] }}); \
+                       pc.createDataChannel('x'); \
+                       const offer = await pc.createOffer(); \
+                       await pc.setLocalDescription(offer); \
+                       pc.onicecandidate = (e) => {{ if (!e.candidate) window.__nyxIce = 'done'; }}; \
+                     }} catch (e) {{ window.__nyxIce = 'error:' + e.message; }} }})()"
+                ),
+            )
+            .await;
+            let _ = poll_until(
+                || async {
+                    let v = eval_string(&page, "window.__nyxIce").await;
+                    match v.as_deref() {
+                        Some(t) if t != "pending" => Some(t.to_string()),
+                        _ => None,
+                    }
+                },
+                Duration::from_secs(8),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let ice_state = eval_string(&page, "window.__nyxIce").await;
+            assert_eq!(
+                udp_hits.load(Ordering::SeqCst),
+                before_udp,
+                "WebRTC produced direct UDP packets (ice state: {ice_state:?})"
+            );
+            drop(page);
+            drop(sender);
+        }
+
         // Enforcement health (its own segment, correctly labelled):
         // killing the proxy task drops the capability claim and
         // navigation then fails closed at the proxy-alive pre-check —
@@ -2430,6 +2810,33 @@ mod tests {
         assert!(
             err.to_string().contains("render proxy unavailable"),
             "proxy-down refusal cause should be proxy-unavailable, got {err:?}"
+        );
+    }
+
+    /// Sandbox-on launch smoke (Gate B M-F evidence leg): the s3-spike
+    /// workflow runs this expecting failure in its container (no usable
+    /// Chromium sandbox there); a pass means the sandbox works.
+    #[tokio::test]
+    #[ignore = "requires a Chromium binary; set NYX_CHROMIUM_PATH"]
+    async fn sandbox_on_launch_smoke() {
+        let exe = std::env::var_os("NYX_CHROMIUM_PATH").map(PathBuf::from);
+        let (base, good_port, _evil_base, _evil_port, _hits) = serve_s3_fixture();
+        let mut rt = ChromiumCdpRuntime::launch_with_policy(
+            exe.as_deref(),
+            vec![rgrant(
+                "http",
+                "127.0.0.1",
+                Some(good_port),
+                "sandbox-on smoke",
+            )],
+            capturing_audit().1,
+        )
+        .await
+        .expect("sandbox-on launch");
+        rt.navigate(&base).await.expect("sandbox-on navigate");
+        assert!(
+            rt.page_content().await.unwrap().contains("NyxS3Fixture"),
+            "sandbox-on fixture page did not load"
         );
     }
 
