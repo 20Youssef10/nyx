@@ -138,6 +138,62 @@ covered by design, not yet exercised), screencast, input, profiles,
 PDF, downloads — every other inventory row below remains unprobed,
 and `navigate` is the only capability claimed.
 
+### Security re-review verdict (14 Dec 2026, Batch 2 follow-up)
+
+Full review: `docs/phase1/reviews/security-render-review.md`.
+**Verdict: NO-GO for `navigate=true` as a security-bearing capability;
+GO for retaining the Batch 2 work as implementation-in-progress
+behind the `nyx-render` library boundary.** The green run above
+(49262816387) keeps its evidentiary value within stated limits — it
+proves page-session Fetch interception failed img/script subresources
+pre-connection on one fixture — with these limits now explicit:
+no positive control (the counting server was never shown to register
+a hit when allowed), sleep-based completion (fixed 500ms wait), and
+no coverage of workers/service workers/WebSockets/popups/prerender/
+OOPIF, DNS-rebinding TOCTOU (policy decided on Nyx's resolver answer;
+Chromium re-resolves freely after `continueRequest`), or DoH.
+
+Containment (same day): `capabilities.navigate` reverted to `false`
+on **every** launch path (`launch`, `launch_with_policy`,
+`launch_no_sandbox*`) and `navigate()` refuses honestly until Gate A
+lands; overclaiming doc comments corrected to the exact scope above.
+
+**Gate A — before any CLI/server/MCP wiring or external
+`navigate=true` claim (M-A…M-D):**
+
+- M-A: close DNS TOCTOU — filtering proxy with resolve-once/pin
+  (preferred; also solves M-B) or proven host-resolver-rules design;
+  disable DoH in all launch variants; rebinding counting-server test.
+- M-B: prove or enforce full target coverage (auto-attach workers/SW/
+  OOPIF/popups/prerender with per-session arming fail-closed, or
+  browser-level disablement) with counting-server contract tests
+  (worker fetch, WS handshake, `window.open`, iframe, redirect).
+- M-C: listener lifecycle — register before `Fetch.enable` with a
+  readiness barrier; monitor task health in `capabilities()` and
+  pre-navigation checks; close superseded pages; arming failures are
+  navigation errors, never silent task exit.
+- M-D: strengthen the spike test (positive control, deterministic
+  completion signal instead of sleep, redirect/worker/WS cases) and
+  assert the pinned Chrome SHA-256 in the workflow.
+
+**Gate B — before Phase 1 exit (render wired into sessions/scrape),
+recorded only at this stage (M-E…M-I):**
+
+- M-E: per-navigation/session-scoped grants with surface audit stamps;
+  consider origin-scoped (scheme/host/port) grants for IP-literal
+  hosts; document the punycode requirement for grant hosts.
+- M-F: no-sandbox only via operator config grant + startup warning +
+  audit event + `nyx doctor` reporting; env var confined to
+  tests/CI; add a sandbox-on CI cell.
+- M-G: navigation deadline + bounded policy concurrency;
+  request/byte accounting into budgets; deny-reason logging.
+- M-H: robots pre-check for rendered navigations; per-principal
+  browser contexts (no shared cookie/cache bleed); decide
+  `intercept` capability semantics vs internal Fetch use.
+- M-I: promote the s3 cell to a required gate for render-touching
+  PRs once wired; complete the inventory exit criteria below
+  honestly — every still-unprobed row keeps its flag `false`.
+
 ## Exit criteria
 
 - [ ] Inventory table completed with per-capability evidence (CI run links,
