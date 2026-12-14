@@ -89,3 +89,15 @@ S4 (render settle thresholds) and S5 (memory profile → NFR-5 target) run
   [49254558032](https://github.com/20Youssef10/nyx/actions/runs/49254558032)
   incl. `msrv` green (`--locked`); Security
   [49254557990](https://github.com/20Youssef10/nyx/actions/runs/49254557990) green.
+- 14 Dec 2026: **CI diet committed, verification pending quota reset**
+  (no run ids claimed): per-push/PR Rust gate is now lint + msrv +
+  ubuntu test + gen; macOS (10× minutes)/Windows (2×) legs moved to a
+  weekly `test-platform` job (schedule + dispatch only — platform
+  cells are Phase 1 exit evidence, not per-push gates); Security
+  workflow path-filtered to lockfile/workflow changes + weekly sweep;
+  pip caching on install jobs (npm caching skipped: no lockfile
+  committed). Rationale: the 3-OS per-push matrix plus source-built
+  cargo-audit exhausted the private-repo Actions quota within days.
+  Still quota-blocked at commit time: `Cargo.lock` re-commit (harvest
+  from the next green ubuntu leg), `baselines.json` population (needs
+  the first fidelity artefact), and the first bench nightly.
