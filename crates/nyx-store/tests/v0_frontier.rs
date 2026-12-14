@@ -292,8 +292,9 @@ async fn claim_query_plan_uses_claim_index() {
     .unwrap();
     let details: Vec<String> = rows.iter().map(|r| r.get::<String, _>("detail")).collect();
     assert!(
-        details.iter().any(|d| d.contains("SCAN frontier")
-            && !d.contains("USING INDEX")),
+        details
+            .iter()
+            .any(|d| d.contains("SCAN frontier") && !d.contains("USING INDEX")),
         "claim query must not full-scan frontier, got: {details:?}"
     );
     assert!(
