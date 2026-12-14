@@ -35,3 +35,12 @@ the nightly NyxBench gates (markdown fidelity, throughput floors).
   fidelity-replay (blocking vs baseline) and scrape-smoke (blocking
   taxonomy); artefacts retained 30 days, methodology appended to the
   step summary. PR CI compiles/tests the harness via the workspace.
+
+**Not yet delivered (declared, plan §4.4 later slices):** the
+`server-ceiling` suite (≥120 pps preflight, §3.3 step 6) and the 100k
+generator (`corpora/generate_fixture.py` + `fixture100k.expected.json`)
+do not exist yet — the `/gen/<host>/<n>` serving routes are in place,
+but reachable-set hash validation lands with the crawl suites.
+Throughput, crawl-100k/kill-9, soak and competitor suites are likewise
+absent until their slices land; the nightly above is exactly
+fidelity-replay + scrape-smoke and nothing more.
