@@ -1148,7 +1148,13 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_denies_connect_without_connecting() {
-        let (evil_port, evil_hits) = serve_counting("127.0.0.2", "EVIL");
+        // Bind 127.0.0.1, not 127.0.0.2: macOS serves only 127.0.0.1 on
+        // loopback by default (127.0.0.0/8 aliases need root), so the
+        // 127.0.0.2 bind fails EADDRNOTAVAIL there (Batch C2 platform
+        // evidence, run 49348725889). The deny path is unchanged: no
+        // grant covers this private target, so the proxy must 403
+        // without connecting (hits stay 0), distinct by port.
+        let (evil_port, evil_hits) = serve_counting("127.0.0.1", "EVIL");
         let (decisions, audit) = capturing_audit();
         let (proxy_host, proxy_port, _task) =
             start_filtering_proxy(Vec::new(), audit).await.unwrap();
@@ -1165,7 +1171,7 @@ mod tests {
         client
             .write_all(
                 format!(
-                    "CONNECT 127.0.0.2:{evil_port} HTTP/1.1\r\nHost: 127.0.0.2:{evil_port}\r\n\r\n"
+                    "CONNECT 127.0.0.1:{evil_port} HTTP/1.1\r\nHost: 127.0.0.1:{evil_port}\r\n\r\n"
                 )
                 .as_bytes(),
             )
