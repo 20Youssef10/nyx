@@ -14,11 +14,20 @@
 //! behaviour is deterministic under test; production callers pass
 //! [`now_unix`]. Times are stored as INTEGER unix seconds in the spike
 //! schema (Phase 1 proper uses RFC 3339 TEXT per data-model).
+//!
+//! **v0 expansion (Phase 1 batch 1)** keeps the S1 API intact and adds a
+//! versioned schema (`schema_migrations`: v1 spike tables, then v2 crawl
+//! tables), a content-addressed blob store under `<db_dir>/blobs/`
+//! (write-if-absent, DB row inserted only after the blob file lands —
+//! data-model §4.4), and durable frontier operations following the same
+//! S1 patterns (per-process write lock, busy-retry, guarded `UPDATE`),
+//! which is what makes crawl resume-after-stop/crash safe.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 
@@ -64,6 +73,10 @@ pub enum StoreError {
     Busy,
     /// Caller does not currently hold the scheduler lease.
     LeaseLost,
+    /// Blob-store filesystem failure.
+    Io(std::io::Error),
+    /// Snapshot id is not `sha256:<64 hex chars>`.
+    InvalidSnapshotId(String),
 }
 
 impl std::fmt::Display for StoreError {
@@ -72,6 +85,10 @@ impl std::fmt::Display for StoreError {
             StoreError::Sqlx(e) => write!(f, "store error: {e}"),
             StoreError::Busy => write!(f, "storage busy: retry budget exhausted"),
             StoreError::LeaseLost => write!(f, "scheduler lease not held by caller"),
+            StoreError::Io(e) => write!(f, "blob store io error: {e}"),
+            StoreError::InvalidSnapshotId(id) => {
+                write!(f, "invalid snapshot id (want sha256:<64 hex>): {id}")
+            }
         }
     }
 }
@@ -109,6 +126,63 @@ pub struct JobClaim {
     pub fencing_token: i64,
 }
 
+/// A claimed frontier URL: transitioned to `fetching` under an owner,
+/// guarded by `fencing_token` (stale owners cannot complete it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontierClaim {
+    /// Owning crawl job.
+    pub job_id: String,
+    /// Canonical URL claimed.
+    pub url: String,
+    /// Depth of the URL in the crawl tree (seeds = 0).
+    pub depth: i64,
+    /// Attempts made before this claim (0 on first fetch).
+    pub attempts: i64,
+    /// Fencing token issued with this claim.
+    pub fencing_token: i64,
+}
+
+/// Outcome recorded by [`Store::complete_frontier`] for a claim.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrontierOutcome {
+    /// Page fetched and stored.
+    Success {
+        /// HTTP status code.
+        status: i64,
+        /// URL after redirects.
+        final_url: String,
+        /// Snapshot id from `put_snapshot`, when a body was stored.
+        snapshot_id: Option<String>,
+        /// SimHash-64 over normalised extracted text (stored bit-cast
+        /// to the signed column).
+        simhash: u64,
+    },
+    /// Fetch failed; `retryable` failures requeue with backoff while
+    /// attempts < 3, everything else terminates as `failed`.
+    Failure {
+        /// Machine-readable failure kind (`timeout`, `ssrf_blocked`,
+        /// `http_503`, … mapped to api-spec §8 codes by surfaces).
+        error_kind: String,
+        /// Whether a retry is worthwhile (transport/timeout/5xx).
+        retryable: bool,
+        /// HTTP status when the failure came with a response.
+        status: Option<i64>,
+    },
+}
+
+/// Frontier row counts per state for one job.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrontierCounts {
+    /// Queued (claimable when due).
+    pub queued: i64,
+    /// Currently claimed (`fetching`).
+    pub fetching: i64,
+    /// Completed successfully.
+    pub done: i64,
+    /// Terminally failed.
+    pub failed: i64,
+}
+
 /// SQLite-backed spike store. One `Store` per process personality; several
 /// processes may share one database file (WAL arbitrates).
 #[derive(Clone)]
@@ -116,6 +190,7 @@ pub struct Store {
     pool: SqlitePool,
     write_lock: Arc<tokio::sync::Mutex<()>>,
     max_retries: u32,
+    blobs_dir: PathBuf,
 }
 
 const SCHEMA: [&str; 6] = [
@@ -168,6 +243,45 @@ const SCHEMA: [&str; 6] = [
     )",
 ];
 
+/// v2 (Phase 1 batch 1): crawl tables. `pages.simhash` stores the
+/// SimHash-64 bit-cast to signed (SQLite INTEGER is signed 64-bit);
+/// decode with `as u64`.
+const SCHEMA_V2: [&str; 4] = [
+    "CREATE TABLE IF NOT EXISTS snapshots (
+        snapshot_id TEXT PRIMARY KEY,
+        content_type TEXT,
+        size_bytes INTEGER NOT NULL,
+        blob_relpath TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS pages (
+        job_id TEXT NOT NULL,
+        url TEXT NOT NULL,
+        final_url TEXT,
+        status INTEGER,
+        snapshot_id TEXT,
+        simhash INTEGER,
+        error_kind TEXT,
+        fetched_at INTEGER NOT NULL,
+        PRIMARY KEY (job_id, url)
+    )",
+    "CREATE TABLE IF NOT EXISTS frontier (
+        job_id TEXT NOT NULL,
+        url TEXT NOT NULL,
+        depth INTEGER NOT NULL,
+        state TEXT NOT NULL DEFAULT 'queued',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        lease_owner TEXT,
+        lease_until INTEGER,
+        fencing_token INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (job_id, url)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_frontier_claim ON frontier(job_id, state, next_attempt_at, created_at)",
+];
+
 impl Store {
     /// Open (creating if needed) the SQLite database at `path` with WAL,
     /// a 5s busy timeout, and the default bounded retry budget (5).
@@ -193,10 +307,16 @@ impl Store {
             .max_connections(4)
             .connect_with(opts)
             .await?;
+        // Blob store lives beside the database file: <db_dir>/blobs/…
+        let blobs_dir = path
+            .parent()
+            .map(|p| p.join("blobs"))
+            .unwrap_or_else(|| PathBuf::from("blobs"));
         Ok(Store {
             pool,
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
             max_retries,
+            blobs_dir,
         })
     }
 
@@ -205,18 +325,376 @@ impl Store {
         &self.pool
     }
 
-    /// Create the spike schema if absent. Serialised + busy-retried like
-    /// every other write.
+    /// Create/migrate the schema to the current version. Versioned via
+    /// `schema_migrations`: v1 (spike tables) then v2 (crawl tables),
+    /// applied in order and idempotently, so databases created by the
+    /// S1 spike (tables present, no migrations table) upgrade cleanly.
+    /// Serialised + busy-retried like every other write.
     pub async fn init_schema(&self) -> Result<(), StoreError> {
         let _guard = self.write_lock.lock().await;
         let pool = self.pool.clone();
         self.retry_busy(|| async {
-            for stmt in SCHEMA {
-                sqlx::query(stmt).execute(&pool).await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (\
+                     version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
+            )
+            .execute(&pool)
+            .await?;
+            let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM schema_migrations")
+                .fetch_all(&pool)
+                .await?;
+            if !applied.contains(&1) {
+                for stmt in SCHEMA {
+                    sqlx::query(stmt).execute(&pool).await?;
+                }
+                sqlx::query(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?1)",
+                )
+                .bind(now_unix())
+                .execute(&pool)
+                .await?;
+            }
+            if !applied.contains(&2) {
+                for stmt in SCHEMA_V2 {
+                    sqlx::query(stmt).execute(&pool).await?;
+                }
+                sqlx::query(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(2, ?1)",
+                )
+                .bind(now_unix())
+                .execute(&pool)
+                .await?;
             }
             Ok::<(), sqlx::Error>(())
         })
         .await
+    }
+
+    /// Relative blob path for a snapshot id: `ab/cd/<sha256hex>` under
+    /// the blobs dir. Validates the `sha256:<64 hex>` shape.
+    fn blob_relpath(snapshot_id: &str) -> Result<String, StoreError> {
+        let hex = snapshot_id
+            .strip_prefix("sha256:")
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| StoreError::InvalidSnapshotId(snapshot_id.to_string()))?;
+        Ok(format!("{}/{}/{}", &hex[..2], &hex[2..4], hex))
+    }
+
+    /// Store `bytes` as a content-addressed snapshot and return its id
+    /// (`sha256:<hex>`). The blob file (`<db_dir>/blobs/ab/cd/<hex>`)
+    /// is written write-if-absent (temp file + fsync + rename) *before*
+    /// the `snapshots` row is inserted (insert-ignore), so identical
+    /// bodies dedup to one file and one row (data-model §4).
+    pub async fn put_snapshot(
+        &self,
+        bytes: &[u8],
+        content_type: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        let digest = Sha256::digest(bytes);
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        let snapshot_id = format!("sha256:{hex}");
+        let relpath = Self::blob_relpath(&snapshot_id)?;
+        let _guard = self.write_lock.lock().await;
+        let abs = self.blobs_dir.join(&relpath);
+        if let Some(parent) = abs.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(StoreError::Io)?;
+        }
+        if !abs.exists() {
+            use tokio::io::AsyncWriteExt;
+            let tmp = abs.with_extension(format!("tmp-{}-{now}", std::process::id()));
+            let mut file = tokio::fs::File::create(&tmp)
+                .await
+                .map_err(StoreError::Io)?;
+            file.write_all(bytes).await.map_err(StoreError::Io)?;
+            file.sync_all().await.map_err(StoreError::Io)?;
+            drop(file);
+            if abs.exists() {
+                let _ = tokio::fs::remove_file(&tmp).await;
+            } else {
+                tokio::fs::rename(&tmp, &abs)
+                    .await
+                    .map_err(StoreError::Io)?;
+            }
+        }
+        let pool = self.pool.clone();
+        let (ct, size) = (content_type.map(str::to_string), bytes.len() as i64);
+        self.retry_busy(|| async {
+            sqlx::query(
+                "INSERT OR IGNORE INTO snapshots(snapshot_id, content_type, size_bytes, blob_relpath, created_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+            )
+            .bind(&snapshot_id)
+            .bind(&ct)
+            .bind(size)
+            .bind(&relpath)
+            .bind(now)
+            .execute(&pool)
+            .await?;
+            Ok::<(), sqlx::Error>(())
+        })
+        .await?;
+        Ok(snapshot_id)
+    }
+
+    /// Body bytes for a snapshot id, or `None` when no blob file
+    /// exists for it.
+    pub async fn get_snapshot_body(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let relpath = Self::blob_relpath(snapshot_id)?;
+        let abs = self.blobs_dir.join(relpath);
+        match tokio::fs::read(&abs).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(StoreError::Io(e)),
+        }
+    }
+
+    /// Enqueue canonical URLs for a job at `depth` (seeds = 0).
+    /// Duplicates already present for the job are ignored; returns how
+    /// many rows were newly inserted. Callers canonicalise first
+    /// (`nyx-crawl::canonicalize_url`); the store trusts its input.
+    pub async fn enqueue_frontier(
+        &self,
+        job_id: &str,
+        urls: &[String],
+        depth: i64,
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (job_id, urls) = (job_id.to_string(), urls.to_vec());
+        self.retry_busy(|| async {
+            let mut inserted = 0usize;
+            for url in &urls {
+                let res = sqlx::query(
+                    "INSERT OR IGNORE INTO frontier(job_id, url, depth, state, attempts, next_attempt_at, created_at, updated_at) \
+                     VALUES(?1, ?2, ?3, 'queued', 0, ?4, ?4, ?4)",
+                )
+                .bind(&job_id)
+                .bind(url)
+                .bind(depth)
+                .bind(now)
+                .execute(&pool)
+                .await?;
+                inserted += res.rows_affected() as usize;
+            }
+            Ok::<usize, sqlx::Error>(inserted)
+        })
+        .await
+    }
+
+    /// Atomically claim the next frontier URL for `owner`: the oldest
+    /// (shallowest-depth first) queued URL whose `next_attempt_at` is
+    /// due, or a `fetching` URL whose lease has expired (crash/resume
+    /// reclaim — expiry is strict `lease_until < now`, as in S1). The
+    /// single guarded UPDATE…RETURNING makes double-claims impossible
+    /// across processes.
+    pub async fn claim_frontier(
+        &self,
+        job_id: &str,
+        owner: &str,
+        lease_ttl_secs: i64,
+        now: i64,
+    ) -> Result<Option<FrontierClaim>, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (job_id, owner) = (job_id.to_string(), owner.to_string());
+        self.retry_busy(|| async {
+            let row = sqlx::query(
+                "UPDATE frontier SET state = 'fetching', lease_owner = ?1, \
+                 lease_until = ?2 + ?3, fencing_token = fencing_token + 1, updated_at = ?2 \
+                 WHERE job_id = ?4 AND url = ( \
+                     SELECT url FROM frontier \
+                     WHERE job_id = ?4 \
+                       AND ((state = 'queued' AND next_attempt_at <= ?2) \
+                            OR (state = 'fetching' AND (lease_until IS NULL OR lease_until < ?2))) \
+                     ORDER BY depth ASC, created_at ASC, url ASC LIMIT 1 \
+                 ) \
+                 RETURNING url, depth, attempts, fencing_token",
+            )
+            .bind(&owner)
+            .bind(now)
+            .bind(lease_ttl_secs)
+            .bind(&job_id)
+            .fetch_optional(&pool)
+            .await?;
+            Ok::<Option<FrontierClaim>, sqlx::Error>(row.map(|r| FrontierClaim {
+                job_id: job_id.clone(),
+                url: r.get("url"),
+                depth: r.get("depth"),
+                attempts: r.get("attempts"),
+                fencing_token: r.get("fencing_token"),
+            }))
+        })
+        .await
+    }
+
+    /// Record the outcome of a claimed frontier URL. Fencing-guarded
+    /// (owner + token + `fetching`): a stale owner gets `Ok(false)`
+    /// and changes nothing. Success marks the row `done`; failure
+    /// requeues retryable outcomes with attempt backoff while
+    /// attempts < 3 and otherwise marks `failed`. Either way the
+    /// `pages` row is upserted (idempotent under busy-retry).
+    pub async fn complete_frontier(
+        &self,
+        claim: &FrontierClaim,
+        owner: &str,
+        outcome: &FrontierOutcome,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (claim, owner, outcome) = (claim.clone(), owner.to_string(), outcome.clone());
+        self.retry_busy(|| async {
+            let (job_id, url, token) = (&claim.job_id, &claim.url, claim.fencing_token);
+            // Fencing touch: proves current ownership before any write.
+            let touched = sqlx::query(
+                "UPDATE frontier SET updated_at = ?1 \
+                 WHERE job_id = ?2 AND url = ?3 AND state = 'fetching' \
+                   AND lease_owner = ?4 AND fencing_token = ?5",
+            )
+            .bind(now)
+            .bind(job_id)
+            .bind(url)
+            .bind(&owner)
+            .bind(token)
+            .execute(&pool)
+            .await?;
+            if touched.rows_affected() == 0 {
+                return Ok::<bool, sqlx::Error>(false);
+            }
+            let affected = match &outcome {
+                FrontierOutcome::Success {
+                    status,
+                    final_url,
+                    snapshot_id,
+                    simhash,
+                } => {
+                    sqlx::query(
+                        "INSERT INTO pages(job_id, url, final_url, status, snapshot_id, simhash, error_kind, fetched_at) \
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7) \
+                         ON CONFLICT(job_id, url) DO UPDATE SET \
+                             final_url = excluded.final_url, status = excluded.status, \
+                             snapshot_id = excluded.snapshot_id, simhash = excluded.simhash, \
+                             error_kind = NULL, fetched_at = excluded.fetched_at",
+                    )
+                    .bind(job_id)
+                    .bind(url)
+                    .bind(final_url)
+                    .bind(status)
+                    .bind(snapshot_id)
+                    .bind(*simhash as i64)
+                    .bind(now)
+                    .execute(&pool)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE frontier SET state = 'done', lease_owner = NULL, \
+                         lease_until = NULL, updated_at = ?5 \
+                         WHERE job_id = ?1 AND url = ?2 AND state = 'fetching' \
+                           AND lease_owner = ?3 AND fencing_token = ?4",
+                    )
+                    .bind(job_id)
+                    .bind(url)
+                    .bind(&owner)
+                    .bind(token)
+                    .bind(now)
+                    .execute(&pool)
+                    .await?
+                    .rows_affected()
+                }
+                FrontierOutcome::Failure {
+                    error_kind,
+                    retryable,
+                    status,
+                } => {
+                    sqlx::query(
+                        "INSERT INTO pages(job_id, url, final_url, status, snapshot_id, simhash, error_kind, fetched_at) \
+                         VALUES(?1, ?2, ?2, ?3, NULL, NULL, ?4, ?5) \
+                         ON CONFLICT(job_id, url) DO UPDATE SET \
+                             final_url = excluded.final_url, status = excluded.status, \
+                             snapshot_id = excluded.snapshot_id, simhash = excluded.simhash, \
+                             error_kind = excluded.error_kind, fetched_at = excluded.fetched_at",
+                    )
+                    .bind(job_id)
+                    .bind(url)
+                    .bind(status)
+                    .bind(error_kind)
+                    .bind(now)
+                    .execute(&pool)
+                    .await?;
+                    let attempts_new = claim.attempts + 1;
+                    if *retryable && attempts_new < 3 {
+                        let backoff = 10i64 << (attempts_new - 1).min(3);
+                        sqlx::query(
+                            "UPDATE frontier SET state = 'queued', attempts = ?5, \
+                             next_attempt_at = ?6, lease_owner = NULL, lease_until = NULL, \
+                             updated_at = ?7 \
+                             WHERE job_id = ?1 AND url = ?2 AND state = 'fetching' \
+                               AND lease_owner = ?3 AND fencing_token = ?4",
+                        )
+                        .bind(job_id)
+                        .bind(url)
+                        .bind(&owner)
+                        .bind(token)
+                        .bind(attempts_new)
+                        .bind(now + backoff)
+                        .bind(now)
+                        .execute(&pool)
+                        .await?
+                        .rows_affected()
+                    } else {
+                        sqlx::query(
+                            "UPDATE frontier SET state = 'failed', attempts = ?5, \
+                             lease_owner = NULL, lease_until = NULL, updated_at = ?6 \
+                             WHERE job_id = ?1 AND url = ?2 AND state = 'fetching' \
+                               AND lease_owner = ?3 AND fencing_token = ?4",
+                        )
+                        .bind(job_id)
+                        .bind(url)
+                        .bind(&owner)
+                        .bind(token)
+                        .bind(attempts_new)
+                        .bind(now)
+                        .execute(&pool)
+                        .await?
+                        .rows_affected()
+                    }
+                }
+            };
+            Ok(affected == 1)
+        })
+        .await
+    }
+
+    /// Frontier row counts per state for one job.
+    pub async fn frontier_counts(&self, job_id: &str) -> Result<FrontierCounts, StoreError> {
+        let rows = sqlx::query(
+            "SELECT state, COUNT(*) AS n FROM frontier WHERE job_id = ?1 GROUP BY state",
+        )
+        .bind(job_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut counts = FrontierCounts::default();
+        for row in rows {
+            let state: String = row.get("state");
+            let n: i64 = row.get("n");
+            match state.as_str() {
+                "queued" => counts.queued = n,
+                "fetching" => counts.fetching = n,
+                "done" => counts.done = n,
+                "failed" => counts.failed = n,
+                _ => {}
+            }
+        }
+        Ok(counts)
     }
 
     /// Run `make` until it succeeds, the error is non-busy, or the bounded
