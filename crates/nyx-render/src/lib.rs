@@ -606,7 +606,17 @@ impl ChromiumCdpRuntime {
             .arg(format!("--proxy-server=http://127.0.0.1:{proxy_port}"))
             .arg("--proxy-bypass-list=<-loopback>")
             .arg("--disable-features=DnsOverHttps,AsyncDns,BuiltInDnsClient")
-            .arg("--disable-dns-over-https");
+            .arg("--disable-dns-over-https")
+            // Unique profile dir per launch (proxy port is unique):
+            // chromiumoxide's shared default collides when two
+            // runtimes coexist (SingletonLock, observed in spike run
+            // 49277773459). Profiles are not persisted by design (v0).
+            .arg(format!(
+                "--user-data-dir={}",
+                std::env::temp_dir()
+                    .join(format!("nyx-chromium-{}-{proxy_port}", std::process::id()))
+                    .display()
+            ));
         let config = builder
             .build()
             .map_err(|e| RenderError::BrowserGone(format!("browser config: {e}")))?;
@@ -1147,6 +1157,10 @@ mod tests {
             evil_hits.load(Ordering::SeqCst) > 0,
             "positive control: denied-host server must register hits when granted"
         );
+
+        // Release the positive-control browser before relaunching.
+        drop(control_page);
+        drop(control);
 
         // Enforced launch (no grant for the denied host): page loads,
         // every denied-origin attempt (img, script, worker, websocket)
