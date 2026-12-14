@@ -77,6 +77,67 @@ capability-off** in the shipped adapter until the Nyx filtering proxy
   substitution). The inventory rows below remain unprobed until a
   pinned Chromium executes them in CI behind the filtering proxy.
 
+### Update 14 Dec 2026 (Batch 2 Step 1): CDP Fetch interception chosen and proven
+
+**Path taken: CDP Fetch interception** (not the local proxy fallback).
+Probes of chromiumoxide 0.9.1 docs (14 Dec 2026) found a clean surface:
+the generated Fetch domain types exist (`EnableParams`,
+`EventRequestPaused`, `ContinueRequestParams`, `FailRequestParams`,
+`RequestPattern` in `chromiumoxide_cdp::browser_protocol::fetch`), and
+`Page::execute` (generic CDP commands) plus
+`page.event_listener::<EventRequestPaused>()` provide the hook points —
+no `BrowserConfig` builder changes needed. The local `--proxy-server`
+fallback was therefore not required.
+
+Implementation (`nyx-render`): `navigate` creates a blank page, enables
+Fetch interception (`Fetch.enable`, `url_pattern "*"`), spawns the
+per-page listener task, and only then navigates — there is no
+navigation path that bypasses classification. Every paused request
+(main navigation, redirects, subresources, workers) is resolved once,
+classified by the pure `policy_decision` function (scheme allow-list +
+`nyx-fetch` SSRF classifier + exact-host `PrivateHostGrant`s, default
+deny), and continued or failed closed (`BlockedByClient`). DNS/policy
+errors fail closed too. `capabilities.navigate` is now `true` on the
+launched adapter (claimed only because interception is mandatory in
+`navigate`); all other capabilities remain `false` until probed.
+`launch_with_policy` / `launch_no_sandbox_with_policy` accept grants;
+plain `launch` grants nothing (private render targets denied).
+
+CI execution cell: `.github/workflows/s3-spike.yml` (dispatch + weekly
+Mon 04:17 UTC; deliberately out of PR CI) downloads **Chrome-for-Testing
+159.0.8154.59 (Stable channel)** —
+`https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.59/linux64/chrome-linux64.zip`
+(version + URL are the pin; the distribution publishes no `.sha256`
+companion — HTTP 404 verified 14 Dec 2026 — the workflow prints the
+zip's sha256, observed `90a50ae501264dcba9ebacf3986475a8ca4fc42c455d06e431da85bea4cca423`)
+and runs `launch_and_navigate_real_chromium --ignored`.
+
+Evidence (runs against the pinned build):
+[49261432170](https://github.com/20Youssef10/nyx/actions/runs/49261432170)
+— Chrome zygote exits 134 in the GH container (“No usable sandbox”):
+the documented container case for `--no-sandbox`, hence the spike
+cell's `NYX_CHROMIUM_NO_SANDBOX=1` opt-in (throwaway CI container only).
+[49262087271](https://github.com/20Youssef10/nyx/actions/runs/49262087271)
+— page loaded under interception, but the first assertion design was
+flawed: `page.content()` serialises blocked tags' own markup, so
+“content absent” cannot prove blocking. The test now uses a counting
+server on ungranted `127.0.0.2` as the denied subresource target.
+[49262816387](https://github.com/20Youssef10/nyx/actions/runs/49262816387)
+— **green**: granted loopback navigation loads; denied subresources
+(img + script to `127.0.0.2`) produce **zero hits** on the counting
+server (failed before any connection); direct navigation to the
+denied host is refused with `NavigationFailed` and the previous page
+survives.
+
+What this proves: Fetch-domain interception pauses and policy-gates
+main-resource and subresource requests pre-connection, and the shared
+SSRF classifier (mixed-answer/always-deny/grant rules) applies
+identically on the render path. What it does **not** prove: workers,
+WebSockets, redirects during load (redirect *responses* also pause —
+covered by design, not yet exercised), screencast, input, profiles,
+PDF, downloads — every other inventory row below remains unprobed,
+and `navigate` is the only capability claimed.
+
 ## Exit criteria
 
 - [ ] Inventory table completed with per-capability evidence (CI run links,
@@ -90,4 +151,9 @@ capability-off** in the shipped adapter until the Nyx filtering proxy
       Phase 4, checksums until then (NFR-9).
 
 **Status:** planned 13 Dec 2026; chromiumoxide pin verified
-(`=0.9.1`, rust-version 1.85); no adapter code yet.
+(`=0.9.1`, rust-version 1.85). Adapter code landed (Phase 1 skeleton,
+capability-off per M1); **14 Dec 2026 (Batch 2 Step 1): CDP Fetch
+interception implemented and proven against pinned Chrome-for-Testing
+159.0.8154.59 in the `s3-spike` workflow (run 49262816387 green) —
+`navigate` capability claimed on the enforced path only; all other
+inventory rows still unprobed.**
