@@ -1645,19 +1645,15 @@ impl BrowserRuntime for ChromiumCdpRuntime {
         }
     }
 
-    fn screenshot(
-        &mut self,
-    ) -> impl std::future::Future<Output = Result<Vec<u8>, RenderError>> + Send {
-        async move {
-            use chromiumoxide::page::ScreenshotParams;
-            let page = self
-                .page
-                .as_ref()
-                .ok_or(RenderError::UnsupportedCapability("no page loaded"))?;
-            page.screenshot(ScreenshotParams::default())
-                .await
-                .map_err(|e| RenderError::NavigationFailed(format!("screenshot: {e}")))
-        }
+    async fn screenshot(&mut self) -> Result<Vec<u8>, RenderError> {
+        use chromiumoxide::page::ScreenshotParams;
+        let page = self
+            .page
+            .as_ref()
+            .ok_or(RenderError::UnsupportedCapability("no page loaded"))?;
+        page.screenshot(ScreenshotParams::default())
+            .await
+            .map_err(|e| RenderError::NavigationFailed(format!("screenshot: {e}")))
     }
 }
 
