@@ -100,9 +100,10 @@ use futures_util::StreamExt;
 use nyx_fetch::PrivateHostGrant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Render-path policy verdict for one proxied request (navigation,
-/// redirect, subresource, worker, WebSocket — all browser egress
-/// traverses the filtering proxy, so all are classified here).
+/// Render-path policy verdict for one proxied TCP/HTTP(S) request
+/// (navigation, redirect, subresource, worker fetch, WebSocket — all
+/// TCP browser egress traverses the filtering proxy, so all are
+/// classified here; non-TCP egress is outside this verdict's scope).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyDecision {
     /// Request may proceed (to a pinned resolved IP).
@@ -698,7 +699,7 @@ impl ChromiumCdpRuntime {
         if let Some(path) = executable {
             builder = builder.chrome_executable(path);
         }
-        // Force ALL browser egress through the filtering proxy (incl.
+        // Force all TCP/HTTP(S) browser egress through the filtering proxy (incl.
         // loopback: `<-loopback` removes Chromium's implicit loopback
         // bypass) and disable DoH/browser-internal resolvers so the
         // proxy's resolve-once + pin is the only resolution that
@@ -805,25 +806,37 @@ impl BrowserRuntime for ChromiumCdpRuntime {
     ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
         let url = url.to_string();
         async move {
-            let browser = self
-                .browser
-                .as_ref()
-                .ok_or_else(|| RenderError::BrowserGone("browser not launched".to_string()))?;
+            // Gate order: scheme → capability claim → enforcement
+            // health → browser existence. Every refusal below emits
+            // exactly one audit Deny before returning (closeout M-L
+            // residual: scheme and proxy-down refusals were silent).
             if !is_navigation_scheme_allowed(&url) {
-                return Err(RenderError::NavigationFailed(format!(
-                    "navigation scheme not allowed (http/https only): {url}"
-                )));
+                let reason = format!("navigation scheme not allowed (http/https only): {url}");
+                emit_audit(&self.audit, PolicyDecision::Deny(reason.clone()));
+                return Err(RenderError::NavigationFailed(reason));
             }
             if !self.capabilities.navigate {
+                emit_audit(
+                    &self.audit,
+                    PolicyDecision::Deny("navigate capability not claimed".to_string()),
+                );
                 return Err(RenderError::UnsupportedCapability(
-                    "navigate disabled pending Gate A proxy pinning (security review M1/R-01)",
+                    "navigate capability not claimed",
                 ));
             }
             if !self.proxy_alive() {
+                emit_audit(
+                    &self.audit,
+                    PolicyDecision::Deny("render proxy unavailable (enforcement down)".to_string()),
+                );
                 return Err(RenderError::NavigationFailed(
                     "render proxy unavailable (enforcement down)".to_string(),
                 ));
             }
+            let browser = self
+                .browser
+                .as_ref()
+                .ok_or_else(|| RenderError::BrowserGone("browser not launched".to_string()))?;
             // Main-URL policy pre-check BEFORE touching the current
             // page (QA Gate A §A4): a policy-denied navigation leaves
             // the previous page intact. The proxy re-classifies the
@@ -899,7 +912,83 @@ mod tests {
     async fn unlaunched_navigate_fails_honestly() {
         let mut rt = ChromiumCdpRuntime::unlaunched();
         let err = rt.navigate("https://example.com").await.unwrap_err();
-        assert!(matches!(err, RenderError::BrowserGone(_)), "got {err:?}");
+        // Gate order: capability claim precedes browser existence, so
+        // an unlaunched runtime refuses as UnsupportedCapability.
+        assert!(
+            matches!(err, RenderError::UnsupportedCapability(_)),
+            "got {err:?}"
+        );
+    }
+
+    fn fake_runtime(
+        navigate_claimed: bool,
+        proxy_task: Option<tokio::task::JoinHandle<()>>,
+        audit: PolicyAudit,
+    ) -> ChromiumCdpRuntime {
+        ChromiumCdpRuntime {
+            browser: None,
+            page: None,
+            capabilities: Capabilities {
+                navigate: navigate_claimed,
+                ..Capabilities::default()
+            },
+            policy_grants: Vec::new(),
+            audit,
+            proxy_task,
+        }
+    }
+
+    #[tokio::test]
+    async fn navigate_scheme_refusal_emits_one_audit_deny() {
+        let (decisions, audit) = recording_audit();
+        let mut rt = fake_runtime(
+            true,
+            Some(tokio::spawn(async {
+                std::future::pending::<()>().await;
+            })),
+            audit,
+        );
+        let err = rt.navigate("file:///etc/passwd").await.unwrap_err();
+        assert!(
+            matches!(err, RenderError::NavigationFailed(_)),
+            "got {err:?}"
+        );
+        let seen = decisions.lock().unwrap();
+        assert_eq!(seen.len(), 1, "exactly one audit event expected: {seen:?}");
+        assert!(
+            matches!(&seen[0], PolicyDecision::Deny(r) if r.contains("scheme")),
+            "audit: {seen:?}"
+        );
+        if let Some(task) = rt.proxy_task.take() {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn navigate_dead_proxy_refusal_emits_one_audit_deny() {
+        let (decisions, audit) = recording_audit();
+        let task = tokio::spawn(async {});
+        task.abort();
+        let mut rt = fake_runtime(true, Some(task), audit);
+        // Poll for deterministic task completion (abort is async).
+        for _ in 0..200 {
+            if !rt.proxy_alive() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!rt.proxy_alive(), "proxy task should be finished");
+        let err = rt.navigate("https://example.com").await.unwrap_err();
+        assert!(
+            err.to_string().contains("render proxy unavailable"),
+            "refusal cause should name the dead proxy, got {err:?}"
+        );
+        let seen = decisions.lock().unwrap();
+        assert_eq!(seen.len(), 1, "exactly one audit event expected: {seen:?}");
+        assert!(
+            matches!(&seen[0], PolicyDecision::Deny(r) if r.contains("proxy unavailable")),
+            "audit: {seen:?}"
+        );
     }
 
     #[test]
