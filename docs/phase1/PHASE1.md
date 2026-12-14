@@ -50,14 +50,15 @@ re-proven 200/200 in [49346812254](https://github.com/20Youssef10/nyx/actions/ru
 | # | Criterion | Evidence (numbers) | By the numbers |
 |---|---|---|---|
 | 1 | Fidelity ≥ Crawl4AI OSS (same corpus) | Nyx mean **0.7614** vs Crawl4AI 0.9.6 **0.6353** (14 scored pages, 0 failures either side); held-out 0.7727 vs 0.6799 (3 pages); per-class all pass (worst margin pagination 0.7414 vs 0.5307); paired 14W/0L/0T. Run 49360512047 competitor-exit (identical to shake-out 49344708617 — deterministic corpus/scorer). | **Met** |
-| 2 | Throughput ≥ 40 pps (NFR-3) + leak-free 1h | Exit median-of-3 **33.51 pps** (reps 33.51/33.56/33.33, 600s windows, 8 workers, zero-delay profile) — **below the 40 gate**, tightly clustered so systemic, not runner noise (30s warmups ran ~105 pps; rate decays as the store grows — prime suspect per-page serial writes incl. the `MAX(seq)` subquery in dataset append over growing tables; fix not attempted under the one-heavy-dispatch brief). Leak: soak 522,254 pages/1h, RSS 14.9→16.8 MiB, post-warmup slope **0.005 MiB/min**, growth **+0.37 MiB** (bounds 1 MiB/min, 256 MiB) — leak-free. | **Not met** (throughput); leak half met |
+| 2 | Throughput ≥ 40 pps (NFR-3) + leak-free 1h | Attempt 1 (C2): exit median-of-3 **33.51 pps** — below gate (warmups ~105 pps decaying as store grew). Remediation (C2-fix, `787a6cc`): single-transaction page completion, seq counters (no `MAX(seq)` scans), WAL `synchronous=NORMAL`, order-matching claim index. Attempt 2 rerun (throughput-exit only, [49389886051](https://github.com/20Youssef10/nyx/actions/runs/49389886051)): median **86.28 pps** (85.79/86.28/86.57, 600s windows, 0 failed) — gate pass. Phase timings (new instrumentation): fetch 488,361 ms, store 6,781,097 ms (93% of phased worker-ms; blob fsync + serialised writes remain the bottleneck), extract 0 ms (*truncation artefact*: per-call `as_millis()` drops sub-ms extractions — understated, not literally free), other 0. Leak (C2 soak): 522,254 pages/1h, RSS 14.9→16.8 MiB, slope **0.005 MiB/min**, growth **+0.37 MiB** — leak-free. | **Met on remediation rerun** (attempt 1 recorded unmet) |
 | 3 | 100k crawl + kill-9 resume, zero duplicates | 100,000 dataset items = 100,000 pages = 100,000 distinct URLs; observed `url_set_sha256` **bb00d6e0… matches** `fixture100k.expected.json`; SIGKILL at exactly 50,000 items (frontier done=50,000), identical restart exit 0, frontier drained (0/0/100k/0), integrity ok, 0 failed. Suite wall 6,546s. Run 49360512047 crawl100k-exit. | **Met** |
-| 4 | Scrape e2e macOS+Linux (x86_64/arm64) + WSL2 < 5 min clean machine | Executed cells (tests+build+fixture scrape-smoke, marker+200): linux-x86_64 ✓, linux-arm64 ✓, windows-x86_64 ✓, macos-x86_64 (`macos-15-intel`) ✓. First-step-after-checkout→scrape-ok wall (includes full workspace tests+build, stricter than the install path): linux-x86_64 157s, linux-arm64 164s, windows 263s, macos-x86_64 581s (scrape step itself 37s; slow Intel test compile dominates). **macos-arm64 (`macos-latest`) unproven**: cancelled twice at the ~15-min runner queue with zero steps (infra capacity, runs 49352888422/49357147813) — not claimed. **WSL2: no distro exists on GitHub windows runners** (`WSL2-DISTRO-ABSENT` loud failure ×3) — criterion wording/self-hosted evidence is an arbitration decision. | **Partial** |
+| 4 | Scrape e2e macOS+Linux (x86_64/arm64) + WSL2 < 5 min clean machine | Executed cells (tests+build+fixture scrape-smoke, marker+200): linux-x86_64 ✓, linux-arm64 ✓, windows-x86_64 ✓, macos-x86_64 (`macos-15-intel`) ✓, **macos-arm64 ✓** (C2-fix dispatches [49405748397](https://github.com/20Youssef10/nyx/actions/runs/49405748397) 313s and 49408950630 — after multiple ~15-min queue cancellations in C2, hence repeated dispatches). First-step-after-checkout→scrape-ok wall (includes full workspace tests+build, stricter than the install path): linux-x86_64 157s, linux-arm64 164s, windows 263s, macos-arm64 313s, macos-x86_64 581s (scrape step itself 37s; slow Intel test compile dominates). **WSL2**: no distro by default on GH windows runners (`WSL2-DISTRO-ABSENT`); with `install_distro=true`, `wsl --install -d Ubuntu-24.04 --no-launch` **succeeded 4/4 times (exit 0, ~33s)** but in-distro build+scrape was **not reached** — four distinct harness transport failures (UTF-16 names, pwsh arg mangling incl. one false-green caught and fixed, `--env` unsupported, `WSLENV` empty) stopped retries; next attempt should derive the workspace inside the distro (e.g. `/mnt/*/a/nyx/nyx` glob) instead of transporting the path. | **Partial** (native cells met incl. macos-arm64; WSL2 install proven, in-distro scrape unproven) |
 | 5 | Render SSRF pack; S4/S5 | Gate B (M-E…) remains **Batch D**; S4/S5 not yet run. No new evidence this batch. | **Open (Batch D)** |
 
 Phase 1 exit is **not** declared; arbitration follows QA/security
-review of this evidence. Criterion 2's throughput shortfall and
-criterion 4's macos-arm64/WSL2 gaps are the open items.
+review of this evidence. Criterion 4's WSL2 in-distro scrape
+remains the open item (native macos-arm64 cell passed in C2-fix
+dispatches).
 
 ## Workstreams (after spike gates)
 
@@ -251,3 +252,23 @@ criterion 4's macos-arm64/WSL2 gaps are the open items.
   macOS test portability fix (`e1dab81`, 127.0.0.2 bind) and smoke
   wait robustness (`84c2525`) landed en route. Phase 1 exit is
   **not** declared pending arbitration after QA/security review.
+
+- 15 Dec 2026: **Batch C2-fix** — throughput remediation + platform
+  retries. Store write path restructured (`787a6cc` + test fixes):
+  `seq_counters` (backfilled), single-transaction `complete_page`,
+  WAL `synchronous=NORMAL` (no spec mandates FULL; data-model WAL +
+  transaction + blob-fsync-before-commit requirements preserved),
+  claim indexes (EXPLAIN-pinned `SEARCH … USING COVERING INDEX
+  idx_frontier_claim_order`), and `CrawlStats` phase timings
+  (fetch/extract/store/other, CLI `--json` + bench methodology).
+  Throughput-exit rerun [49389886051](https://github.com/20Youssef10/nyx/actions/runs/49389886051):
+  median **86.28 pps** ≥ 40 gate (was 33.51); store phase dominates
+  phased worker-ms (93%), extract reads 0 by `as_millis()` truncation.
+  Platform: macos-arm64 **passed** ([49405748397](https://github.com/20Youssef10/nyx/actions/runs/49405748397),
+  49408950630) after repeated queue cancellations; all five native
+  cells now have executed scrape evidence. WSL2: `install_distro`
+  path installs Ubuntu-24.04 reliably (exit 0 ×4) but in-distro
+  build/scrape was not reached across four harness-transport
+  failures (incl. one false-green caught in-log and fixed) —
+  stopped and recorded rather than thrashing further dispatches.
+  Phase 1 exit is **not** declared pending arbitration.
