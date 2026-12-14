@@ -33,6 +33,32 @@ S4 (render settle thresholds) and S5 (memory profile → NFR-5 target) run
    WebSocket vectors); S1/S3 decisions recorded; S4 thresholds measured;
    S5 memory profile published and NFR-5 numeric target set from it.
 
+### Exit-evidence table (Batch C2, 14 Dec 2026 — for arbitration, not a declaration)
+
+Evidence runs: bench-exit
+[49360512047](https://github.com/20Youssef10/nyx/actions/runs/49360512047)
+(one heavy dispatch: crawl100k ✓, competitor ✓, soak ✓,
+throughput-exit ✗ gate); platform dispatches of `rust.yml`
+[49348725889](https://github.com/20Youssef10/nyx/actions/runs/49348725889) /
+[49352888422](https://github.com/20Youssef10/nyx/actions/runs/49352888422) /
+[49357147813](https://github.com/20Youssef10/nyx/actions/runs/49357147813).
+Shake-outs before the heavy dispatch caught and fixed one real driver
+bug (dataset append after frontier completion lost items in the kill
+window; reordered to append-before-complete, `250c393`,
+re-proven 200/200 in [49346812254](https://github.com/20Youssef10/nyx/actions/runs/49346812254)).
+
+| # | Criterion | Evidence (numbers) | By the numbers |
+|---|---|---|---|
+| 1 | Fidelity ≥ Crawl4AI OSS (same corpus) | Nyx mean **0.7614** vs Crawl4AI 0.9.6 **0.6353** (14 scored pages, 0 failures either side); held-out 0.7727 vs 0.6799 (3 pages); per-class all pass (worst margin pagination 0.7414 vs 0.5307); paired 14W/0L/0T. Run 49360512047 competitor-exit (identical to shake-out 49344708617 — deterministic corpus/scorer). | **Met** |
+| 2 | Throughput ≥ 40 pps (NFR-3) + leak-free 1h | Exit median-of-3 **33.51 pps** (reps 33.51/33.56/33.33, 600s windows, 8 workers, zero-delay profile) — **below the 40 gate**, tightly clustered so systemic, not runner noise (30s warmups ran ~105 pps; rate decays as the store grows — prime suspect per-page serial writes incl. the `MAX(seq)` subquery in dataset append over growing tables; fix not attempted under the one-heavy-dispatch brief). Leak: soak 522,254 pages/1h, RSS 14.9→16.8 MiB, post-warmup slope **0.005 MiB/min**, growth **+0.37 MiB** (bounds 1 MiB/min, 256 MiB) — leak-free. | **Not met** (throughput); leak half met |
+| 3 | 100k crawl + kill-9 resume, zero duplicates | 100,000 dataset items = 100,000 pages = 100,000 distinct URLs; observed `url_set_sha256` **bb00d6e0… matches** `fixture100k.expected.json`; SIGKILL at exactly 50,000 items (frontier done=50,000), identical restart exit 0, frontier drained (0/0/100k/0), integrity ok, 0 failed. Suite wall 6,546s. Run 49360512047 crawl100k-exit. | **Met** |
+| 4 | Scrape e2e macOS+Linux (x86_64/arm64) + WSL2 < 5 min clean machine | Executed cells (tests+build+fixture scrape-smoke, marker+200): linux-x86_64 ✓, linux-arm64 ✓, windows-x86_64 ✓, macos-x86_64 (`macos-15-intel`) ✓. First-step-after-checkout→scrape-ok wall (includes full workspace tests+build, stricter than the install path): linux-x86_64 157s, linux-arm64 164s, windows 263s, macos-x86_64 581s (scrape step itself 37s; slow Intel test compile dominates). **macos-arm64 (`macos-latest`) unproven**: cancelled twice at the ~15-min runner queue with zero steps (infra capacity, runs 49352888422/49357147813) — not claimed. **WSL2: no distro exists on GitHub windows runners** (`WSL2-DISTRO-ABSENT` loud failure ×3) — criterion wording/self-hosted evidence is an arbitration decision. | **Partial** |
+| 5 | Render SSRF pack; S4/S5 | Gate B (M-E…) remains **Batch D**; S4/S5 not yet run. No new evidence this batch. | **Open (Batch D)** |
+
+Phase 1 exit is **not** declared; arbitration follows QA/security
+review of this evidence. Criterion 2's throughput shortfall and
+criterion 4's macos-arm64/WSL2 gaps are the open items.
+
 ## Workstreams (after spike gates)
 
 - `nyx-fetch`: pooling, robots.txt, conditional GET, retries, SSRF guard,
@@ -208,3 +234,20 @@ S4 (render settle thresholds) and S5 (memory profile → NFR-5 target) run
   green at the workflow commit. Remaining for C2: weekly 100k result,
   3×600s exit throughput, 1h soak, competitor exit pairing, platform
   cell results. Phase 1 exit is **not** declared.
+- 14 Dec 2026: **Batch C2** — exit-evidence runs executed (see the
+  evidence table above for per-criterion verdicts). Shake-outs first:
+  weekly small dispatch caught a crawl kill-window dataset-loss bug
+  (fixed `250c393`, re-proven), competitor path passed first try,
+  120s soak shake clean. Platform: linux-x86_64/linux-arm64/
+  windows-x86_64/macos-x86_64 cells pass with executed scrape;
+  macos-arm64 infra-cancelled twice at runner queue; WSL2 absent on
+  GH windows runners (`WSL2-DISTRO-ABSENT` ×3). Heavy bench-exit
+  [49360512047](https://github.com/20Youssef10/nyx/actions/runs/49360512047):
+  crawl100k exactly 100k with set-hash match after SIGKILL at 50,000;
+  competitor Nyx 0.7614 vs Crawl4AI 0.6353 (14W/0L); soak slope
+  0.005 MiB/min over 522k pages; throughput median-of-3 33.51 pps
+  **below** the 40 gate (systemic decay with store growth; no rerun
+  under the one-heavy-dispatch brief — recorded for arbitration).
+  macOS test portability fix (`e1dab81`, 127.0.0.2 bind) and smoke
+  wait robustness (`84c2525`) landed en route. Phase 1 exit is
+  **not** declared pending arbitration after QA/security review.
