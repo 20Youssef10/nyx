@@ -139,3 +139,19 @@ S4 (render settle thresholds) and S5 (memory profile → NFR-5 target) run
   strengthened spike assertions (run
   [49292002887](https://github.com/20Youssef10/nyx/actions/runs/49292002887)
   green). Phase 1 exit is **not** declared.
+- 14 Dec 2026: **Batch A** — extraction ladder v0 in `nyx-extract`
+  (`extract_record`: css/xpath/jsonld/auto over JSON Schema with
+  `x-css`/`x-xpath`/`x-jsonld`/`x-jsonld-type` extension keys — the
+  convention the spec left open, documented in code; minimal XPath
+  subset; JSON-LD @type-matched projection; missing-stays-missing
+  validation, confidences css 1.0 / xpath 0.9 / jsonld 0.98) and CLI
+  completion: real `extract` (file or URL, `--schema`/`--strategy`),
+  real `map` (+ `--out`), real `doctor` (config/storage integrity/
+  browser discovery/network posture; hard failures only), and
+  `config get|set|profile` over `~/.nyx/nyx.toml` (flat key=value:
+  db/timeout_ms/user_agent actually read; corrupt file exits 6).
+  Rust [49328464080](https://github.com/20Youssef10/nyx/actions/runs/49328464080)
+  green (`--locked`, platform skipped per diet); Security
+  [49328464182](https://github.com/20Youssef10/nyx/actions/runs/49328464182)
+  green (fired by the lockfile change). Phase 1 exit is **not**
+  declared.
