@@ -1126,8 +1126,8 @@ impl Store {
                 )
                 .bind(job_id)
                 .bind(seq)
-                .bind(&event_kind)
-                .bind(&event_payload)
+                .bind(event_kind)
+                .bind(event_payload)
                 .bind(now)
                 .execute(&mut *tx)
                 .await?;
