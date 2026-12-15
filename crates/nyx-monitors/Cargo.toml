@@ -9,6 +9,17 @@ publish.workspace = true
 description = "Nyx change monitors: watch sets, diffing, diff events (Phase 2)"
 
 [dependencies]
+nyx-store = { path = "../nyx-store" }
+nyx-iface = { path = "../nyx-iface" }
+nyx-jobs = { path = "../nyx-jobs" }
+nyx-fetch = { path = "../nyx-fetch" }
+nyx-extract = { path = "../nyx-extract" }
+nyx-crawl = { path = "../nyx-crawl" }
+serde_json.workspace = true
+tokio.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
 
 [lints]
 workspace = true

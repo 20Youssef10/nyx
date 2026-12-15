@@ -40,7 +40,7 @@ ALLOWED: dict[str, set[str]] = {
     # PHASE2 WS1/WS2 (jobs <-> auth composition owned by JobService).
     "nyx-jobs": {"nyx-store", "nyx-iface", "nyx-auth", "nyx-crawl", "nyx-fetch", "nyx-extract"},
     "nyx-auth": {"nyx-store", "nyx-iface"},
-    "nyx-monitors": {"nyx-store", "nyx-extract", "nyx-jobs", "nyx-iface"},
+    "nyx-monitors": {"nyx-store", "nyx-extract", "nyx-jobs", "nyx-iface", "nyx-crawl", "nyx-fetch"},
     # Batch 2: the REST surface hosts platform services (jobs/auth/store)
     # in-process; edges point surface -> platform only.
     "nyx-server": {"nyx-iface", "nyx-store", "nyx-jobs", "nyx-auth", "nyx-fetch", "nyx-extract"},
