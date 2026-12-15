@@ -451,17 +451,17 @@ pub async fn state_for_with_options(
     })
 }
 
-type ApiResult<T> = Result<T, (StatusCode, Json<ErrorBody>)>;
+type ApiResult<T> = Result<T, Box<(StatusCode, Json<ErrorBody>)>>;
 
-fn err(op: &str, e: JobError) -> (StatusCode, Json<ErrorBody>) {
+fn err(op: &str, e: JobError) -> Box<(StatusCode, Json<ErrorBody>)> {
     let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (status, Json(e.into_error_body(op)))
+    Box::new((status, Json(e.into_error_body(op))))
 }
 
-fn not_found(op: &str, what: &str) -> (StatusCode, Json<ErrorBody>) {
+fn not_found(op: &str, what: &str) -> Box<(StatusCode, Json<ErrorBody>)> {
     let mut detail = nyx_iface::ErrorDetail::new("not_found", &format!("{what} not found"), 404);
     detail.op = Some(op.to_string());
-    (StatusCode::NOT_FOUND, Json(ErrorBody::new(detail)))
+    Box::new((StatusCode::NOT_FOUND, Json(ErrorBody::new(detail))))
 }
 
 async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Principal, JobError> {
@@ -519,7 +519,7 @@ async fn build_fetch_options(
 ) -> Result<FetchOptions, JobError> {
     let mut opts = state.fetch_options.clone();
     if let Some(ms) = timeout_ms {
-        opts.timeout = std::time::Duration::from_millis(u64::from(ms.min(120_000).max(1)));
+        opts.timeout = std::time::Duration::from_millis(u64::from(ms.clamp(1, 120_000)));
     }
     if require_scope(principal, scopes::NET_PRIVATE).is_ok() {
         let host = host_of_url(target_url);
@@ -652,7 +652,6 @@ async fn scrape_sync(
         },
         render_reason: (req.render == nyx_iface::RenderMode::Auto)
             .then(|| "auto: http path via REST (render uplift is CLI-only in Batch 2)".to_string()),
-        ..nyx_jobs::ScrapeExecutionOptions::default()
     };
     let mut result = nyx_jobs::execute_scrape(&state.store, &req.url, &exec_opts)
         .await
@@ -1163,7 +1162,6 @@ async fn job_events_stream(
                         }
                     }
                     Ok(None) => {
-                        tail.done = true;
                         return None;
                     }
                     Err(_) => {
@@ -1261,7 +1259,7 @@ pub async fn serve_with_db(addr: &str, db_path: &StdPath) -> std::io::Result<()>
     let implicit_owner = is_loopback_bind(addr);
     let state = state_for(db_path, implicit_owner)
         .await
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     let shutdown = Arc::new(tokio::sync::Notify::new());
     let cfg = Arc::new(WorkerConfig::default());
     let mut handles = Vec::new();
