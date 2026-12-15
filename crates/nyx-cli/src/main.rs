@@ -474,6 +474,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     "extract": stats.extract_ms,
                                     "store": stats.store_ms,
                                     "other": stats.other_ms,
+                                    "blob": stats.blob_ms,
+                                    "tx": stats.tx_ms,
+                                    "claim": stats.claim_ms,
                                 },
                                 "db_path": db_path.display().to_string(),
                             })
@@ -488,8 +491,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             db_path.display()
                         );
                         println!(
-                            "phase ms (worker-accumulated): fetch={} extract={} store={} other={}",
-                            stats.fetch_ms, stats.extract_ms, stats.store_ms, stats.other_ms
+                            "phase ms (worker-accumulated): fetch={} extract={} store={} other={} blob={} tx={} claim={}",
+                            stats.fetch_ms,
+                            stats.extract_ms,
+                            stats.store_ms,
+                            stats.other_ms,
+                            stats.blob_ms,
+                            stats.tx_ms,
+                            stats.claim_ms
                         );
                     }
                     Ok(())

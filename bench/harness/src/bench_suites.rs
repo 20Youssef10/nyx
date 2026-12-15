@@ -731,6 +731,9 @@ pub async fn run_throughput(p: &ThroughputParams) -> Result<i32, String> {
                 "extract": stats.extract_ms,
                 "store": stats.store_ms,
                 "other": stats.other_ms,
+                "blob": stats.blob_ms,
+                "tx": stats.tx_ms,
+                "claim": stats.claim_ms,
             },
             "warmup_pages_done": warmup_done,
             "window_elapsed_secs": elapsed,
@@ -782,11 +785,14 @@ pub async fn run_throughput(p: &ThroughputParams) -> Result<i32, String> {
             })
             .sum()
     };
-    let (pf, pe, ps, po) = (
+    let (pf, pe, ps, po, pb, pt, pc) = (
         phase_totals("fetch"),
         phase_totals("extract"),
         phase_totals("store"),
         phase_totals("other"),
+        phase_totals("blob"),
+        phase_totals("tx"),
+        phase_totals("claim"),
     );
     let record = RunRecord {
         schema: "nyxbench-result-v1",
@@ -815,6 +821,9 @@ pub async fn run_throughput(p: &ThroughputParams) -> Result<i32, String> {
                 "extract": pe,
                 "store": ps,
                 "other": po,
+                "blob": pb,
+                "tx": pt,
+                "claim": pc,
             },
         }),
         failure_taxonomy: taxonomy_counts(&pages),

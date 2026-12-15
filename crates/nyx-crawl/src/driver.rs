@@ -23,7 +23,7 @@
 //! scheduling core per Batch 1 notes); the durable store frontier is
 //! the queue in this driver.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -106,6 +106,14 @@ pub struct CrawlStats {
     pub store_ms: u64,
     /// Accumulated worker-milliseconds elsewhere (politeness waits).
     pub other_ms: u64,
+    /// Sub-counter of `store_ms`: blob writes (`put_blob` incl. fsync).
+    pub blob_ms: u64,
+    /// Sub-counter of `store_ms`: page-completion transactions
+    /// (`complete_page`, incl. folded link enqueue).
+    pub tx_ms: u64,
+    /// Accumulated worker-milliseconds claiming frontier rows
+    /// (`claim_frontier_batch` refills; not part of `store_ms`).
+    pub claim_ms: u64,
 }
 
 /// Driver-level failures (per-page fetch failures are recorded on the
@@ -241,6 +249,20 @@ struct Shared {
     extract_ms: AtomicU64,
     store_ms: AtomicU64,
     other_ms: AtomicU64,
+    blob_ms: AtomicU64,
+    tx_ms: AtomicU64,
+    claim_ms: AtomicU64,
+    /// Local claim queue refilled in batches (owner kept per item for
+    /// fencing-guarded completion by whichever worker processes it).
+    claim_queue: StdMutex<VecDeque<(FrontierClaim, String)>>,
+    /// Buffered progress events, flushed via record_events_batch.
+    /// Durability tradeoff (documented): at most the unflushed tail
+    /// (<=100 events / <=1s worth) is lost on kill-9; pages, dataset
+    /// items and frontier state persist in the completion tx first —
+    /// events are observability, completion is truth.
+    events_buffer: StdMutex<Vec<(String, String)>>,
+    last_flush: StdMutex<Instant>,
+    batch_size: usize,
 }
 
 impl Shared {
@@ -273,21 +295,57 @@ impl Shared {
     }
 }
 
+/// Flush buffered progress events in one transaction (counted in
+/// `store_ms`). No-op when the buffer is empty.
+async fn flush_events(shared: &Shared) -> Result<(), CrawlError> {
+    let events: Vec<(String, String)> = {
+        let mut buf = shared.events_buffer.lock().unwrap();
+        std::mem::take(&mut *buf)
+    };
+    if events.is_empty() {
+        return Ok(());
+    }
+    let t_store = Instant::now();
+    shared
+        .store
+        .record_events_batch(&shared.job_id, &events, now_unix())
+        .await?;
+    shared
+        .store_ms
+        .fetch_add(t_store.elapsed().as_millis() as u64, Ordering::SeqCst);
+    *shared.last_flush.lock().unwrap() = Instant::now();
+    Ok(())
+}
+
+/// Buffer one progress event; flushes at >=100 buffered or when the
+/// caller checks the 1s window (worker loop). See `events_buffer`
+/// for the durability tradeoff: <=100 events may be lost on kill-9,
+/// pages/dataset/frontier persist first in the completion tx.
+async fn push_event(shared: &Shared, kind: &str, payload: String) -> Result<(), CrawlError> {
+    let full = {
+        let mut buf = shared.events_buffer.lock().unwrap();
+        buf.push((kind.to_string(), payload));
+        buf.len() >= 100
+    };
+    if full {
+        flush_events(shared).await?;
+    }
+    Ok(())
+}
+
 /// Process one claimed URL end-to-end (fetch -> snapshot blob ->
-/// extract -> single-transaction completion -> link enqueue). Fetch
-/// failures are recorded on the frontier/pages rows, not returned;
-/// store errors propagate so the run aborts (claims expire and resume
-/// later).
+/// extract -> single-transaction completion incl. folded link
+/// enqueue -> buffered progress event). Fetch failures are recorded
+/// on the frontier/pages rows, not returned; store errors propagate
+/// so the run aborts (claims expire and resume later).
 ///
-/// Completion atomicity (Batch C2-fix) subsumes the Batch B/C2
-/// append-before-complete ordering fix: dataset append, frontier
-/// completion, pages upsert, snapshot row and the job event now commit
-/// in ONE store transaction (`Store::complete_page`), so there is no
-/// kill window with a done page missing its dataset item (crash before
-/// commit -> lease reclaim refetches; after -> everything present).
+/// Completion atomicity: dataset append, frontier completion, pages
+/// upsert, snapshot row and folded link enqueue commit in ONE store
+/// transaction (`Store::complete_page`); progress events are buffered
+/// and flushed in batches (see `events_buffer` tradeoff).
 ///
 /// Phase timings accumulate into the shared atomics (fetch / extract /
-/// store / other-politeness) for `CrawlStats`.
+/// store {blob, tx} / claim / other-politeness) for `CrawlStats`.
 async fn process_claim(
     shared: &Shared,
     claim: &FrontierClaim,
@@ -332,16 +390,20 @@ async fn process_claim(
                         },
                         dataset: None,
                         snapshot: None,
-                        event_kind: "page_failed",
-                        event_payload: &payload,
+                        event: None,
+                        links: &[],
+                        link_depth: 0,
                         now: now_unix(),
                     })
                     .await?;
-                shared
-                    .store_ms
-                    .fetch_add(t_store.elapsed().as_millis() as u64, Ordering::SeqCst);
-                if result.completed && terminal {
-                    shared.pages_failed.fetch_add(1, Ordering::SeqCst);
+                let elapsed = t_store.elapsed().as_millis() as u64;
+                shared.store_ms.fetch_add(elapsed, Ordering::SeqCst);
+                shared.tx_ms.fetch_add(elapsed, Ordering::SeqCst);
+                if result.completed {
+                    if terminal {
+                        shared.pages_failed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    push_event(shared, "page_failed", payload).await?;
                 }
                 return Ok(());
             }
@@ -350,15 +412,15 @@ async fn process_claim(
                 .iter()
                 .find(|(name, _)| name == "content-type")
                 .map(|(_, value)| value.clone());
-            let t_store = Instant::now();
+            let t_blob = Instant::now();
             let snapshot_id = if fetched.status == 304 {
                 None
             } else {
                 Some(store.put_blob(&fetched.body, now_unix()).await?)
             };
-            shared
-                .store_ms
-                .fetch_add(t_store.elapsed().as_millis() as u64, Ordering::SeqCst);
+            let blob_elapsed = t_blob.elapsed().as_millis() as u64;
+            shared.store_ms.fetch_add(blob_elapsed, Ordering::SeqCst);
+            shared.blob_ms.fetch_add(blob_elapsed, Ordering::SeqCst);
             let t_extract = Instant::now();
             let html = String::from_utf8_lossy(&fetched.body);
             let extraction = nyx_extract::extract(
@@ -367,6 +429,20 @@ async fn process_claim(
                 &nyx_extract::ExtractOptions::default(),
             );
             let simhash = simhash_of_text(&extraction.markdown);
+            // Links folded into the completion tx below. Depth/scope
+            // gating ONLY (never the done gate — see Batch B starvation
+            // note): done<max_pages must not gate enqueue or resume
+            // starves at the boundary.
+            let new_urls: Vec<String> = if claim.depth < cfg.max_depth as i64 {
+                extraction
+                    .links
+                    .iter()
+                    .filter_map(|link| canonicalize_url(link))
+                    .filter(|url| url_in_scope(url, cfg))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             shared
                 .extract_ms
                 .fetch_add(t_extract.elapsed().as_millis() as u64, Ordering::SeqCst);
@@ -397,42 +473,24 @@ async fn process_claim(
                     },
                     dataset: Some(&shared.dataset),
                     snapshot,
-                    event_kind: "page",
-                    event_payload: &payload,
+                    event: None,
+                    links: &new_urls,
+                    link_depth: claim.depth + 1,
                     now: now_unix(),
                 })
                 .await?;
-            shared
-                .store_ms
-                .fetch_add(t_store.elapsed().as_millis() as u64, Ordering::SeqCst);
+            let tx_elapsed = t_store.elapsed().as_millis() as u64;
+            shared.store_ms.fetch_add(tx_elapsed, Ordering::SeqCst);
+            shared.tx_ms.fetch_add(tx_elapsed, Ordering::SeqCst);
             if result.dataset_appended {
                 shared.dataset_items.fetch_add(1, Ordering::SeqCst);
             }
             if result.completed {
                 shared.done_total.fetch_add(1, Ordering::SeqCst);
-                // Enqueue is gated by depth/scope only — NOT by the
-                // done gate. Gating enqueue on done<max_pages starves
-                // the frontier at the boundary (the last completed
-                // pages' links never enqueue, so a later resume with a
-                // higher max_pages has nothing to claim: observed in
-                // parallel_resume on the msrv runner). The done gate
-                // limits *fetching* (claim loop), not bookkeeping.
-                if claim.depth < cfg.max_depth as i64 {
-                    let new_urls: Vec<String> = extraction
-                        .links
-                        .iter()
-                        .filter_map(|link| canonicalize_url(link))
-                        .filter(|url| url_in_scope(url, cfg))
-                        .collect();
-                    let t_store = Instant::now();
-                    let inserted = store
-                        .enqueue_frontier(job_id, &new_urls, claim.depth + 1, now_unix())
-                        .await?;
-                    shared
-                        .store_ms
-                        .fetch_add(t_store.elapsed().as_millis() as u64, Ordering::SeqCst);
-                    shared.urls_enqueued.fetch_add(inserted, Ordering::SeqCst);
-                }
+                shared
+                    .urls_enqueued
+                    .fetch_add(result.links_enqueued, Ordering::SeqCst);
+                push_event(shared, "page", payload).await?;
             }
             Ok(())
         }
@@ -456,24 +514,32 @@ async fn process_claim(
                     },
                     dataset: None,
                     snapshot: None,
-                    event_kind: "page_failed",
-                    event_payload: &payload,
+                    event: None,
+                    links: &[],
+                    link_depth: 0,
                     now: now_unix(),
                 })
                 .await?;
-            shared
-                .store_ms
-                .fetch_add(t_store.elapsed().as_millis() as u64, Ordering::SeqCst);
-            if result.completed && terminal {
-                shared.pages_failed.fetch_add(1, Ordering::SeqCst);
+            let elapsed = t_store.elapsed().as_millis() as u64;
+            shared.store_ms.fetch_add(elapsed, Ordering::SeqCst);
+            shared.tx_ms.fetch_add(elapsed, Ordering::SeqCst);
+            if result.completed {
+                if terminal {
+                    shared.pages_failed.fetch_add(1, Ordering::SeqCst);
+                }
+                push_event(shared, "page_failed", payload).await?;
             }
             Ok(())
         }
     }
 }
 
-/// One worker loop: claim → process until quiescence or the done
-/// gate. See the module docs for the termination argument.
+/// One worker loop: draw claimed items from the shared batch queue
+/// (refilling via `claim_frontier_batch` when empty) -> process until
+/// quiescence or the done gate. See the module docs for the
+/// termination argument; queue items are claimed work in flight, so
+/// quiescence still requires a fresh frontier count showing nothing
+/// queued or fetching.
 async fn worker_loop(shared: Arc<Shared>, index: usize) -> Result<(), CrawlError> {
     let owner = format!("{}-w{index}", shared.owner_base);
     loop {
@@ -487,33 +553,57 @@ async fn worker_loop(shared: Arc<Shared>, index: usize) -> Result<(), CrawlError
         if shared.done_total.load(Ordering::SeqCst) >= shared.cfg.max_pages {
             return Ok(());
         }
-        let counts = shared.store.frontier_counts(&shared.job_id).await?;
-        if counts.done as usize >= shared.cfg.max_pages {
-            return Ok(());
-        }
-        let claim = shared
-            .store
-            .claim_frontier(
-                &shared.job_id,
-                &owner,
-                shared.cfg.lease_ttl_secs,
-                now_unix(),
-            )
-            .await?;
-        match claim {
-            Some(claim) => {
-                process_claim(&shared, &claim, &owner).await?;
-            }
+        let item = {
+            let mut queue = shared.claim_queue.lock().unwrap();
+            queue.pop_front()
+        };
+        let (claim, claim_owner) = match item {
+            Some(item) => item,
             None => {
-                // Quiescence check on a FRESH count: exit only when
-                // nothing is queued and nobody is fetching (a peer
-                // still fetching may enqueue more). Otherwise poll.
-                let fresh = shared.store.frontier_counts(&shared.job_id).await?;
-                if fresh.queued == 0 && fresh.fetching == 0 {
+                let counts = shared.store.frontier_counts(&shared.job_id).await?;
+                if counts.done as usize >= shared.cfg.max_pages {
                     return Ok(());
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                let t_claim = Instant::now();
+                let batch = shared
+                    .store
+                    .claim_frontier_batch(
+                        &shared.job_id,
+                        &owner,
+                        shared.batch_size,
+                        shared.cfg.lease_ttl_secs,
+                        now_unix(),
+                    )
+                    .await?;
+                shared
+                    .claim_ms
+                    .fetch_add(t_claim.elapsed().as_millis() as u64, Ordering::SeqCst);
+                if batch.is_empty() {
+                    // Quiescence check on a FRESH count: exit only when
+                    // nothing is queued and nobody is fetching (a peer
+                    // still fetching may enqueue more). Otherwise poll.
+                    let fresh = shared.store.frontier_counts(&shared.job_id).await?;
+                    if fresh.queued == 0 && fresh.fetching == 0 {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                let mut queue = shared.claim_queue.lock().unwrap();
+                for c in batch {
+                    queue.push_back((c, owner.clone()));
+                }
+                queue.pop_front().expect("queue just refilled")
             }
+        };
+        process_claim(&shared, &claim, &claim_owner).await?;
+        // Time-based event flush window (1s).
+        let due = {
+            let last = *shared.last_flush.lock().unwrap();
+            last.elapsed() >= Duration::from_secs(1)
+        };
+        if due {
+            flush_events(&shared).await?;
         }
     }
 }
@@ -563,6 +653,13 @@ pub async fn run_crawl(
         extract_ms: AtomicU64::new(0),
         store_ms: AtomicU64::new(0),
         other_ms: AtomicU64::new(0),
+        blob_ms: AtomicU64::new(0),
+        tx_ms: AtomicU64::new(0),
+        claim_ms: AtomicU64::new(0),
+        claim_queue: StdMutex::new(VecDeque::new()),
+        events_buffer: StdMutex::new(Vec::new()),
+        last_flush: StdMutex::new(Instant::now()),
+        batch_size: (cfg.workers.max(1)) * 2,
     });
     let workers = cfg.workers.max(1);
     let mut handles = Vec::new();
@@ -588,6 +685,13 @@ pub async fn run_crawl(
             }
         }
     }
+    // Final event flush (best-effort on the error path: progress
+    // events are observability; completion already persisted).
+    if first_err.is_none() {
+        flush_events(&shared).await?;
+    } else {
+        let _ = flush_events(&shared).await;
+    }
     if let Some(e) = first_err {
         return Err(e);
     }
@@ -603,6 +707,9 @@ pub async fn run_crawl(
         extract_ms: shared.extract_ms.load(Ordering::SeqCst),
         store_ms: shared.store_ms.load(Ordering::SeqCst),
         other_ms: shared.other_ms.load(Ordering::SeqCst),
+        blob_ms: shared.blob_ms.load(Ordering::SeqCst),
+        tx_ms: shared.tx_ms.load(Ordering::SeqCst),
+        claim_ms: shared.claim_ms.load(Ordering::SeqCst),
     })
 }
 

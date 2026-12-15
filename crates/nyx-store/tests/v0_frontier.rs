@@ -341,8 +341,9 @@ async fn complete_page_atomic_and_stale_claim_is_noop() {
                 content_type: Some("text/html"),
                 size_bytes: 9,
             }),
-            event_kind: "page",
-            event_payload: "{\"status\":200}",
+            event: Some(("page", "{\"status\":200}")),
+            links: &[],
+            link_depth: 1,
             now: T0,
         })
         .await
@@ -384,8 +385,9 @@ async fn complete_page_atomic_and_stale_claim_is_noop() {
             outcome: &outcome,
             dataset: Some("ds5"),
             snapshot: None,
-            event_kind: "page",
-            event_payload: "{}",
+            event: Some(("page", "{}")),
+            links: &[],
+            link_depth: 1,
             now: T0 + 1,
         })
         .await
@@ -397,5 +399,57 @@ async fn complete_page_atomic_and_stale_claim_is_noop() {
         .await
         .unwrap();
     assert_eq!(events, 1, "stale completion must not append events");
+    cleanup_db(&db);
+}
+
+#[tokio::test]
+async fn claim_batch_and_events_batch() {
+    let db = temp_db("batch");
+    let store = Store::connect(&db).await.unwrap();
+    store.init_schema().await.unwrap();
+    store
+        .enqueue_job("job7", "crawl", "{}", Some("batch-job7"), T0)
+        .await
+        .unwrap();
+    let urls: Vec<String> = (0..5).map(|i| format!("https://example.com/{i}")).collect();
+    store.enqueue_frontier("job7", &urls, 0, T0).await.unwrap();
+
+    // Batch claim: 3 at once in depth order, distinct fencing tokens.
+    let claims = store
+        .claim_frontier_batch("job7", "worker-a", 3, 60, T0)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 3);
+    assert_eq!(claims[0].url, "https://example.com/0");
+    assert!(claims
+        .windows(2)
+        .all(|w| w[1].fencing_token > w[0].fencing_token));
+    // Remainder claimable; batch caps at available rows.
+    let rest = store
+        .claim_frontier_batch("job7", "worker-b", 10, 60, T0)
+        .await
+        .unwrap();
+    assert_eq!(rest.len(), 2);
+    let none = store
+        .claim_frontier_batch("job7", "worker-b", 10, 60, T0)
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+
+    // Batched events: consecutive seqs, one call.
+    let evts: Vec<(String, String)> = (0..4)
+        .map(|i| ("page".to_string(), format!("{{\"i\":{i}}}")))
+        .collect();
+    assert_eq!(
+        store.record_events_batch("job7", &evts, T0).await.unwrap(),
+        4
+    );
+    let seqs: Vec<i64> =
+        sqlx::query_scalar("SELECT seq FROM job_events WHERE job_id = 'job7' ORDER BY seq")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(seqs, vec![1, 2, 3, 4]);
+    assert_eq!(store.record_events_batch("job7", &[], T0).await.unwrap(), 0);
     cleanup_db(&db);
 }

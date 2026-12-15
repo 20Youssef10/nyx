@@ -321,10 +321,16 @@ pub struct CompletePage<'a> {
     pub dataset: Option<&'a str>,
     /// Snapshot row to insert (Success only, when a body was stored).
     pub snapshot: Option<PageSnapshot<'a>>,
-    /// `job_events.kind` recorded in the same transaction.
-    pub event_kind: &'a str,
-    /// `job_events.payload` recorded in the same transaction.
-    pub event_payload: &'a str,
+    /// Optional `job_events` (kind, payload) recorded in the same
+    /// transaction. The crawl driver passes `None` and buffers events
+    /// for batched flush instead (progress events are observability;
+    /// see driver docs for the durability tradeoff).
+    pub event: Option<(&'a str, &'a str)>,
+    /// Discovered canonical links to enqueue at `link_depth` in the
+    /// same transaction (Success + completed only; empty = none).
+    pub links: &'a [String],
+    /// Depth for `links` rows (claim depth + 1 from the driver).
+    pub link_depth: i64,
     /// Transaction timestamp (unix seconds).
     pub now: i64,
 }
@@ -336,6 +342,8 @@ pub struct CompletePageResult {
     pub completed: bool,
     /// Whether a new dataset item was appended by this call.
     pub dataset_appended: bool,
+    /// Frontier link rows newly inserted by this call.
+    pub links_enqueued: usize,
 }
 
 impl Store {
@@ -657,6 +665,65 @@ impl Store {
         .await
     }
 
+    /// Claim up to `n` frontier URLs in ONE transaction (fencing token
+    /// incremented per item, shallowest-depth-first order preserved).
+    /// Driver workers draw from a local queue refilled by this call,
+    /// replacing one claim transaction per page with one per batch.
+    pub async fn claim_frontier_batch(
+        &self,
+        job_id: &str,
+        owner: &str,
+        n: usize,
+        lease_ttl_secs: i64,
+        now: i64,
+    ) -> Result<Vec<FrontierClaim>, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (job_id, owner) = (job_id.to_string(), owner.to_string());
+        self.retry_busy(|| {
+            let pool = pool.clone();
+            let job_id = job_id.clone();
+            let owner = owner.clone();
+            async move {
+                let mut tx = pool.begin().await?;
+                let mut claims = Vec::new();
+                for _ in 0..n {
+                    let row = sqlx::query(
+                        "UPDATE frontier SET state = 'fetching', lease_owner = ?1, \
+                         lease_until = ?2 + ?3, fencing_token = fencing_token + 1, updated_at = ?2 \
+                         WHERE job_id = ?4 AND url = ( \
+                             SELECT url FROM frontier \
+                             WHERE job_id = ?4 \
+                               AND ((state = 'queued' AND next_attempt_at <= ?2) \
+                                    OR (state = 'fetching' AND (lease_until IS NULL OR lease_until < ?2))) \
+                             ORDER BY depth ASC, created_at ASC, url ASC LIMIT 1 \
+                         ) \
+                         RETURNING url, depth, attempts, fencing_token",
+                    )
+                    .bind(&owner)
+                    .bind(now)
+                    .bind(lease_ttl_secs)
+                    .bind(&job_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    match row {
+                        Some(r) => claims.push(FrontierClaim {
+                            job_id: job_id.clone(),
+                            url: r.get("url"),
+                            depth: r.get("depth"),
+                            attempts: r.get("attempts"),
+                            fencing_token: r.get("fencing_token"),
+                        }),
+                        None => break,
+                    }
+                }
+                tx.commit().await?;
+                Ok::<Vec<FrontierClaim>, sqlx::Error>(claims)
+            }
+        })
+        .await
+    }
+
     /// Record the outcome of a claimed frontier URL. Fencing-guarded
     /// (owner + token + `fetching`): a stale owner gets `Ok(false)`
     /// and changes nothing. Success marks the row `done`; failure
@@ -833,11 +900,12 @@ impl Store {
                 snap.size_bytes,
             )
         });
-        let (event_kind, event_payload, now) = (
-            input.event_kind.to_string(),
-            input.event_payload.to_string(),
+        let (event, now) = (
+            input.event.map(|(k, v)| (k.to_string(), v.to_string())),
             input.now,
         );
+        let links: Vec<String> = input.links.to_vec();
+        let link_depth = input.link_depth;
         self.retry_busy(|| {
             let pool = pool.clone();
             let claim = claim.clone();
@@ -846,8 +914,8 @@ impl Store {
             let dataset = dataset.clone();
             let snapshot = snapshot.clone();
             let snapshot_relpath = snapshot_relpath.clone();
-            let event_kind = event_kind.clone();
-            let event_payload = event_payload.clone();
+            let event = event.clone();
+            let links = links.clone();
             async move {
                 let mut tx = pool.begin().await?;
                 let (job_id, url, token) = (&claim.job_id, &claim.url, claim.fencing_token);
@@ -869,6 +937,7 @@ impl Store {
                     return Ok::<CompletePageResult, sqlx::Error>(CompletePageResult {
                         completed: false,
                         dataset_appended: false,
+                        links_enqueued: 0,
                     });
                 }
                 let affected = match &outcome {
@@ -973,6 +1042,7 @@ impl Store {
                     return Ok::<CompletePageResult, sqlx::Error>(CompletePageResult {
                         completed: false,
                         dataset_appended: false,
+                        links_enqueued: 0,
                     });
                 }
                 // Snapshot row (blob file already landed via put_blob).
@@ -1021,7 +1091,26 @@ impl Store {
                     .await?;
                     dataset_appended = res.rows_affected() == 1;
                 }
-                // Durable job event (same transaction).
+                // Folded link enqueue (same transaction; Success only,
+                // and only reached when `affected == 1` above).
+                let mut links_enqueued = 0usize;
+                if matches!(outcome, FrontierOutcome::Success { .. }) {
+                    for url in &links {
+                        let res = sqlx::query(
+                            "INSERT OR IGNORE INTO frontier(job_id, url, depth, state, attempts, next_attempt_at, created_at, updated_at) \
+                             VALUES(?1, ?2, ?3, 'queued', 0, ?4, ?4, ?4)",
+                        )
+                        .bind(job_id)
+                        .bind(url)
+                        .bind(link_depth)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await?;
+                        links_enqueued += res.rows_affected() as usize;
+                    }
+                }
+                // Durable job event (same transaction, when configured).
+                if let Some((event_kind, event_payload)) = &event {
                 let scope = format!("events:{job_id}");
                 let seq_row = sqlx::query(
                     "INSERT INTO seq_counters(scope, next) VALUES(?1, 1) \
@@ -1042,10 +1131,12 @@ impl Store {
                 .bind(now)
                 .execute(&mut *tx)
                 .await?;
+                }
                 tx.commit().await?;
                 Ok(CompletePageResult {
                     completed: true,
                     dataset_appended,
+                    links_enqueued,
                 })
             }
         })
@@ -1411,6 +1502,59 @@ impl Store {
             .execute(&pool)
             .await?;
             Ok::<(), sqlx::Error>(())
+        })
+        .await
+    }
+
+    /// Append many job events in ONE transaction (consecutive seqs
+    /// from the events counter). Returns rows inserted. Callers buffer
+    /// progress events and flush periodically; see the crawl driver
+    /// for the durability tradeoff this batching makes.
+    pub async fn record_events_batch(
+        &self,
+        job_id: &str,
+        events: &[(String, String)],
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (job_id, events) = (job_id.to_string(), events.to_vec());
+        self.retry_busy(|| {
+            let pool = pool.clone();
+            let job_id = job_id.clone();
+            let events = events.clone();
+            async move {
+                let mut tx = pool.begin().await?;
+                let scope = format!("events:{job_id}");
+                let mut inserted = 0usize;
+                for (kind, payload) in &events {
+                    let seq_row = sqlx::query(
+                        "INSERT INTO seq_counters(scope, next) VALUES(?1, 1) \
+                         ON CONFLICT(scope) DO UPDATE SET next = next + 1 RETURNING next",
+                    )
+                    .bind(&scope)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    let seq: i64 = seq_row.get("next");
+                    sqlx::query(
+                        "INSERT INTO job_events(job_id, seq, kind, payload, created_at) \
+                         VALUES(?1, ?2, ?3, ?4, ?5)",
+                    )
+                    .bind(&job_id)
+                    .bind(seq)
+                    .bind(kind)
+                    .bind(payload)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                    inserted += 1;
+                }
+                tx.commit().await?;
+                Ok::<usize, sqlx::Error>(inserted)
+            }
         })
         .await
     }
