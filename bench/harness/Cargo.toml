@@ -25,6 +25,9 @@ nyx-extract = { path = "../../crates/nyx-extract" }
 nyx-fetch = { path = "../../crates/nyx-fetch" }
 nyx-crawl = { path = "../../crates/nyx-crawl" }
 nyx-store = { path = "../../crates/nyx-store" }
+nyx-mcp = { path = "../../crates/nyx-mcp" }
+nyx-auth = { path = "../../crates/nyx-auth" }
+rmcp = { workspace = true, features = ["client", "transport-async-rw"] }
 
 [lints]
 workspace = true

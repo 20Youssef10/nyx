@@ -140,6 +140,16 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// MCP-vs-CLI agent experiment (Batch 9; measurement only).
+    AgentExperiment {
+        /// Path to the built `nyx` binary (default: $NYX_BIN or
+        /// ./target/release/nyx).
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// Output directory for experiment.json/methodology.md.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Peak-RSS profile of the DOM extraction pipeline per page-size
     /// class (Spike S5; child-process-per-size, median of reps).
     ExtractMemory {
@@ -268,6 +278,15 @@ async fn main() -> ExitCode {
                 server_py,
                 out,
             })
+            .await
+        }
+        Cmd::AgentExperiment { binary, out } => {
+            let binary = binary
+                .or_else(|| std::env::var_os("NYX_BIN").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("target/release/nyx"));
+            nyx_bench::experiment::run_agent_experiment(
+                nyx_bench::experiment::AgentExperimentParams { binary, out },
+            )
             .await
         }
         Cmd::ExtractMemory { reps, out } => nyx_bench::bench_suites::run_extract_memory(

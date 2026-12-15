@@ -81,10 +81,10 @@ jobs:
         shell: bash
         run: |
           if [ -f Cargo.lock ]; then
-            cargo test --locked --workspace
+            cargo test --locked --workspace -- --nocapture
           else
             echo "::warning::Cargo.lock not committed yet - resolving fresh. The generated lockfile is uploaded as an artifact to commit."
-            cargo test --workspace
+            cargo test --workspace -- --nocapture
           fi
 
   test:
@@ -97,10 +97,10 @@ jobs:
         shell: bash
         run: |
           if [ -f Cargo.lock ]; then
-            cargo test --locked --workspace
+            cargo test --locked --workspace -- --nocapture
           else
             echo "::warning::Cargo.lock not committed yet - resolving fresh. The generated lockfile is uploaded as an artifact to commit."
-            cargo test --workspace
+            cargo test --workspace -- --nocapture
           fi
 
       - name: Upload generated Cargo.lock (Linux leg, first runs only)
@@ -162,10 +162,10 @@ jobs:
         shell: bash
         run: |
           if [ -f Cargo.lock ]; then
-            cargo test --locked --workspace
+            cargo test --locked --workspace -- --nocapture
           else
             echo "::warning::Cargo.lock not committed yet - resolving fresh."
-            cargo test --workspace
+            cargo test --workspace -- --nocapture
           fi
 
       - name: Build nyx (debug, locked)

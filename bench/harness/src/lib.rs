@@ -7,6 +7,7 @@
 //! Batch C1, 14 Dec 2026 — see `bench_suites`).
 
 pub mod bench_suites;
+pub mod experiment;
 pub mod manifest;
 pub mod results;
 pub mod score;
