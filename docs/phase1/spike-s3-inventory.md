@@ -341,6 +341,37 @@ Capabilities after Batch D: `navigate`, `input`, `screenshot`
 the field's claim bundles both). `screencast`, `intercept`, `pdf`
 stay false.
 
+### UDP containment attempts (final, 15 Dec 2026)
+
+Research (Chromium source, fetched 15 Dec 2026):
+`kForceWebRtcIPHandlingPolicy` (`--force-webrtc-ip-handling-policy`,
+content_switches.cc) is the documented IP-handling override
+(also aliased `--webrtc-ip-handling-policy`); `--disable-webrtc-
+encryption` is ignored on stable/beta; **no master WebRTC-disable
+switch or feature exists** in the Dec 2026 Chromium switch/feature
+database (1549 switches / 5088 features surveyed) — only the
+`WebRtc*` tuning-feature family. WebTransport/QUIC disable via
+`--disable-features=WebTransport,Quic` is present on every cmdline.
+
+Attempts (counting-UDP leg: loopback STUN listener, sanity packet
+baseline 1; WebRTC packet delta must be 0):
+
+| Switch set | Spike run | WebRTC packets |
+|---|---|---|
+| `disable_non_proxied_udp` (Batch D baseline) | 49433042170 | **6** |
+| `default_public_interface_only` | 49435207166 | **6** |
+| `disable_non_proxied_udp` + full `WebRtc*` feature family `--disable-features` | 49436282465 | **6** |
+
+All switch sets verified present on the dumped Chrome cmdline.
+Disposition (per final-containment brief): switch-hunting stops.
+The launch keeps `disable_non_proxied_udp` + the family list
+(present, harmless), and the counting-UDP leg keeps its hard
+assert — the weekly spike stays red on this leg intentionally
+until a real containment lands. **Render path guarantees
+TCP/HTTP(S)/WebSocket containment through the filtering proxy;
+WebRTC UDP egress is NOT contained on Chrome 159.0.8154.59 by any
+available switch set.** No documentation may claim otherwise.
+
 Still unprobed after Batch D (verbatim residual list): shared-
 worker egress (dedicated-worker *fetch* and service-worker fetch
 are proven; shared workers unprobed), downloads,

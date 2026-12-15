@@ -1032,8 +1032,10 @@ async fn start_filtering_proxy(
 /// grants, and connects only to a pinned validated IP — Chromium
 /// never resolves proxied targets freely, and workers/WebSockets/
 /// popups/OOPIFs traverse the same proxy for their TCP traffic.
-/// Non-TCP egress (WebRTC/WebTransport UDP) is addressed by launch
-/// switches (M-K) with residual limits documented in the inventory.
+/// Non-TCP egress (WebRTC/WebTransport UDP) is NOT contained by
+/// available switches on Chrome 159 (measured: direct STUN UDP
+/// observed in the counting-UDP spike leg — see spike-s3-inventory
+/// UDP disposition). TCP/HTTP(S)/WS containment is the guarantee.
 /// `capabilities.navigate` is dynamic: it reports `true` only while
 /// the proxy task is alive. `--no-sandbox` remains an explicit
 /// container-only opt-in, audited at startup. All other capabilities

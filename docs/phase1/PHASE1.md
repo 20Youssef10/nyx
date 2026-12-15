@@ -52,13 +52,13 @@ re-proven 200/200 in [49346812254](https://github.com/20Youssef10/nyx/actions/ru
 | 1 | Fidelity ≥ Crawl4AI OSS (same corpus) | Nyx mean **0.7614** vs Crawl4AI 0.9.6 **0.6353** (14 scored pages, 0 failures either side); held-out 0.7727 vs 0.6799 (3 pages); per-class all pass (worst margin pagination 0.7414 vs 0.5307); paired 14W/0L/0T. Run 49360512047 competitor-exit (identical to shake-out 49344708617 — deterministic corpus/scorer). | **Met** |
 | 2 | Throughput ≥ 40 pps (NFR-3) + leak-free 1h | Attempt 1 (C2): exit median-of-3 **33.51 pps** — below gate (warmups ~105 pps decaying as store grew). Remediation (C2-fix, `787a6cc`): single-transaction page completion, seq counters (no `MAX(seq)` scans), WAL `synchronous=NORMAL`, order-matching claim index. Attempt 2 rerun (throughput-exit only, [49389886051](https://github.com/20Youssef10/nyx/actions/runs/49389886051)): median **86.28 pps** (85.79/86.28/86.57, 600s windows, 0 failed) — gate pass. Phase timings (new instrumentation): fetch 488,361 ms, store 6,781,097 ms (93% of phased worker-ms; blob fsync + serialised writes remain the bottleneck), extract 0 ms (*truncation artefact*: per-call `as_millis()` drops sub-ms extractions — understated, not literally free), other 0. Leak (C2 soak): 522,254 pages/1h, RSS 14.9→16.8 MiB, slope **0.005 MiB/min**, growth **+0.37 MiB** — leak-free. | **Met on remediation rerun** (attempt 1 recorded unmet) |
 | 3 | 100k crawl + kill-9 resume, zero duplicates | 100,000 dataset items = 100,000 pages = 100,000 distinct URLs; observed `url_set_sha256` **bb00d6e0… matches** `fixture100k.expected.json`; SIGKILL at exactly 50,000 items (frontier done=50,000), identical restart exit 0, frontier drained (0/0/100k/0), integrity ok, 0 failed. Suite wall 6,546s. Run 49360512047 crawl100k-exit. | **Met** |
-| 4 | Scrape e2e macOS+Linux (x86_64/arm64) + WSL2 < 5 min clean machine | Executed cells (tests+build+fixture scrape-smoke, marker+200): linux-x86_64 ✓, linux-arm64 ✓, windows-x86_64 ✓, macos-x86_64 (`macos-15-intel`) ✓, **macos-arm64 ✓** (C2-fix dispatches [49405748397](https://github.com/20Youssef10/nyx/actions/runs/49405748397) 313s and 49408950630 — after multiple ~15-min queue cancellations in C2, hence repeated dispatches). First-step-after-checkout→scrape-ok wall (includes full workspace tests+build, stricter than the install path): linux-x86_64 157s, linux-arm64 164s, windows 263s, macos-arm64 313s, macos-x86_64 581s (scrape step itself 37s; slow Intel test compile dominates). **WSL2**: no distro by default on GH windows runners (`WSL2-DISTRO-ABSENT`); with `install_distro=true`, `wsl --install -d Ubuntu-24.04 --no-launch` **succeeded 4/4 times (exit 0, ~33s)** but in-distro build+scrape was **not reached** — four distinct harness transport failures (UTF-16 names, pwsh arg mangling incl. one false-green caught and fixed, `--env` unsupported, `WSLENV` empty) stopped retries; next attempt should derive the workspace inside the distro (e.g. `/mnt/*/a/nyx/nyx` glob) instead of transporting the path. | **Partial** (native cells met incl. macos-arm64; WSL2 install proven, in-distro scrape unproven) |
-| 5 | Render SSRF pack; S4/S5 | Gate B wiring landed (Batch D): audit persistence, per-navigation grants/robots/deadlines/budgets/profiles, actions v0, CLI `--render`; spike legs (49433042170): SW/popup/iframe/hostname/actions/profile PASS, **counting-UDP FAIL** (6 direct UDP packets — `disable_non_proxied_udp` disproven on Chrome 159 here; M-K containment open), sandbox-on container exit 101 (environment finding). S4: settle constants from measurements (ready p95 ≈510 ms fixture; poll 100 ms, timeout 5 s — `spike-s4-settle.md`). S5: extract-memory profile measured (peak ≈11.2× doc size + ~6 MiB base); **NFR-5 numeric bound set** in product-spec §6.1 (≤8 MiB + 16× size ≤10 MiB). Remaining: UDP containment, shared-worker/downloads/prerender/preconnect/cookie legs, M-I PR-gate promotion. | **Partial** |
+| 4 | Scrape e2e macOS+Linux (x86_64/arm64) + WSL2 < 5 min clean machine | Executed cells (tests+build+fixture scrape-smoke, marker+200): linux-x86_64 ✓, linux-arm64 ✓, windows-x86_64 ✓, macos-x86_64 (`macos-15-intel`) ✓, **macos-arm64 ✓** (C2-fix dispatches [49405748397](https://github.com/20Youssef10/nyx/actions/runs/49405748397) 313s and 49408950630 — after multiple ~15-min queue cancellations in C2, hence repeated dispatches). First-step-after-checkout→scrape-ok wall (includes full workspace tests+build, stricter than the install path): linux-x86_64 157s, linux-arm64 164s, windows 263s, macos-arm64 313s, macos-x86_64 581s (scrape step itself 37s; slow Intel test compile dominates). **WSL2**: no distro by default on GH windows runners (`WSL2-DISTRO-ABSENT`); with `install_distro=true` the distro installs reliably (exit 0, ~33s) and, after the `--cd` landing fix (dispatch [49439059288](https://github.com/20Youssef10/nyx/actions/runs/49439059288) **success**), the full in-distro path ran: rustup + build-essential bootstrap, `cargo build -p nyx-cli` from the `/mnt/d` workspace mount (**5m59s build**, 9p-slow), fixture scrape marker asserted — workspace→scrape 7m10s including toolchain bootstrap, so the <5min clock is **not met on the 9p mount path** (native-filesystem clones would differ; unmeasured). | **Partial** (native cells met; WSL2 mechanism proven, <5min clock unmet on this path) |
+| 5 | Render SSRF pack; S4/S5 | Gate B wiring landed (Batch D): audit persistence, per-navigation grants/robots/deadlines/budgets/profiles, actions v0, CLI `--render`; spike legs (49433042170): SW/popup/iframe/hostname/actions/profile PASS, **counting-UDP FAIL** (6 direct UDP packets under every switch set tried — `disable_non_proxied_udp`, `default_public_interface_only`, and the full `WebRtc*` family-off set, runs 49433042170/49435207166/49436282465; M-K containment open, switch-hunting stopped per disposition in spike-s3-inventory.md), sandbox-on container exit 101 (environment finding). S4: settle constants from measurements (ready p95 ≈510 ms fixture; poll 100 ms, timeout 5 s — `spike-s4-settle.md`). S5: extract-memory profile measured (peak ≈11.2× doc size + ~6 MiB base); **NFR-5 numeric bound set** in product-spec §6.1 (≤8 MiB + 16× size ≤10 MiB). Remaining: UDP containment, shared-worker/downloads/prerender/preconnect/cookie legs, M-I PR-gate promotion. | **Partial** |
 
 Phase 1 exit is **not** declared; arbitration follows QA/security
-review of this evidence. Criterion 4's WSL2 in-distro scrape and criterion 5's UDP
+review of this evidence. Criterion 4's WSL2 <5min clock (9p mount) and criterion 5's UDP
 containment remain open items (native macos-arm64 cell passed in
-C2-fix dispatches).
+C2-fix dispatches; WSL2 mechanism proven in final dispatch).
 
 ## Workstreams (after spike gates)
 
@@ -271,6 +271,24 @@ C2-fix dispatches).
   build/scrape was not reached across four harness-transport
   failures (incl. one false-green caught in-log and fixed) —
   stopped and recorded rather than thrashing further dispatches.
+  Phase 1 exit is **not** declared pending arbitration.
+
+- 15 Dec 2026: **Final containment** — Item 1 (M-K UDP): three
+  switch sets measured on the counting-UDP leg, all 6 direct STUN
+  packets (`disable_non_proxied_udp` 49433042170,
+  `default_public_interface_only` 49435207166, full `WebRtc*`
+  family-off + policy 49436282465; cmdlines verified). Switch
+  research: `force-webrtc-ip-handling-policy` is the documented
+  override (content_switches.cc); no master WebRTC-disable
+  switch/feature exists. Disposition: switches kept, hard assert
+  kept (weekly spike red on this leg by design), residual written
+  plainly in `spike-s3-inventory.md` — TCP/HTTP(S)/WS containment
+  only; WebRTC UDP not contained on Chrome 159. Item 2 (WSL2):
+  `--cd` landing worked (49436743844 reached cargo build, failed
+  only on missing `cc`); with build-essential bootstrap, dispatch
+  [49439059288](https://github.com/20Youssef10/nyx/actions/runs/49439059288)
+  is fully green — in-distro rustup+build+scrape marker OK,
+  workspace→scrape 7m10s (build 5m59s from the 9p mount).
   Phase 1 exit is **not** declared pending arbitration.
 
 - 15 Dec 2026: **Batch D** — Gate B render wiring, actions v0,
