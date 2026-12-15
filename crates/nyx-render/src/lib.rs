@@ -1232,12 +1232,16 @@ impl ChromiumCdpRuntime {
             "proxy-bypass-list=<-loopback>".to_string(),
             "disable-features=DnsOverHttps,AsyncDns,BuiltInDnsClient,WebTransport,Quic".to_string(),
             "disable-dns-over-https".to_string(),
-            // M-K: force WebRTC ICE candidates through the proxy path
-            // (disable_non_proxied_udp) instead of direct UDP egress.
-            // Switch presence is verified on the spike cmdline; actual
-            // UDP-egress effectiveness remains a documented residual
-            // (no counting-UDP probe yet — see spike inventory).
-            "force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+            // M-K: restrict WebRTC ICE gathering to public interfaces
+            // (switch verified in Chromium content_switches.cc as
+            // kForceWebRtcIPHandlingPolicy). Counting-UDP spike
+            // evidence (Batch D): `disable_non_proxied_udp` was present
+            // on the cmdline yet Chrome 159 still sent 6 direct STUN
+            // UDP packets to a loopback STUN listener; the public-only
+            // policy is the next candidate (private/loopback STUN
+            // gathering is filtered under it). Public-destination UDP
+            // egress is NOT thereby contained — see spike inventory.
+            "force-webrtc-ip-handling-policy=default_public_interface_only".to_string(),
         ]);
         // Profile: explicit user_data_dir wins (persistent, never
         // cleaned); otherwise an ephemeral per-launch temp dir
