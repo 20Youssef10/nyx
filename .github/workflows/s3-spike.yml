@@ -49,13 +49,19 @@ jobs:
           # this throwaway spike cell; Fetch policy still applies.
           # Test output includes SETTLE_MEASURE lines (Spike S4 evidence)
           # and per-leg Gate B assertions (Batch D); read the log.
+          set +e
           NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
           NYX_CHROMIUM_NO_SANDBOX=1 \
             cargo test -p nyx-render launch_and_navigate_real_chromium -- --ignored --nocapture
-          # R1 netns containment leg (Linux): isolated launch + zero-UDP assert.
+          RC_MAIN=$?
+          # R1 netns containment leg runs regardless of the main test's
+          # by-design UDP-leg failure above; both exit codes are reported.
           NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
           NYX_CHROMIUM_NO_SANDBOX=1 \
             cargo test -p nyx-render isolated_netns_launch_and_udp_containment -- --ignored --nocapture
+          RC_ISO=$?
+          echo "MAIN_TEST_EXIT=$RC_MAIN ISOLATED_TEST_EXIT=$RC_ISO"
+          if [ "$RC_MAIN" -ne 0 ] || [ "$RC_ISO" -ne 0 ]; then exit 1; fi
 
       - name: Sandbox-on launch attempt (environment finding, non-blocking)
         if: always()
