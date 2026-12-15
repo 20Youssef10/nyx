@@ -848,6 +848,18 @@ fn str_array(spec: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Next occurrence of a five-field cron expression strictly after
+/// `now` (unix seconds), or a validation error string. Shared by the
+/// scheduler tick and REST/MCP schedule creation.
+pub fn cron_next_after(expr: &str, now: i64) -> Result<i64, String> {
+    let cron = croner::Cron::from_str(expr).map_err(|e| format!("invalid cron expression: {e}"))?;
+    let start =
+        chrono::DateTime::from_timestamp(now, 0).ok_or_else(|| "clock out of range".to_string())?;
+    cron.find_next_occurrence(&start, false)
+        .map(|dt| dt.timestamp())
+        .map_err(|e| format!("cron has no next occurrence: {e}"))
+}
+
 /// Next due instant strictly after `now` for one schedule row.
 fn next_due_after(sched: &ScheduleRecord, now: i64) -> Option<i64> {
     if let Some(expr) = sched.cron_expr.as_deref() {

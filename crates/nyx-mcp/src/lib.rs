@@ -34,8 +34,7 @@ use nyx_auth::{require_scope, scopes, AuthError, PrincipalService};
 use nyx_fetch::FetchOptions;
 use nyx_iface::{
     CrawlStarted, ErrorBody, ErrorDetail, ExtractRequest, ExtractResult, JobStatus, MapRequest,
-    Principal, RecallHit, RecallRequest, RecallResult, ScrapeRequest, SessionActRequest,
-    StartCrawl, Usage,
+    Principal, RecallRequest, RecallResult, ScrapeRequest, SessionActRequest, StartCrawl, Usage,
 };
 use nyx_jobs::webhooks::validate_webhook_target;
 use nyx_jobs::{host_of_url, JobError, JobService};

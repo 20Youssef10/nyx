@@ -193,6 +193,7 @@ POST /v1/monitors            {targets, threshold, webhook}      Monitor
 GET  /v1/monitors/{id}/diffs ?cursor=                           diff events
 POST /v1/webhooks            {events[], https_url, secret}    webhook registration (HTTPS only via API; `webhook:register` scope)
 GET  /v1/principals / POST /v1/principals {scopes, budgets}    identity mgmt
+DELETE /v1/principals/{id}                                     revoke (admin; Batch 7)
 GET  /healthz · GET /metrics (Prometheus) · GET /openapi.json
 ```
 

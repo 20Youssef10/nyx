@@ -27,6 +27,11 @@ fn batch2_paths_exist_in_openapi() {
         "/metrics",
         "/openapi.json",
         "/healthz",
+        "/v1/schedules",
+        "/v1/schedules/{id}",
+        "/v1/principals",
+        "/v1/principals/{id}",
+        "/v1/recall",
     ] {
         assert!(paths.contains_key(p), "missing path {p} in OpenAPI doc");
     }
@@ -38,20 +43,24 @@ fn no_secret_or_api_key_in_any_component_schema() {
     let schemas = doc["components"]["schemas"]
         .as_object()
         .expect("components.schemas");
-    // CreatedPrincipal (carries the one-time plaintext key) and the
-    // principal representations are not exposed in Batch 2's document.
-    assert!(!schemas.contains_key("CreatedPrincipal"));
-    assert!(!schemas.contains_key("Principal"));
+    // CreatedPrincipal (Batch 7 document) may carry the one-time
+    // plaintext `api_key` — allowlisted ONLY there, and nowhere else
+    // (in particular never on Principal or WebhookRegistration).
+    assert!(schemas.contains_key("CreatedPrincipal"));
+    assert!(schemas.contains_key("Principal"));
+    assert!(schemas.contains_key("Schedule"));
+    assert!(schemas.contains_key("RecallHit"));
     for (name, schema) in schemas {
         if let Some(props) = schema.get("properties").and_then(Value::as_object) {
             // `secret` is banned everywhere except the write-only
             // CreateWebhookRequest *input* schema (Batch 3): it is
             // accepted on registration and never echoed (asserted
             // against live responses in batch3_rest.rs).
-            let fields: &[&str] = if name == "CreateWebhookRequest" {
-                &["api_key", "api_key_hash"]
-            } else {
-                &["api_key", "secret", "api_key_hash"]
+            let fields: &[&str] = match name.as_str() {
+                // One-time plaintext key: allowed ONLY on CreatedPrincipal.
+                "CreatedPrincipal" => &["api_key_hash", "secret"],
+                "CreateWebhookRequest" => &["api_key", "api_key_hash"],
+                _ => &["api_key", "secret", "api_key_hash"],
             };
             for field in fields {
                 assert!(

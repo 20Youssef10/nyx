@@ -74,6 +74,13 @@ const STUB_TIMESTAMP: &str = "2026-12-13T00:00:00Z";
         webhooks_create,
         webhooks_list,
         webhooks_delete,
+        schedules_create,
+        schedules_list,
+        schedules_delete,
+        principals_list,
+        principals_create,
+        principals_revoke,
+        recall_handler,
         screenshot
     ),
     components(schemas(
@@ -111,7 +118,13 @@ const STUB_TIMESTAMP: &str = "2026-12-13T00:00:00Z";
         nyx_iface::CreateMonitorRequest,
         nyx_iface::DiffEvent,
         nyx_iface::WebhookRegistration,
-        nyx_iface::CreateWebhookRequest
+        nyx_iface::CreateWebhookRequest,
+        nyx_iface::Schedule,
+        nyx_iface::CreateScheduleRequest,
+        nyx_iface::Principal,
+        nyx_iface::CreatedPrincipal,
+        nyx_iface::Budget,
+        nyx_iface::RecallHit
     )),
     tags((name = "nyx", description = "Nyx operations (projections of nyx-iface)"))
 )]
@@ -1702,6 +1715,19 @@ async fn job_artifact(
     Ok(response)
 }
 
+fn schedule_iface(rec: &nyx_store::ScheduleRecord) -> nyx_iface::Schedule {
+    nyx_iface::Schedule {
+        id: rec.id.clone(),
+        op: rec.op.clone(),
+        spec: serde_json::from_str(&rec.spec).unwrap_or(Value::Null),
+        cron: rec.cron_expr.clone().unwrap_or_default(),
+        dataset: rec.dataset.clone(),
+        enabled: rec.enabled,
+        next_due: Some(nyx_auth::rfc3339(rec.next_due)),
+        created_at: nyx_auth::rfc3339(rec.created_at),
+    }
+}
+
 fn monitor_iface(rec: &nyx_store::MonitorRecord) -> nyx_iface::Monitor {
     nyx_iface::Monitor {
         id: rec.id.clone(),
@@ -2069,6 +2095,274 @@ async fn webhooks_delete(
     Ok(Json(json!({"id": id, "revoked": true})))
 }
 
+// ---------------------------------------------------------------------------
+// Batch 7: schedules / principals / recall (api-spec §3.5; MCP parity).
+// ---------------------------------------------------------------------------
+
+/// `POST /v1/schedules` (scope `job`; creator stamped for execution-time
+/// grant derivation — see `nyx-jobs` tick/grant_fetch).
+#[utoipa::path(
+    post,
+    path = "/v1/schedules",
+    request_body = nyx_iface::CreateScheduleRequest,
+    responses(
+        (status = 201, description = "Schedule", body = nyx_iface::Schedule),
+        (status = 400, description = "Error", body = ErrorBody),
+        (status = 401, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody)
+    )
+)]
+async fn schedules_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<nyx_iface::CreateScheduleRequest>,
+) -> ApiResult<(StatusCode, Json<nyx_iface::Schedule>)> {
+    let principal = authorize(&state, &headers, scopes::JOB)
+        .await
+        .map_err(|e| err("schedule.create", e))?;
+    if req.op.trim().is_empty() {
+        return Err(err(
+            "schedule.create",
+            JobError::InvalidRequest("schedule op must not be empty".into()),
+        ));
+    }
+    let now = now_unix();
+    let next_due = nyx_jobs::cron_next_after(&req.cron, now)
+        .map_err(|m| err("schedule.create", JobError::InvalidRequest(m)))?;
+    let rec = nyx_store::ScheduleRecord {
+        id: rand_hex_id("sch"),
+        op: req.op.clone(),
+        spec: serde_json::to_string(&req.spec).unwrap_or_else(|_| "{}".into()),
+        cron_expr: Some(req.cron.clone()),
+        every_seconds: None,
+        dataset: req.dataset.clone(),
+        enabled: true,
+        next_due,
+        created_at: now,
+        created_by: Some(principal.id.clone()),
+    };
+    state
+        .store
+        .create_schedule_full(&rec)
+        .await
+        .map_err(|e| err("schedule.create", JobError::from(e)))?;
+    let _ = state
+        .auth
+        .audit(
+            &principal.id,
+            "schedule.create",
+            &rec.id,
+            "allow",
+            &json!({"op": rec.op}).to_string(),
+            now,
+        )
+        .await;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok((StatusCode::CREATED, Json(schedule_iface(&rec))))
+}
+
+/// `GET /v1/schedules` (scope `job`).
+#[utoipa::path(
+    get,
+    path = "/v1/schedules",
+    responses((status = 200, description = "Schedule list"))
+)]
+async fn schedules_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    authorize(&state, &headers, scopes::JOB)
+        .await
+        .map_err(|e| err("schedule.list", e))?;
+    let rows = state
+        .store
+        .list_schedules()
+        .await
+        .map_err(|e| err("schedule.list", JobError::from(e)))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(json!(rows
+        .iter()
+        .map(schedule_iface)
+        .collect::<Vec<_>>())))
+}
+
+/// `DELETE /v1/schedules/{id}` (scope `job`).
+#[utoipa::path(
+    delete,
+    path = "/v1/schedules/{id}",
+    params(("id" = String, Path, description = "Schedule identifier")),
+    responses(
+        (status = 200, description = "Deleted"),
+        (status = 404, description = "Error", body = ErrorBody)
+    )
+)]
+async fn schedules_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    let principal = authorize(&state, &headers, scopes::JOB)
+        .await
+        .map_err(|e| err("schedule.delete", e))?;
+    let deleted = state
+        .store
+        .delete_schedule(&id)
+        .await
+        .map_err(|e| err("schedule.delete", JobError::from(e)))?;
+    if !deleted {
+        return Err(not_found("schedule.delete", "schedule"));
+    }
+    let _ = state
+        .auth
+        .audit(
+            &principal.id,
+            "schedule.delete",
+            &id,
+            "allow",
+            "{}",
+            now_unix(),
+        )
+        .await;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(json!({"id": id, "deleted": true})))
+}
+
+/// `GET /v1/principals` (scope `admin`; non-revoked, secret-free).
+#[utoipa::path(
+    get,
+    path = "/v1/principals",
+    responses(
+        (status = 200, description = "Principal list"),
+        (status = 403, description = "Error", body = ErrorBody)
+    )
+)]
+async fn principals_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let principal = authorize(&state, &headers, scopes::ADMIN)
+        .await
+        .map_err(|e| err("principal.list", e))?;
+    let rows = state
+        .auth
+        .list_principals(&principal)
+        .await
+        .map_err(|e| err("principal.list", JobError::from(e)))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(json!(rows)))
+}
+
+/// `POST /v1/principals` (scope `admin`; plaintext key returned once).
+#[utoipa::path(
+    post,
+    path = "/v1/principals",
+    request_body = nyx_iface::CreatePrincipalRequest,
+    responses(
+        (status = 201, description = "Created principal (api_key shown once)", body = nyx_iface::CreatedPrincipal),
+        (status = 400, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody)
+    )
+)]
+async fn principals_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<nyx_iface::CreatePrincipalRequest>,
+) -> ApiResult<(StatusCode, Json<nyx_iface::CreatedPrincipal>)> {
+    let principal = authorize(&state, &headers, scopes::ADMIN)
+        .await
+        .map_err(|e| err("principal.create", e))?;
+    let created = state
+        .auth
+        .create_principal(&req, &principal, now_unix())
+        .await
+        .map_err(|e| err("principal.create", JobError::from(e)))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+/// `DELETE /v1/principals/{id}` (scope `admin`; revoke).
+#[utoipa::path(
+    delete,
+    path = "/v1/principals/{id}",
+    params(("id" = String, Path, description = "Principal identifier")),
+    responses(
+        (status = 200, description = "Revoked"),
+        (status = 404, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody)
+    )
+)]
+async fn principals_revoke(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    let principal = authorize(&state, &headers, scopes::ADMIN)
+        .await
+        .map_err(|e| err("principal.revoke", e))?;
+    let revoked = state
+        .auth
+        .revoke_principal(&principal, &id, now_unix())
+        .await
+        .map_err(|e| err("principal.revoke", JobError::from(e)))?;
+    if !revoked {
+        return Err(not_found("principal.revoke", "principal"));
+    }
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(json!({"id": id, "revoked": true})))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RecallQuery {
+    query: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+
+/// `GET /v1/recall` (scope `dataset`; own-corpus lexical hits, §3.5).
+#[utoipa::path(
+    get,
+    path = "/v1/recall",
+    params(
+        ("query" = String, Query, description = "Search text"),
+        ("limit" = Option<u32>, Query, description = "Page size (default 20, max 100)"),
+        ("cursor" = Option<String>, Query, description = "Opaque cursor from a previous page")
+    ),
+    responses(
+        (status = 200, description = "Recall page {data, next_cursor}"),
+        (status = 400, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody)
+    )
+)]
+async fn recall_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<RecallQuery>,
+) -> ApiResult<Json<Value>> {
+    authorize(&state, &headers, scopes::DATASET)
+        .await
+        .map_err(|e| err("recall", e))?;
+    let query = q.query.filter(|x| !x.trim().is_empty()).ok_or_else(|| {
+        err(
+            "recall",
+            JobError::InvalidRequest("query is required".into()),
+        )
+    })?;
+    let req = nyx_iface::RecallRequest {
+        query,
+        limit: q.limit.unwrap_or(20),
+        cursor: q.cursor,
+    };
+    let result = nyx_jobs::recall_text(&*state.store, &req)
+        .await
+        .map_err(|e| err("recall", e))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(json!({
+        "data": result.hits,
+        "next_cursor": result.next_cursor,
+    })))
+}
+
 /// Auth middleware for the `/mcp` mount: authenticate the bearer
 /// key (or implicit owner in loopback mode) and insert the resolved
 /// principal as an axum Extension, which rmcp surfaces to tool
@@ -2147,6 +2441,13 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/v1/webhooks", post(webhooks_create))
         .route("/v1/webhooks", get(webhooks_list))
         .route("/v1/webhooks/{id}", delete(webhooks_delete))
+        .route("/v1/schedules", post(schedules_create))
+        .route("/v1/schedules", get(schedules_list))
+        .route("/v1/schedules/{id}", delete(schedules_delete))
+        .route("/v1/principals", get(principals_list))
+        .route("/v1/principals", post(principals_create))
+        .route("/v1/principals/{id}", delete(principals_revoke))
+        .route("/v1/recall", get(recall_handler))
         .route("/metrics", get(metrics_handler))
         .route("/openapi.json", get(openapi_json_auth))
         .with_state(state.clone());
