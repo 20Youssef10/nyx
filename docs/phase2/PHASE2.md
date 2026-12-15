@@ -883,7 +883,7 @@ from Batch 5 once the trait is stable.
 | **4 — MCP complete** | WS5 full tool set on stdio `--agent`; elicitation gate (if S6 passed); HTTP `/mcp` via serve; P7 resources (recall per probe). WS8 `auth` commands + hardened `mcp` CLI | WS5 suites green incl. elicitation (or documented fallback); tool-list snapshot diff reviewed; agent-loop skeleton now runs through the real MCP path **✅ Done 15 Dec 2026** — see §Batch 4 status below. |
 | **5 — Postgres + S3** | WS4 completion: PG schema/migrations/claims; `object_store` fs+S3 blob backends; CI service containers; compose smoke. Callers off the concrete SQLite type | Backend-parameterised contract suite green on SQLite+PG+MinIO; v3-fixture migration read-back on PG; compose smoke transcript **✅ Done 15 Dec 2026 (live PG+SeaweedFS contract green — see §Batch 5 status)** — see §Batch 5 status below. |
 | **6 — SDKs** | WS6 both clients + launchers + SSE/webhook helpers; `sdks.yml` live-contract job | Live contract suites green vs ephemeral `nyx serve` (py 3.11–3.13, ts build+tests) **✅ Done 15 Dec 2026** — see §Batch 6 status below. |
-| **7 — Studio v0** | WS7 scaffold (Vite+React), four screens, server-mode login/CSRF, embed into `nyx-server`, `ui.yml`. U11 protocol drafted; developer rehearsal | `ui.yml` green (lint/build/serve-smoke); parity drift test; rehearsal < 10 min by a developer (not the scored run) |
+| **7 — Studio v0** | WS7 scaffold (Vite+React), four screens, server-mode login/CSRF, embed into `nyx-server`, `ui.yml`. U11 protocol drafted; developer rehearsal | `ui.yml` green (lint/build/serve-smoke); parity drift test; rehearsal < 10 min by a developer (not the scored run) **✅ Done 15 Dec 2026** — see §Batch 7 status below. |
 | **8 — CLI finish** | WS8 remainder (`schedule add` wizard, `auth`, `studio` opener, `plugin ls`, `doctor` extensions); `--profile` wiring (FR-41) | CLI contract suite green incl. exit-code table; embedded-vs-serve parity check green |
 | **9 — Verification & exit** | WS9 scored runs: full agent-loop pack, cross-surface contract test, MCP-vs-CLI experiment, U11 sessions with non-developer(s); security closeout review; NyxBench regression check; exit arbitration recorded in this file's successor run log | Exit-criteria evidence table (below) complete; residual risks recorded honestly (Phase 1 precedent: met-with-residual where the evidence says so) |
 
@@ -1508,3 +1508,71 @@ planner text, this section governs.
   not exercised live). Publishing remains gated on trademark
   clearance (unchanged).
 - [ ] Batch 7 (Studio v0) — **not started**, per brief.
+
+## Batch 7 status (15 Dec 2026)
+
+- [x] Step 0 — REST gap closed (Batch 6 honest gap): recall factored
+  from `nyx-mcp` into `nyx-jobs::recall_text` (MCP delegates; logic
+  verbatim). Routes: `POST/GET/DELETE /v1/schedules` (scope `job`),
+  `GET/POST /v1/principals` + `DELETE /v1/principals/{id}` revoke
+  (scope `admin`; creation returns `CreatedPrincipal` with the
+  one-time `api_key` — contract scan updated to allowlist `api_key`
+  ONLY on `CreatedPrincipal` and assert its absence on `Principal`,
+  `WebhookRegistration` and everywhere else), `GET /v1/recall`
+  (scope `dataset`, `{data, next_cursor}` page shape). All in
+  ApiDoc; artefacts regenerated. Route tests
+  (`batch7_rest.rs`): schedule CRUD + cron validation 400, principal
+  create → key works → list carries no key material → revoke → 401,
+  recall hit over seeded corpus. api-spec §3.5 amended with the
+  DELETE principal route.
+- [x] Scheduled-job grant wiring (schema v6): schedules gain
+  `created_by` (SQLite+PG migrations; `ScheduleRecord.created_by`),
+  REST/MCP creation stamps the authenticated principal, and
+  `JobService::tick` stamps it as the fired job's `submitted_by`
+  (Batch 6 `grant_fetch` then derives `net:private` hosts from the
+  creator — scheduled jobs previously submitted as synthetic
+  `scheduler` and lost grants). Tick also now creates the dataset
+  entity + stamps the job-row dataset (mirroring
+  `JobService::submit`, job-id fallback matching the driver
+  default); without it scheduled-crawl output had no dataset
+  entity and was invisible to listing/resolution (found by the
+  e2e, dispatch 49654125675).
+- [x] Studio app (`ui/`, Vite + React 19 + TS, hand CSS, no UI kit):
+  four locked screens — Jobs (table, detail with spec JSON, live
+  events via EventSource with polling fallback, cancel), Datasets
+  (list, paginated items with payload `<details>`, export
+  jsonl/csv/parquet → poll → blob download), Schedules (op select,
+  cron presets, optional dataset, advanced spec-JSON with client
+  validation, list+delete), Monitors (create form with webhook
+  select from API, expandable diffs). Header: token
+  save/clear (localStorage `nyx_token`), OpenAPI link, `/healthz`
+  status dot. A11y basics: labelled controls, real buttons, table
+  scopes, `:focus-visible` outlines. Lockfile generated locally
+  via `npm install` and committed (`npm ci` in CI); typecheck and
+  production build verified locally.
+- [x] Embedding: `rust-embed = "=8.14.0"` (re-verified crates.io
+  15 Dec 2026: MIT, rust 1.80; Batch 0 probe verdict stands) with a
+  manual responder (no axum-ex) for cache control — hashed
+  `/ui/assets/*` immutable (`max-age=31536000`), index `no-cache`,
+  explicit content types, SPA fallback for extensionless paths.
+  Committed placeholder `ui/dist/index.html` ("Studio is built by
+  ui.yml") + `.gitignore` exception so cargo always compiles;
+  real builds overwrite `dist/` in CI before cargo.
+- [x] CI (`ui.yml`): push/PR path-filtered job — `npm ci`, typecheck
+  via build, cargo build (embeds fresh dist), serve smoke (`/ui/`
+  built-asset refs, JS content-type, `/healthz`) — green
+  [49653629793](https://github.com/20Youssef10/nyx/actions/runs/49653629793).
+  ui-e2e job (dispatch + weekly Mon 06:31 UTC): Playwright Chromium
+  vs live serve + fixture site.
+- [x] U11 scripted smoke (developer rehearsal, **supporting
+  evidence only — the U11 exit criterion remains UNMET pending a
+  real non-developer run**, owner decision D4):
+  [49655974492](https://github.com/20Youssef10/nyx/actions/runs/49655974492)
+  **success** — Studio → Schedules → create every-minute crawl of
+  the fixture corpus (creator-stamped, grant-propagated) → job
+  completes → Datasets → Export CSV → download contains the
+  fixture origin rows. First attempt ([49654125675](https://github.com/20Youssef10/nyx/actions/runs/49654125675))
+  failed on the missing dataset entity (fixed above); the CSV
+  assertion checks the fixture origin because plain-crawl export
+  rows carry url+snapshot (payload is extraction-only by design).
+- [ ] Batch 8 (CLI finish) — **not started**, per brief.
