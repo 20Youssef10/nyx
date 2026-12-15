@@ -301,17 +301,62 @@ M-A…M-D partially closed; residuals landed as follows
   builder field (chromiumoxide's own later `--user-data-dir` would
   otherwise override an args-passed one).
 
-Still unprobed after this round (verbatim residual list): service-
-worker network paths, shared-worker egress (dedicated-worker *fetch*
-is proven; shared workers unprobed), popups/`window.open` targets,
-OOPIF/subframe subresources, downloads, prerender/speculation,
-preconnect socket pooling, WebRTC/WebTransport UDP effectiveness
-(switches present, effect unmeasured), robots pre-check for rendered
-navigations (Gate B M-H), per-principal contexts (M-H),
-request/byte accounting (M-G), sandbox-on CI cell (M-F). Gate B items
-M-E…M-I (as expanded by M-J/M-K/M-L above) remain Phase-1-exit
-blockers; none is implemented by this step beyond the M-J/M-K/M-L
-residuals themselves.
+### Gate B wiring + Batch D legs (15 Dec 2026)
+
+Gate B wiring landed in `nyx-render`/`nyx-fetch`/`nyx-cli` (Batch D
+Step 2): persistent bounded audit sinks (`FileAuditSink` JSONL with
+10 MiB single-archive rotation; bounded ring recorder;
+`discarding_audit` doc(hidden) test-only), `RenderPolicy`/
+`LaunchConfig` (exact grants re-evaluated per navigation, robots
+override, deadlines/budgets), robots pre-check for main
+navigations (`nyx_fetch::check_robots`, shared cache; subresource
+robots remains the crawler's job), per-navigation deadline
+(default 30 s), page/byte budgets with counting tunnel pump,
+`stats()` accounting, ephemeral/persistent profiles with
+drop-cleanup, actions v0 (`click`/`fill`/`wait_for`/`screenshot`),
+and real `nyx scrape --render always|auto` CLI wiring (exit 3 +
+hint when no browser; file audit at `<state>/render-audit.jsonl`).
+
+Spike dispatches this batch (in order): 49427176342 (SW leg race in
+the test harness; settle measured), 49428014339 (SW start timeout
+blocked later legs), 49429631763 (hostname leg sandbox bug in test),
+49431458593 (actions pass; profile leg empty-storage), 49432366189
+(SW pass; profile still empty), **49433042170 (final)**: settle
+reps 514/508/501 ms, `SW_LEG_PASS`, popup/iframe zero-hit,
+hostname grant/deny, actions legs (click/fill/wait_for 739 ms/PNG),
+`PROFILE_LEG_PASS` (localStorage survives same-dir relaunch after
+close + lock wait), **counting-UDP leg FAILED substantively**:
+WebRTC produced 6 direct UDP packets to the counting listener
+(baseline 1) despite `disable_non_proxied_udp` — the M-K switch is
+**disproven** for STUN-class UDP in Chrome 159 on this runner; the
+leg remains a hard assert so the weekly spike stays red on this
+finding until a real UDP containment lands. Sandbox-on attempt:
+exit 101 (zygote `No usable sandbox!` FATAL) — environment finding
+as expected; sandbox-on remains unproven in CI containers.
+
+Capabilities after Batch D: `navigate`, `input`, `screenshot`
+**claimed** (actions legs passed in 49431458593/49432366189/
+49433042170; flip landed in `1eae603`). `profiles` stays **false**
+(localStorage persistence proven; cookie persistence unprobed, and
+the field's claim bundles both). `screencast`, `intercept`, `pdf`
+stay false.
+
+Still unprobed after Batch D (verbatim residual list): shared-
+worker egress (dedicated-worker *fetch* and service-worker fetch
+are proven; shared workers unprobed), downloads,
+prerender/speculation, preconnect socket pooling, OOPIF beyond the
+dynamic-iframe leg (cross-origin subframe documents unprobed),
+cookie persistence (localStorage proven), WebRTC/WebTransport UDP
+**containment** (probed: direct UDP observed — switches
+insufficient; M-K open), sandbox-on launch in CI (container
+zygote failure is an environment finding, not a pass), per-principal
+contexts beyond per-launch process isolation (M-H context API
+unprobed), `intercept` flag semantics undecided (unused by the
+proxy design). Gate B items M-E…M-I are implemented at the
+library/CLI wiring level except the UDP containment (M-K), the
+M-I promotion of this cell to a required PR gate for
+render-touching changes (still dispatch/schedule-only by design),
+and server-mode trusted-host conditions (unchanged from Gate A §1).
 
 ## Exit criteria
 
@@ -338,4 +383,9 @@ M-J, mandatory audit + parser/lifecycle hardening M-L, WebRTC
 switches verified on cmdline with UDP-effectiveness residual M-K;
 spike run 49292002887 green). All other inventory rows still
 unprobed; Gate B (M-E…M-I + M-J/M-K/M-L leftovers) remains before
-Phase 1 exit.**
+Phase 1 exit. **15 Dec 2026 (Batch D): Gate B wiring landed
+(policy/robots/budgets/audit/actions/CLI render); spike legs
+49433042170 pass except counting-UDP (direct UDP observed —
+M-K containment open) and sandbox-on (container environment
+finding). `input`/`screenshot` capabilities claimed on leg
+evidence; `profiles` stays false (cookies unprobed).**

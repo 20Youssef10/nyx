@@ -53,12 +53,12 @@ re-proven 200/200 in [49346812254](https://github.com/20Youssef10/nyx/actions/ru
 | 2 | Throughput ≥ 40 pps (NFR-3) + leak-free 1h | Attempt 1 (C2): exit median-of-3 **33.51 pps** — below gate (warmups ~105 pps decaying as store grew). Remediation (C2-fix, `787a6cc`): single-transaction page completion, seq counters (no `MAX(seq)` scans), WAL `synchronous=NORMAL`, order-matching claim index. Attempt 2 rerun (throughput-exit only, [49389886051](https://github.com/20Youssef10/nyx/actions/runs/49389886051)): median **86.28 pps** (85.79/86.28/86.57, 600s windows, 0 failed) — gate pass. Phase timings (new instrumentation): fetch 488,361 ms, store 6,781,097 ms (93% of phased worker-ms; blob fsync + serialised writes remain the bottleneck), extract 0 ms (*truncation artefact*: per-call `as_millis()` drops sub-ms extractions — understated, not literally free), other 0. Leak (C2 soak): 522,254 pages/1h, RSS 14.9→16.8 MiB, slope **0.005 MiB/min**, growth **+0.37 MiB** — leak-free. | **Met on remediation rerun** (attempt 1 recorded unmet) |
 | 3 | 100k crawl + kill-9 resume, zero duplicates | 100,000 dataset items = 100,000 pages = 100,000 distinct URLs; observed `url_set_sha256` **bb00d6e0… matches** `fixture100k.expected.json`; SIGKILL at exactly 50,000 items (frontier done=50,000), identical restart exit 0, frontier drained (0/0/100k/0), integrity ok, 0 failed. Suite wall 6,546s. Run 49360512047 crawl100k-exit. | **Met** |
 | 4 | Scrape e2e macOS+Linux (x86_64/arm64) + WSL2 < 5 min clean machine | Executed cells (tests+build+fixture scrape-smoke, marker+200): linux-x86_64 ✓, linux-arm64 ✓, windows-x86_64 ✓, macos-x86_64 (`macos-15-intel`) ✓, **macos-arm64 ✓** (C2-fix dispatches [49405748397](https://github.com/20Youssef10/nyx/actions/runs/49405748397) 313s and 49408950630 — after multiple ~15-min queue cancellations in C2, hence repeated dispatches). First-step-after-checkout→scrape-ok wall (includes full workspace tests+build, stricter than the install path): linux-x86_64 157s, linux-arm64 164s, windows 263s, macos-arm64 313s, macos-x86_64 581s (scrape step itself 37s; slow Intel test compile dominates). **WSL2**: no distro by default on GH windows runners (`WSL2-DISTRO-ABSENT`); with `install_distro=true`, `wsl --install -d Ubuntu-24.04 --no-launch` **succeeded 4/4 times (exit 0, ~33s)** but in-distro build+scrape was **not reached** — four distinct harness transport failures (UTF-16 names, pwsh arg mangling incl. one false-green caught and fixed, `--env` unsupported, `WSLENV` empty) stopped retries; next attempt should derive the workspace inside the distro (e.g. `/mnt/*/a/nyx/nyx` glob) instead of transporting the path. | **Partial** (native cells met incl. macos-arm64; WSL2 install proven, in-distro scrape unproven) |
-| 5 | Render SSRF pack; S4/S5 | Gate B (M-E…) remains **Batch D**; S4/S5 not yet run. No new evidence this batch. | **Open (Batch D)** |
+| 5 | Render SSRF pack; S4/S5 | Gate B wiring landed (Batch D): audit persistence, per-navigation grants/robots/deadlines/budgets/profiles, actions v0, CLI `--render`; spike legs (49433042170): SW/popup/iframe/hostname/actions/profile PASS, **counting-UDP FAIL** (6 direct UDP packets — `disable_non_proxied_udp` disproven on Chrome 159 here; M-K containment open), sandbox-on container exit 101 (environment finding). S4: settle constants from measurements (ready p95 ≈510 ms fixture; poll 100 ms, timeout 5 s — `spike-s4-settle.md`). S5: extract-memory profile measured (peak ≈11.2× doc size + ~6 MiB base); **NFR-5 numeric bound set** in product-spec §6.1 (≤8 MiB + 16× size ≤10 MiB). Remaining: UDP containment, shared-worker/downloads/prerender/preconnect/cookie legs, M-I PR-gate promotion. | **Partial** |
 
 Phase 1 exit is **not** declared; arbitration follows QA/security
-review of this evidence. Criterion 4's WSL2 in-distro scrape
-remains the open item (native macos-arm64 cell passed in C2-fix
-dispatches).
+review of this evidence. Criterion 4's WSL2 in-distro scrape and criterion 5's UDP
+containment remain open items (native macos-arm64 cell passed in
+C2-fix dispatches).
 
 ## Workstreams (after spike gates)
 
@@ -272,3 +272,26 @@ dispatches).
   failures (incl. one false-green caught in-log and fixed) —
   stopped and recorded rather than thrashing further dispatches.
   Phase 1 exit is **not** declared pending arbitration.
+
+- 15 Dec 2026: **Batch D** — Gate B render wiring, actions v0,
+  Spike S4/S5, final WSL2 attempt. WSL2: derive-in-distro attempts
+  failed (automount/glob miss, then `wsl.exe` arg-splitting syntax
+  error) — stopped at the brief's 2-dispatch cap; install itself
+  remains proven, in-distro scrape unproven (criterion 4 partial
+  stands, wording for arbitration). Gate B: `RenderPolicy`/
+  `LaunchConfig`, file+bounded audit sinks, robots pre-check,
+  deadlines/page+byte budgets with counting tunnels, `stats()`,
+  ephemeral/persistent profiles, actions v0, settle helper, and
+  real `nyx scrape --render always|auto` (exit 3 + hint absent
+  browser; file audit). Spike dispatches 49427176342 →
+  49433042170 progressively: settle measured (465–514 ms),
+  SW/popup/iframe/hostname/actions legs pass, profile
+  localStorage persistence passes on final run, **counting-UDP
+  fails substantively (6 direct UDP packets — WebRTC switch
+  disproven; M-K open)**, sandbox-on container failure as
+  expected. `input`/`screenshot` capabilities claimed on leg
+  evidence; `profiles` stays false (cookies unprobed). S4
+  constants set from measurements (`spike-s4-settle.md`); S5
+  profile measured and NFR-5 numeric bound set (product-spec
+  §6.1; `spike-s5-memory.md`). Phase 1 exit is **not** declared
+  pending arbitration.

@@ -261,7 +261,7 @@ follow-up releases. Severity: M = must, S = should, C = could.
 | NFR-2 | Single page scrape p50/p95 (HTTP path, warm cache) | p50 < 300ms, p95 < 1.2s on commodity laptop |
 | NFR-3 | Crawl throughput (HTTP path) | Engine-bound: ≥ 40 pages/s sustained for 10 min on the local NyxBench fixture corpus (≥ 20 hosts, politeness defaults, 8 workers) on the defined bench host; public-corpus rates are politeness-bound and are not perf claims |
 | NFR-4 | Memory: idle `nyx serve` | < 40 MB RSS excluding browsers (wasmtime is not linked in v1); browser baseline plus per-context cost measured and published by NyxBench |
-| NFR-5 | Engine memory per page (HTTP path) | Interim: retained heap growth after page completion < 1 MB/page in soak; peak working set reported per page-size class. A numeric peak target is set by Spike S5 before Phase 1 exit |
+| NFR-5 | Engine memory per page (HTTP path) | Interim: retained heap growth after page completion < 1 MB/page in soak; peak working set reported per page-size class. A numeric peak target is set by Spike S5 before Phase 1 exit. **Numeric bound (Spike S5, 15 Dec 2026): peak working set (VmHWM, single page, fresh process, DOM extraction pipeline) ≤ 8 MiB + 16 × document size for documents up to 10 MiB — see §6.1** |
 | NFR-6 | Storage: 100k-page crawl | SQLite database < 15GB incl. snapshots (typical content class); documented policy for blob GC |
 | NFR-7 | Reliability | Job retry/backoff; no silent data loss (WAL); crash-safe queue |
 | NFR-8 | Determinism | Pure pipeline only: same snapshot + options (incl. recipe/plugin hashes) + pipeline version + deterministic strategy → byte-identical artefacts (snapshot tests). Learning and LLM strategies are labelled and excluded from this guarantee |
@@ -269,6 +269,21 @@ follow-up releases. Severity: M = must, S = should, C = could.
 | NFR-10 | Compatibility | Rust MSRV ≥ 1.88 (Dec 2026 floor from rmcp/chromiumoxide; reviewed quarterly); pinned Chromium security-supported builds (latest 3 stable + beta non-blocking in CI); Python 3.11+; Node.js supported LTS lines only (22/24/26 at Dec 2026); platforms/architectures are **claimed only where the CI matrix actually builds, launches a browser and passes contract tests** — target matrix (owner decision, 13 Dec 2026): Linux x86_64/arm64 (native + Docker multi-arch), macOS arm64/x86_64, Windows native x86_64 first (arm64 where Chromium provides builds) and WSL2; the Phase 1 spike decides which Windows cells are *supported* vs *experimental* at v1.0, and unproven cells are labelled experimental or not shipped — never implied |
 | NFR-11 | Agent experience | MCP scrape < 1.2s p95 warm (aligned with NFR-2), < 300ms p95 cached |
 | NFR-12 | Observability | Every job/page has a traceable ID chain (job → page → snapshot ID) surfaced in all surfaces |
+
+### 6.1 NFR-5 numeric bound (Spike S5 derivation)
+
+Measured on the DOM extraction pipeline (`nyx-bench extract-memory`,
+child-process-per-size, median of 3, Linux VmHWM; evidence
+`docs/phase1/spike-s5-memory.md`): peak RSS 7.6 MiB at 128 KiB,
+17.2 MiB at 1 MiB, 62.0 MiB at 5 MiB, 118.0 MiB at 10 MiB —
+an incremental slope of ≈11.2 KiB peak per KiB of document over a
+≈6 MiB process baseline. The bound **≤ 8 MiB + 16 × document size**
+(up to 10 MiB documents) rounds both parameters up from the
+measurement (~43% slope headroom) to absorb template/runner
+variance while catching regressions beyond ~1.4× current slope.
+The interim soak clause (< 1 MB/page retained growth) is unchanged
+and remains the leak gate. DOM-only profile: no streaming-pipeline
+comparison is claimed.
 
 ## 7. Success metrics (product-level)
 
