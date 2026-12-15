@@ -837,11 +837,12 @@ pub struct Dataset {
 }
 
 /// Dataset export format (api-spec §3.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DatasetExportFormat {
     /// JSON Lines.
+    #[default]
     Jsonl,
     /// Comma-separated values.
     Csv,
@@ -856,12 +857,6 @@ pub struct DatasetExportRequest {
     /// Target format.
     #[serde(default)]
     pub format: DatasetExportFormat,
-}
-
-impl Default for DatasetExportFormat {
-    fn default() -> Self {
-        DatasetExportFormat::Jsonl
-    }
 }
 
 /// `dataset.reprocess` request (FR-46, api-spec §3.5):
