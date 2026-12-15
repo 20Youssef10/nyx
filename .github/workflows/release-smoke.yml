@@ -106,7 +106,7 @@ jobs:
           fi
           grep -q "Nyx Fixture Home" /tmp/scrape.json || { echo "::error::fixture marker missing in downloaded-binary scrape"; exit 1; }
           if [ "$ELAPSED" -ge 300 ]; then
-            echo "::error::release-smoke clock $ELAPSED"s meets/exceeds the 300s gate"
+            echo "::error::release-smoke clock ${ELAPSED}s meets/exceeds the 300s gate"
             exit 1
           fi
           echo "RELEASE-SMOKE-OK: downloaded binary scraped in ${ELAPSED}s"
