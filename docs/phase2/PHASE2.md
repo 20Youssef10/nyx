@@ -878,7 +878,7 @@ from Batch 5 once the trait is stable.
 |---|---|---|
 | **0 — Adopt & probe** | Spec-adoption PRs: P0/P1/P7 into `api-spec.md` (§2 ops, §4 tools/resources), `data-model.md`, `security-and-compliance.md` §10 (elicitation row) — or recorded deferrals (D3). **Spike S6**: rmcp 3.x MRTR/elicitation + ≥2 real clients (dated evidence). **Parquet probe** (D1), cron-crate check, `object_store` probe, PG dialect inventory, Python-transport probe (D5), Studio embed probe. All probe kill criteria recorded | Merged spec amendments (or deferral notes) + probe records with recommendations accepted/rejected. No code beyond spike branches-or-docs **✅ Done 15 Dec 2026** — see §Batch 0 status below. |
 | **1 — Platform foundation** | `nyx-iface` platform types (schedule/dataset/monitor/webhook/principal/budget/export/reprocess-if-adopted); store schema v4 (entities above) on SQLite + trait extraction begins (WS4 trait half); `nyx-jobs` lifecycle + scheduler cron; `nyx-auth` core (keys/scopes/budgets/audit) — WS1+WS2 on SQLite, owner mode only | Contract tests per WS1/WS2; v3→v4 migration read-back green in CI; `just gen` clean with new ops on all projections **✅ Done 15 Dec 2026** — see §Batch 1 status below. |
-| **2 — REST live** | WS3 full (`nyx-server` real handlers, SSE replay, idempotency, pagination, metrics, OpenAPI); `serve` as executor + scheduler-lease holder; WS2 middleware enforcing scopes on every route; WS8 incremental (`job ls/get/cancel/logs` real) | REST contract suite green; agent-loop pack **skeleton** (2 hermetic scenarios) green in dispatch job; security review of auth middleware before non-owner paths open |
+| **2 — REST live** | WS3 full (`nyx-server` real handlers, SSE replay, idempotency, pagination, metrics, OpenAPI); `serve` as executor + scheduler-lease holder; WS2 middleware enforcing scopes on every route; WS8 incremental (`job ls/get/cancel/logs` real) | REST contract suite green; agent-loop pack **skeleton** (2 hermetic scenarios) green in dispatch job; security review of auth middleware before non-owner paths open **✅ Done 15 Dec 2026** — see §Batch 2 status below. |
 | **3 — Datasets out + monitors + webhooks** | Export formats incl. Parquet (post-probe); `nyx-monitors` diffing + RSS/Atom; webhook dispatcher HMAC/retries/dead-letter + owner-config `file:`/`command:`; P0 reprocess job kind (if adopted); WS8 `dataset/monitor/webhook/store/export` commands | WS1 acceptance suites (exports round-trip, webhook sink, monitor goldens); `nyx export --everything` round-trip on a fixture store |
 | **4 — MCP complete** | WS5 full tool set on stdio `--agent`; elicitation gate (if S6 passed); HTTP `/mcp` via serve; P7 resources (recall per probe). WS8 `auth` commands + hardened `mcp` CLI | WS5 suites green incl. elicitation (or documented fallback); tool-list snapshot diff reviewed; agent-loop skeleton now runs through the real MCP path |
 | **5 — Postgres + S3** | WS4 completion: PG schema/migrations/claims; `object_store` fs+S3 blob backends; CI service containers; compose smoke. Callers off the concrete SQLite type | Backend-parameterised contract suite green on SQLite+PG+MinIO; v3-fixture migration read-back on PG; compose smoke transcript |
@@ -1125,3 +1125,51 @@ planner text, this section governs.
   [49561686405](https://github.com/20Youssef10/nyx/actions/runs/49561686405)
   **success** (cargo audit reported 1 warning, non-blocking).
 - [ ] Batch 2 (REST live) — **not started**, per brief.
+
+## Batch 2 status (15 Dec 2026)
+
+- [x] Shared execution in `nyx-jobs`: `execute_scrape` (snapshot persisted
+  via `put_snapshot`) / `execute_scrape_no_store` (CLI parity path) /
+  `execute_map`; `nyx-cli` `scrape_url` HTTP leg + `map_url` delegate to
+  them (render path unchanged in CLI). §8 `JobError` lives in nyx-jobs
+  (`fetch_error_code` moved; CLI delegates) — `budget_exceeded` → HTTP
+  429 (documented in `JobError::status`).
+- [x] `nyx-server` real surface (`AppState`/`state_for`/
+  `router_with_state`; Phase 0 stub `router()` retained for Spike S2
+  contract tests): Bearer auth on all `/v1/*` + `/metrics` +
+  `/openapi.json` (401 `authn_failed`; implicit owner only via explicit
+  `allow_implicit_owner`, enabled by `serve` only on loopback binds);
+  per-endpoint §10 scopes (scrape→`scrape`, map→`scrape`,
+  extract→`extract`, submissions/jobs→`job`); real handlers for
+  scrape (+batch), crawl, map, extract (+batch), jobs list (keyset
+  cursor `"{created_at}:{id}"`, limit+1 probe), get, cancel, SSE
+  events tail (`?after_seq=` resume, 250ms poll, synthetic terminal
+  event), `/metrics` (5 Prometheus series), `/healthz`, `/openapi.json`.
+  `Idempotency-Key` passthrough; budget checked at submit (429).
+  Webhook `secret` / principal `api_key` appear in no OpenAPI schema
+  (asserted in `contract_rest.rs`).
+- [x] `serve_with_db(addr, db_path)`: scheduler tick loop (1s, lease) +
+  4 worker loops driving `run_worker_once` (per-job outcomes feed
+  metrics — same claim path as `run_worker_loop`), graceful Ctrl-C.
+  CLI `serve` arm passes `default_db_path()`; loopback bind ⇒ implicit
+  owner, non-loopback ⇒ keys mandatory.
+- [x] Agent-loop skeleton (`agent_loop_skeleton.rs`, oneshot router,
+  loopback fixture, scoped `net:private` grant path — no ambient test
+  grants): A sync scrape (marker + trust + usage + snapshot persisted),
+  B crawl job 202 → idempotent replay → poll to completed → store page
+  rows via fresh connection → jobs-list cursor walk without overlap,
+  C negatives (401 no-key / wrong-key, 403 scope-less principal).
+  `contract_rest.rs`: all Batch 2 paths in OpenAPI, secret/api_key
+  exclusion, cursor round-trip, metrics series.
+- [x] Evidence: full-suite green incl. `gen` clean (regenerated
+  OpenAPI/SDK artefacts + lockfile committed from CI artefact
+  `generated-api`): [49571485021](https://github.com/20Youssef10/nyx/actions/runs/49571485021)
+  **success**; Security (triggered by lock change)
+  [49571104418](https://github.com/20Youssef10/nyx/actions/runs/49571104418)
+  **success**.
+- [ ] Batch 3 (datasets out + monitors + webhooks + P0) — **not
+  started**, per brief. Known Batch 2 boundaries: REST `render=always`
+  → `configuration_required` (render path CLI-only); scheduled crawls
+  via `StartCrawl.schedule` → `configuration_required` until Batch 3
+  schedule endpoints; session/answer/search routes land Batch 3/4 with
+  honest 503s (D8).
