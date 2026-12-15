@@ -411,9 +411,9 @@ pub struct JobRecord {
 
 fn row_to_principal(row: &sqlx::sqlite::SqliteRow) -> PrincipalRecord {
     let scopes: Vec<String> =
-        serde_json::from_str(row.get::<String, _>("scopes_json")).unwrap_or_default();
+        serde_json::from_str(&row.get::<String, _>("scopes_json")).unwrap_or_default();
     let budget: BudgetRecord =
-        serde_json::from_str(row.get::<String, _>("budget_json")).unwrap_or_default();
+        serde_json::from_str(&row.get::<String, _>("budget_json")).unwrap_or_default();
     PrincipalRecord {
         id: row.get("id"),
         name: row.get("name"),
@@ -713,7 +713,7 @@ fn schedule_row(r: &sqlx::sqlite::SqliteRow) -> ScheduleRecord {
 fn monitor_row(r: &sqlx::sqlite::SqliteRow) -> MonitorRecord {
     MonitorRecord {
         id: r.get("id"),
-        targets: serde_json::from_str(r.get::<String, _>("targets_json")).unwrap_or_default(),
+        targets: serde_json::from_str(&r.get::<String, _>("targets_json")).unwrap_or_default(),
         threshold: r.get::<i64, _>("threshold") as u32,
         webhook_id: r.get("webhook_id"),
         enabled: r.get::<i64, _>("enabled") != 0,
@@ -725,7 +725,7 @@ fn webhook_row(r: &sqlx::sqlite::SqliteRow) -> WebhookRecord {
     WebhookRecord {
         id: r.get("id"),
         url: r.get("url"),
-        events: serde_json::from_str(r.get::<String, _>("events_json")).unwrap_or_default(),
+        events: serde_json::from_str(&r.get::<String, _>("events_json")).unwrap_or_default(),
         secret_hash: r.get("secret_hash"),
         enabled: r.get::<i64, _>("enabled") != 0,
         created_at: r.get("created_at"),
@@ -2882,6 +2882,7 @@ impl SqliteStore {
         let _guard = self.write_lock.lock().await;
         let pool = self.pool.clone();
         let rec = rec.clone();
+        let rec_base = rec.clone();
         let created = self
             .retry_busy(move || {
                 let pool = pool.clone();
@@ -2908,7 +2909,7 @@ impl SqliteStore {
             .await?;
         Ok(DatasetVersionRecord {
             version_seq: created,
-            ..rec
+            ..rec_base
         })
     }
 
