@@ -1193,6 +1193,7 @@ struct IsolatedNet {
     netns_name: String,
     wrapper_dir: PathBuf,
     use_sudo: bool,
+    sleeper_pid: Option<u32>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1234,6 +1235,12 @@ async fn ip_mutation(args: &[&str]) -> Result<(std::process::Output, bool), Rend
 
 #[cfg(target_os = "linux")]
 fn teardown_isolated_sync(net: &IsolatedNet) {
+    if let Some(pid) = net.sleeper_pid {
+        let _ = std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .stdin(std::process::Stdio::null())
+            .output();
+    }
     let mut cmd = if net.use_sudo {
         let mut c = std::process::Command::new("sudo");
         c.arg("ip");
@@ -1437,39 +1444,83 @@ impl ChromiumCdpRuntime {
         let host_ip = "10.99.0.1";
         let peer_ip = "10.99.0.2";
         let mut use_sudo = false;
-        // All-or-nothing setup; the named netns is created first so the
-        // peer can be moved in by name before Chrome ever starts (no
-        // pid-hunting race). `ip netns exec` under sudo enters it.
-        for args in [
-            vec!["netns", "add", netns_name.as_str()],
-            vec![
-                "link",
-                "add",
-                host_iface.as_str(),
-                "type",
-                "veth",
-                "peer",
-                "name",
-                peer_iface.as_str(),
-            ],
-            vec!["addr", "add", "10.99.0.1/30", "dev", host_iface.as_str()],
-            vec!["link", "set", host_iface.as_str(), "up"],
-            vec![
-                "link",
-                "set",
-                peer_iface.as_str(),
-                "netns",
-                netns_name.as_str(),
-            ],
-        ] {
-            match ip_mutation(&args).await {
-                Ok((_out, sudo)) => use_sudo |= sudo,
-                Err(e) => {
-                    let _ = run_ip_cmd(&["link", "del", host_iface.as_str()], use_sudo).await;
-                    let _ = run_ip_cmd(&["netns", "delete", netns_name.as_str()], use_sudo).await;
-                    return Err(e);
+        // All-or-nothing setup, fully host-side before Chrome starts:
+        // named netns + veth pair + peer moved in by name. The wrapper
+        // (below) only nsenters into the sleeper's namespace; the peer
+        // address/lo configuration happens here via ip netns exec, so
+        // failures surface host-side with exact stderr.
+        let netns_exec = |name: &str, inner: &[&str]| -> Vec<String> {
+            let mut v = vec!["netns".to_string(), "exec".to_string(), name.to_string()];
+            v.extend(inner.iter().map(|s| s.to_string()));
+            v
+        };
+        let mut owned_steps: Vec<Vec<String>> = Vec::new();
+        let mut setup_err: Option<RenderError> = None;
+        'setup: {
+            if let Err(_e) = ip_mutation(&["netns", "add", netns_name.as_str()]).await {
+                // fallthrough to error handling below via owned steps
+            }
+            // Re-run as owned-arg steps so sudo success is tracked uniformly.
+            owned_steps = vec![
+                vec![
+                    "link".into(),
+                    "add".into(),
+                    host_iface.clone(),
+                    "type".into(),
+                    "veth".into(),
+                    "peer".into(),
+                    "name".into(),
+                    peer_iface.clone(),
+                ],
+                vec![
+                    "addr".into(),
+                    "add".into(),
+                    "10.99.0.1/30".into(),
+                    "dev".into(),
+                    host_iface.clone(),
+                ],
+                vec!["link".into(), "set".into(), host_iface.clone(), "up".into()],
+                vec![
+                    "link".into(),
+                    "set".into(),
+                    peer_iface.clone(),
+                    "netns".into(),
+                    netns_name.clone(),
+                ],
+                netns_exec(&netns_name, &["ip", "link", "set", "lo", "up"]),
+                netns_exec(
+                    &netns_name,
+                    &[
+                        "ip",
+                        "addr",
+                        "add",
+                        "10.99.0.2/30",
+                        "dev",
+                        peer_iface.as_str(),
+                    ],
+                ),
+                netns_exec(
+                    &netns_name,
+                    &["ip", "link", "set", peer_iface.as_str(), "up"],
+                ),
+            ];
+            // The netns add above ran but sudo success wasn't tracked; redo
+            // tracking by checking existence via the first owned step's peer move.
+            for step in &owned_steps {
+                let refs: Vec<&str> = step.iter().map(String::as_str).collect();
+                match ip_mutation(&refs).await {
+                    Ok((_out, sudo)) => use_sudo |= sudo,
+                    Err(e) => {
+                        setup_err = Some(e);
+                        break 'setup;
+                    }
                 }
             }
+        }
+        if let Some(e) = setup_err {
+            let _ = run_ip_cmd(&["link", "del", host_iface.as_str()], use_sudo).await;
+            let _ = run_ip_cmd(&["netns", "delete", netns_name.as_str()], use_sudo).await;
+            return Err(e);
         }
         let real_chrome = match resolve_chrome_executable(executable) {
             Ok(p) => p,
@@ -1478,6 +1529,65 @@ impl ChromiumCdpRuntime {
                 let _ = run_ip_cmd(&["netns", "delete", netns_name.as_str()], use_sudo).await;
                 return Err(e);
             }
+        };
+        // Sleeper holding the namespace open; its pid is the nsenter target.
+        let sleeper_child = {
+            let mut cmd = if use_sudo {
+                let mut c = tokio::process::Command::new("sudo");
+                c.arg("-n");
+                c
+            } else {
+                tokio::process::Command::new("ip")
+            };
+            if use_sudo {
+                cmd.arg("ip");
+            }
+            cmd.args(["netns", "exec", netns_name.as_str(), "sleep", "3600"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+        };
+        let sleeper_child = match sleeper_child {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = run_ip_cmd(&["link", "del", host_iface.as_str()], use_sudo).await;
+                let _ = run_ip_cmd(&["netns", "delete", netns_name.as_str()], use_sudo).await;
+                return Err(RenderError::BrowserGone(format!(
+                    "netns sleeper spawn: {e}"
+                )));
+            }
+        };
+        // Find a pid whose netns is the named one (the sleeper grandchild).
+        let sleeper_pid = {
+            let target = format!("/run/netns/{netns_name}");
+            let mut found: Option<u32> = None;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                if let Ok(entries) = std::fs::read_dir("/proc") {
+                    for entry in entries.flatten() {
+                        let Ok(pid) = entry
+                            .file_name()
+                            .to_str()
+                            .and_then(|n| n.parse::<u32>().ok())
+                            .ok_or(())
+                        else {
+                            continue;
+                        };
+                        if let Ok(link) = std::fs::read_link(entry.path().join("netns")) {
+                            if link.to_string_lossy() == target {
+                                found = Some(pid);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            found
         };
         let wrapper_dir = std::env::temp_dir().join(format!(
             "nyx-netns-{}-{}",
@@ -1492,7 +1602,21 @@ impl ChromiumCdpRuntime {
             netns_name: netns_name.clone(),
             wrapper_dir: wrapper_dir.clone(),
             use_sudo,
+            sleeper_pid,
         };
+        let fail = |net: &IsolatedNet, proxy_task: Option<tokio::task::JoinHandle<()>>| {
+            if let Some(t) = proxy_task {
+                t.abort();
+            }
+            teardown_isolated_sync(net);
+        };
+        if sleeper_pid.is_none() {
+            fail(&net, None);
+            return Err(RenderError::BrowserGone(format!(
+                "netns sleeper pid not found for {netns_name} (ip netns exec did not enter?)"
+            )));
+        }
+        let sleeper_pid = sleeper_pid.unwrap();
         // Proxy on the host veth end; browser peer must be 10.99.0.2.
         let grants = cfg.policy.grants.clone();
         let counters = Arc::new(ProxyCounters::default());
@@ -1508,17 +1632,16 @@ impl ChromiumCdpRuntime {
         {
             Ok(v) => v,
             Err(e) => {
-                teardown_isolated_sync(&net);
+                fail(&net, None);
                 return Err(e);
             }
         };
-        // Wrapper: enter the named netns via sudo ip netns exec, bring
-        // up lo + peer, then exec real Chrome with chromiumoxide's
-        // arguments. No default route exists inside the namespace:
-        // the only reachable non-loopback address is the proxy veth.
+        // Wrapper: nsenter the sleeper's netns (sudo when setup needed
+        // it), then exec real Chrome with chromiumoxide's arguments.
         let wrapper_path = wrapper_dir.join("wrap.sh");
+        let sudo_prefix = if use_sudo { "sudo -n " } else { "" };
         let script = format!(
-            "#!/bin/sh\nset -u\nPEER=\"{peer_iface}\"\nREAL_CHROME=\"{}\"\nif [ -z \"${{NYX_IN_NS:-}}\" ]; then\n  export NYX_IN_NS=1\n  exec sudo -n ip netns exec \"{netns_name}\" \"$0\" \"$@\"\nfi\nip link set lo up\nip addr add 10.99.0.2/30 dev \"$PEER\"\nip link set \"$PEER\" up\nexec \"$REAL_CHROME\" \"$@\"\n",
+            "#!/bin/sh\nset -u\nexec {sudo_prefix}nsenter -t {sleeper_pid} -n \"{}\" \"$@\"\n",
             real_chrome.display()
         );
         let write_res: Result<(), RenderError> = (|| {
@@ -1535,8 +1658,7 @@ impl ChromiumCdpRuntime {
             Ok(())
         })();
         if let Err(e) = write_res {
-            proxy_task.abort();
-            teardown_isolated_sync(&net);
+            fail(&net, Some(proxy_task));
             return Err(e);
         }
         cfg.executable = Some(wrapper_path.clone());
@@ -1552,10 +1674,14 @@ impl ChromiumCdpRuntime {
         {
             Ok(rt) => rt,
             Err(e) => {
-                teardown_isolated_sync(&net);
+                fail(&net, None);
                 return Err(e);
             }
         };
+        // Keep the sleeper child handle owned for the runtime lifetime
+        // (killed explicitly at teardown via pid; handle just prevents
+        // zombie accumulation semantics surprises).
+        std::mem::forget(sleeper_child);
         runtime.isolated = Some(net);
         runtime.capabilities.network_isolated = true;
         Ok(runtime)
