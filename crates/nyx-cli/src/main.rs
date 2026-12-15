@@ -22,6 +22,12 @@ use std::io::IsTerminal as _;
     long_about = "Nyx — The night crawler. Local-first, agent-native web data engine.\n\nExit codes: 0 ok · 2 usage · 3 target error (incl. configuration_required) · 4 policy/robots block · 5 storage · 6 internal."
 )]
 struct Cli {
+    /// Named config profile: config file `~/.nyx/profiles/<name>.toml`,
+    /// default store `~/.nyx/profiles/<name>/nyx.db`. `$NYX_PROFILE`
+    /// supplies the default when the flag is absent; `$NYX_CONFIG` /
+    /// `$NYX_DB` still win over both.
+    #[arg(long, global = true, value_name = "NAME")]
+    profile: Option<String>,
     /// Subcommand to run; with none, Nyx prints a quickstart guide.
     #[command(subcommand)]
     command: Option<Command>,
@@ -406,12 +412,10 @@ enum JobCommand {
 
 #[derive(Subcommand)]
 enum SessionCommand {
-    /// Create a browser session (Phase 3; honest stub today).
-    Create {
-        /// Persistent profile name.
-        #[arg(long)]
-        profile: Option<String>,
-    },
+    /// Create a browser session (Phase 3; honest stub today). The
+    /// global `--profile` flag is accepted and ignored here; browser
+    /// profile semantics land with Phase 3 sessions.
+    Create,
     /// Run a declarative session script (Phase 3; honest stub today).
     Run {
         /// Path to the session script YAML.
@@ -797,6 +801,16 @@ fn wizard_schedule(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if let Some(name) = &cli.profile {
+        if !nyx_cli::valid_profile_name(name) {
+            eprintln!(
+                "nyx: invalid --profile {name:?} (use 1-64 chars of [A-Za-z0-9._-], not . or ..)"
+            );
+            std::process::exit(2);
+        }
+        // One resolution path: flag sets the env var the lib reads.
+        std::env::set_var("NYX_PROFILE", name);
+    }
     match cli.command {
         None => {
             // No args → interactive quickstart guide (api-spec §5).
@@ -1250,8 +1264,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some(Command::Session { session }) => match session {
-            SessionCommand::Create { profile } => {
-                let _ = profile;
+            SessionCommand::Create => {
                 config_required_exit(
                     "browser sessions land in Phase 3 (FR-21..27); session routes are advertised but inert",
                 )

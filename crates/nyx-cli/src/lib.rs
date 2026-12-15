@@ -532,16 +532,61 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// Config path: `$NYX_CONFIG` when set, else `~/.nyx/nyx.toml`
-/// (relative `.nyx/nyx.toml` fallback when `$HOME` is unset).
+/// Validate a profile name: 1-64 chars of `[A-Za-z0-9._-]`, never
+/// `.`/`..` (the name is used as a single path component under
+/// `~/.nyx/profiles/`).
+pub fn valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Active profile: `$NYX_PROFILE` when set and valid. The CLI
+/// `--profile` flag sets the env var for the process (see main), so
+/// one resolution path serves flag, env, and library callers.
+pub fn active_profile() -> Option<String> {
+    let raw = std::env::var("NYX_PROFILE").ok()?;
+    let name = raw.trim();
+    if valid_profile_name(name) {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+fn nyx_home() -> PathBuf {
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".nyx"),
+        None => PathBuf::from(".nyx"),
+    }
+}
+
+/// Profile config file: `~/.nyx/profiles/<name>.toml` (flat
+/// key=value content, same loader as the default config).
+pub fn profile_config_path(name: &str) -> PathBuf {
+    nyx_home().join("profiles").join(format!("{name}.toml"))
+}
+
+/// Profile default store: `~/.nyx/profiles/<name>/nyx.db`.
+pub fn profile_db_path(name: &str) -> PathBuf {
+    nyx_home().join("profiles").join(name).join("nyx.db")
+}
+
+/// Config path: `$NYX_CONFIG` when set, else the active profile's
+/// file, else `~/.nyx/nyx.toml` (relative `.nyx/nyx.toml` fallback
+/// when `$HOME` is unset).
 pub fn config_path() -> PathBuf {
     if let Some(path) = std::env::var_os("NYX_CONFIG") {
         return PathBuf::from(path);
     }
-    match std::env::var_os("HOME") {
-        Some(home) => PathBuf::from(home).join(".nyx").join("nyx.toml"),
-        None => PathBuf::from(".nyx/nyx.toml"),
+    if let Some(profile) = active_profile() {
+        return profile_config_path(&profile);
     }
+    nyx_home().join("nyx.toml")
 }
 
 /// Parse a flat key=value config file. A missing file parses as empty.
@@ -738,8 +783,9 @@ pub async fn map_url(
 }
 
 /// Default on-disk store path: `$NYX_DB` when set, else config `db`,
-/// else `~/.nyx/nyx.db` (relative `.nyx/nyx.db` fallback when `$HOME`
-/// is unset). Config parse errors fall through to the default.
+/// else the active profile's `~/.nyx/profiles/<name>/nyx.db`, else
+/// `~/.nyx/nyx.db` (relative `.nyx/nyx.db` fallback when `$HOME` is
+/// unset). Config parse errors fall through to the default.
 pub fn default_db_path() -> PathBuf {
     if let Some(path) = std::env::var_os("NYX_DB") {
         return PathBuf::from(path);
@@ -749,10 +795,10 @@ pub fn default_db_path() -> PathBuf {
             return PathBuf::from(db.trim());
         }
     }
-    match std::env::var_os("HOME") {
-        Some(home) => PathBuf::from(home).join(".nyx").join("nyx.db"),
-        None => PathBuf::from(".nyx/nyx.db"),
+    if let Some(profile) = active_profile() {
+        return profile_db_path(&profile);
     }
+    nyx_home().join("nyx.db")
 }
 
 // ---------------------------------------------------------------------------
