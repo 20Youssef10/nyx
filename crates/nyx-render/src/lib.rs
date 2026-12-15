@@ -1631,8 +1631,10 @@ impl ChromiumCdpRuntime {
         let wrapper_path = wrapper_dir.join("wrap.sh");
         let sudo_prefix = if use_sudo { "sudo -n " } else { "" };
         let script = format!(
-            "#!/bin/sh\nset -u\nexec {sudo_prefix}nsenter -t {sleeper_pid} -n \"{}\" \"$@\"\n",
-            real_chrome.display()
+            "#!/bin/bash\nset -u\nif [ -z \"${{NYX_IN_NS:-}}\" ]; then\n  export NYX_IN_NS=1\n  exec {sudo_prefix}nsenter -t {sleeper_pid} -n \"$0\" \"$@\"\nfi\nexec \"{}\" \"$@\" 2> >(sed -u 's|ws://127.0.0.1|ws://10.99.0.2|g')\n",
+            real_chrome.display(),
+            sudo_prefix = if use_sudo { "sudo -n " } else { "" },
+            sleeper_pid = sleeper_pid,
         );
         let write_res: Result<(), RenderError> = (|| {
             std::fs::create_dir_all(&wrapper_dir)
@@ -1711,6 +1713,7 @@ impl ChromiumCdpRuntime {
             builder = builder.chrome_executable(path);
         }
         builder = builder.args(vec![
+            "remote-debugging-address=0.0.0.0".to_string(),
             format!("proxy-server=http://{proxy_host}:{proxy_port}"),
             "proxy-bypass-list=<-loopback>".to_string(),
             "disable-features=DnsOverHttps,AsyncDns,BuiltInDnsClient,WebTransport,Quic,WebRtcAllowDataChannelRecordingInWebrtcInternals,WebRtcAllowH265Receive,WebRtcAllowH265Send,WebRtcAllowInputVolumeAdjustment,WebRtcAllowWgcUsingTexture,WebRtcApmDownmixCaptureAudioMethod,WebRtcAudioNeuralResidualEchoEstimation,WebRtcAV1HWEncode,WebRTCColorAccuracy,WebRtcEncodedTransformRememberMetadata,WebRtcEncodedTransformRememberVideoFrameType,WebRtcEncryptedRtpHeaderExtensions,WebRtcGenerateRemoteTrackIds,WebRtcH265L1T2,WebRtcH265L1T3,WebRTCHardwareVideoEncoderFrameDrop,WebRtcHideLocalIpsWithMdns,WebRtcHWDecoding,WebRtcHWEncoding,WebRtcIgnoreUnspecifiedColorSpace,WebRtcImplicitRollbackClearsPendingRemoteDescription,WebRtcLogCapturePipeline,WebRtcMacSharedImageEncode,WebrtcMediaCapabilitiesParameters,WebRtcNeuralResidualEchoEstimationAsyncInit,WebRtcOperationsChainTracksUnsettledPromises,WebRtcPipeWireCamera,WebRtcPqcForDtls,WebRtcRtpScriptTransformerFrameRestrictions,WebRtcSuppressDtlsStateChangeOnClose,WebRtcSuspendInhibition,WebRtcUseCaptureBeginTimestamp,WebRtcUseMinMaxVEADimensions,WebRtcVoiceIsolationDenoiser,WebRtcVoiceIsolationProcessingFifo,WebRtcWgcRequireBorder,WebRtcWgcWindowCroppingFallback".to_string(),
