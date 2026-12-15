@@ -231,7 +231,7 @@ impl S3BlobStore {
         Ok(object_store::path::Path::from(format!("blobs/{relpath}")))
     }
 
-    pub(crate) fn client(&self) -> &Arc<object_store::aws::AmazonS3> {
+    pub fn client(&self) -> &Arc<object_store::aws::AmazonS3> {
         &self.client
     }
 }
