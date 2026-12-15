@@ -38,7 +38,7 @@ ALLOWED: dict[str, set[str]] = {
     # (budget/audit at submit) and nyx-crawl (execution) + nyx-fetch
     # (worker fetch options) — same-layer platform edges, documented in
     # PHASE2 WS1/WS2 (jobs <-> auth composition owned by JobService).
-    "nyx-jobs": {"nyx-store", "nyx-iface", "nyx-auth", "nyx-crawl", "nyx-fetch"},
+    "nyx-jobs": {"nyx-store", "nyx-iface", "nyx-auth", "nyx-crawl", "nyx-fetch", "nyx-extract"},
     "nyx-auth": {"nyx-store", "nyx-iface"},
     "nyx-monitors": {"nyx-store", "nyx-extract", "nyx-jobs", "nyx-iface"},
     "nyx-server": {"nyx-iface"},
@@ -47,6 +47,9 @@ ALLOWED: dict[str, set[str]] = {
     # architecture §4.1) may call engine crates; serve/mcp personalities
     # go through their own surface crates.
     "nyx-cli": {
+        # Batch 2: embedded CLI delegates shared scrape/map execution
+        # (and its §8 error table) to the nyx-jobs platform service.
+        "nyx-jobs",
         "nyx-iface",
         "nyx-server",
         "nyx-mcp",

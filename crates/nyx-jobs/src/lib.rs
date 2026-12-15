@@ -23,6 +23,12 @@ use serde_json::Value;
 /// Crate name, for diagnostics wiring.
 pub const CRATE_NAME: &str = "nyx-jobs";
 
+pub mod scrape;
+pub use scrape::{
+    execute_map, execute_scrape, execute_scrape_no_store, fetch_error_code, JobError,
+    MapExecutionOptions, ScrapeExecutionOptions,
+};
+
 /// Worker/scheduler configuration.
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {

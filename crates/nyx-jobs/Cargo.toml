@@ -14,6 +14,7 @@ nyx-iface = { path = "../nyx-iface" }
 nyx-auth = { path = "../nyx-auth" }
 nyx-crawl = { path = "../nyx-crawl" }
 nyx-fetch = { path = "../nyx-fetch" }
+nyx-extract = { path = "../nyx-extract" }
 serde_json.workspace = true
 tokio.workspace = true
 chrono.workspace = true

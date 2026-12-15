@@ -24,16 +24,10 @@ use nyx_store::Store;
 pub const MAX_SCRAPE_TIMEOUT_MS: u32 = 120_000;
 
 /// Canonical api-spec §8 error code for a fetch failure (M11).
+/// Delegates to the shared table in `nyx-jobs` (Batch 2) so CLI and
+/// REST can never diverge.
 pub fn scrape_error_code(error: &FetchError) -> &'static str {
-    match error {
-        FetchError::SsrfBlocked(_) => "ssrf_blocked",
-        FetchError::RobotsDisallowed(_) => "robots_disallow",
-        FetchError::TooLarge { .. } => "too_large",
-        FetchError::Timeout => "timeout",
-        FetchError::TooManyRedirects => "too_many_redirects",
-        FetchError::InvalidUrl(_) => "invalid_url",
-        FetchError::Http(_) => "http_error",
-    }
+    nyx_jobs::fetch_error_code(error)
 }
 
 /// Stable CLI exit code for a scrape failure (api-spec §5: 4 = policy/
@@ -202,6 +196,8 @@ pub async fn scrape_url(
 }
 
 /// HTTP scrape (extract path shared by all render modes).
+/// Delegates to `nyx_jobs::execute_scrape_no_store` (Batch 2 shared
+/// execution; the CLI path persists no snapshot, as before).
 async fn http_scrape(
     url: &str,
     only_main_content: bool,
@@ -210,65 +206,20 @@ async fn http_scrape(
     timeout_ms: u32,
     render_reason: Option<String>,
 ) -> Result<ScrapeResult, FetchError> {
-    let started = Instant::now();
     let opts = fetch_options(timeout_ms, private_grants, robots_override);
-    let outcome = nyx_fetch::fetch_url(url, &opts).await?;
-    let html = String::from_utf8_lossy(&outcome.body);
-    let extract_opts = nyx_extract::ExtractOptions {
+    let exec_opts = nyx_jobs::ScrapeExecutionOptions {
+        fetch: opts,
         only_main_content,
-        ..nyx_extract::ExtractOptions::default()
+        render_reason,
+        ..nyx_jobs::ScrapeExecutionOptions::default()
     };
-    let extraction = nyx_extract::extract(&html, Some(&outcome.final_url), &extract_opts);
-
-    let final_host = host_of(&outcome.final_url);
-    let internal = extraction
-        .links
-        .iter()
-        .filter(|link| host_of(link) == final_host)
-        .count() as u64;
-    let total = extraction.links.len() as u64;
-    let markdown_chars = extraction.markdown.chars().count() as u64;
-
-    let content_type = outcome
-        .headers
-        .iter()
-        .find(|(name, _)| name == "content-type")
-        .map(|(_, value)| value.clone());
-
-    Ok(ScrapeResult {
-        url: url.to_string(),
-        final_url: outcome.final_url.clone(),
-        snapshot_id: outcome.snapshot_id.clone(),
-        status: outcome.status,
-        markdown: Some(extraction.markdown),
-        links: Some(LinksInfo {
-            count: total,
-            internal,
-            external: total - internal,
-            items: extraction.links.clone(),
-        }),
-        screenshot_id: None,
-        extract: None,
-        metadata: PageMetadata {
-            title: extraction.metadata.title,
-            description: extraction.metadata.description,
-            og: extraction.metadata.og,
-            published_at: extraction.metadata.published_at,
-            lang: extraction.metadata.lang,
-            content_type,
-        },
-        source_trust: nyx_iface::SOURCE_TRUST.to_string(),
-        usage: Usage {
-            render: false,
-            render_reason,
-            requests: outcome.requests,
-            retries: 0,
-            bytes_in: outcome.body.len() as u64,
-            duration_ms: started.elapsed().as_millis() as u64,
-            markdown_chars,
-            token_estimate: markdown_chars / 4,
-        },
-    })
+    match nyx_jobs::execute_scrape_no_store(url, &exec_opts).await {
+        Ok(result) => Ok(result),
+        Err(nyx_jobs::JobError::Fetch(e)) => Err(e),
+        // Unreachable on the unstored HTTP path (no store/auth legs);
+        // mapped to a transport error rather than panicking.
+        Err(other) => Err(FetchError::Http(other.to_string())),
+    }
 }
 
 /// Render scrape via the Chromium adapter behind the Gate B
@@ -737,19 +688,27 @@ pub async fn fetch_page(
 
 /// Map one URL: fetch (SSRF/robots policy applies) and return the
 /// final URL plus extracted absolute links in document order.
+/// Delegates to `nyx_jobs::execute_map` (Batch 2 shared execution).
 pub async fn map_url(
     url: &str,
     private_grants: Vec<PrivateHostGrant>,
     robots_override: Option<RobotsOverride>,
     timeout_ms: u32,
 ) -> Result<(String, Vec<String>), FetchError> {
-    let (html, final_url) = fetch_page(url, private_grants, robots_override, timeout_ms).await?;
-    let extraction = nyx_extract::extract(
-        &html,
-        Some(&final_url),
-        &nyx_extract::ExtractOptions::default(),
-    );
-    Ok((final_url, extraction.links))
+    let req = nyx_iface::MapRequest {
+        url: url.to_string(),
+        include: Vec::new(),
+        respect_robots: true,
+    };
+    let opts = nyx_jobs::MapExecutionOptions {
+        fetch: fetch_options(timeout_ms, private_grants, robots_override),
+        ..nyx_jobs::MapExecutionOptions::default()
+    };
+    match nyx_jobs::execute_map(url, &req, &opts).await {
+        Ok(result) => Ok((result.url, result.links)),
+        Err(nyx_jobs::JobError::Fetch(e)) => Err(e),
+        Err(other) => Err(FetchError::Http(other.to_string())),
+    }
 }
 
 /// Default on-disk store path: `$NYX_DB` when set, else config `db`,
