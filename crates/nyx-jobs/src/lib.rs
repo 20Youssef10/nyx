@@ -251,7 +251,7 @@ impl JobService {
             .store
             .get_job(job_id)
             .await?
-            .map(job_status_from_record))
+            .map(|rec| job_status_from_record(&rec)))
     }
 
     /// List jobs newest-first (bounded), optionally filtered by state name.
