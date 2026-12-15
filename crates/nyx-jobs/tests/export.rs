@@ -115,7 +115,12 @@ async fn parquet_magic_and_row_count() {
     assert_eq!(&body[..4], b"PAR1");
     assert_eq!(&body[body.len() - 4..], b"PAR1");
     use parquet::file::reader::{FileReader, SerializedFileReader};
-    let reader = SerializedFileReader::new(std::io::Cursor::new(body)).unwrap();
+    // SerializedFileReader needs a ChunkReader (File qualifies; Cursor does not in 60.2).
+    let tmp = std::env::temp_dir().join(format!("nyx-export-test-{}.parquet", std::process::id()));
+    std::fs::write(&tmp, &body).unwrap();
+    let file = std::fs::File::open(&tmp).unwrap();
+    let reader = SerializedFileReader::new(file).unwrap();
+    let _ = std::fs::remove_file(&tmp);
     assert_eq!(reader.metadata().file_metadata().num_rows(), 2);
     cleanup(&db);
 }
