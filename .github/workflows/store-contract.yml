@@ -15,7 +15,10 @@ name: Store contract (Postgres + S3)
 # `dl.min.io/products/{minio,mc}/release/linux-amd64/` with published
 # `.sha256sum` companions. Versions + hashes below are pinned from
 # those companions (fetched 15 Dec 2026) and re-verified with
-# `sha256sum -c` after download.
+# `sha256sum -c` after download. The current (2026-09) server binary
+# is licence-gated — it denies all S3 operations without a paid
+# licence (observed in run 49628997022) — so the pin is the last
+# pre-AIStor community release, RELEASE.2025-08-29T21-27-49Z.
 #
 # Bucket creation note: object_store 0.14.2's AmazonS3 exposes no
 # create-bucket API (docs.rs verified 15 Dec 2026), so the bucket is
@@ -31,8 +34,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  MINIO_VERSION: RELEASE.2026-09-19T17-05-25Z
-  MINIO_SHA256: bc7c22c306f18af89726c44200f4f0bb35c93cab6a67ce5cb8ba76b322f18aca
+  MINIO_VERSION: RELEASE.2025-08-29T21-27-49Z
+  MINIO_SHA256: 0221893004b0e50fb12e9d13fa469e6f38c88c0a0779e09e9bb4967d9f55ae06
   MC_VERSION: RELEASE.2026-09-19T15-24-59Z
   MC_SHA256: 83938eded435e7c28c397ece1dc590b2a79626dd9354aae2107060fec559ae2b
 
@@ -63,7 +66,7 @@ jobs:
           bindir="$RUNNER_TEMP/miniobin"
           mkdir -p "$bindir"
           curl -fsSL --retry 3 -o "$bindir/minio" \
-            "https://dl.min.io/products/minio/release/linux-amd64/minio.${MINIO_VERSION}"
+            "https://dl.min.io/products/minio/release/linux-amd64/archive/minio.${MINIO_VERSION}"
           echo "${MINIO_SHA256}  $bindir/minio" | sha256sum -c -
           chmod +x "$bindir/minio"
           "$bindir/minio" --version
