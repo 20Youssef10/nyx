@@ -225,7 +225,7 @@ async fn unsupported_op_fails_with_configuration_required() {
     let agent = agent(&auth, "ops-agent").await;
     let status = jobs
         .submit(
-            "dataset.reprocess",
+            "monitor.run",
             serde_json::json!({}),
             None,
             &agent,
