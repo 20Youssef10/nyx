@@ -2,7 +2,6 @@
 //! webhooks (validation + secret hygiene), reprocess submit.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -209,12 +208,18 @@ async fn datasets_items_export_artifact_flow() {
     )
     .await;
     assert_eq!(s, StatusCode::CONFLICT, "{body}");
-    let _executed = state
-        .jobs
-        .run_worker_once("worker-b3", &WorkerConfig::default(), T0)
-        .await
-        .unwrap()
-        .expect("export job claimed");
+    // Drain any older queued seed job first (oldest-claim order).
+    for _ in 0..10 {
+        let e = state
+            .jobs
+            .run_worker_once("worker-b3", &WorkerConfig::default(), T0)
+            .await
+            .unwrap()
+            .expect("export job claimed");
+        if e.job_id == job_id {
+            break;
+        }
+    }
     let (s, headers, bytes) = call(
         &state,
         "GET",
@@ -370,12 +375,20 @@ async fn reprocess_rest_flow_and_scope() {
     .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{accepted}");
     let job_id = accepted["job"]["id"].as_str().unwrap().to_string();
-    let executed = state
-        .jobs
-        .run_worker_once("worker-b3", &WorkerConfig::default(), T0)
-        .await
-        .unwrap()
-        .expect("reprocess claimed");
+    let mut executed_opt = None;
+    for _ in 0..10 {
+        let e = state
+            .jobs
+            .run_worker_once("worker-b3", &WorkerConfig::default(), T0)
+            .await
+            .unwrap()
+            .expect("reprocess claimed");
+        if e.job_id == job_id {
+            executed_opt = Some(e);
+            break;
+        }
+    }
+    let executed = executed_opt.expect("reprocess job executed");
     assert_eq!(executed.job_id, job_id);
     assert!(matches!(
         executed.outcome,

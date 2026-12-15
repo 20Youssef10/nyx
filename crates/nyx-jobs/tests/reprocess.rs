@@ -114,10 +114,18 @@ async fn run_reprocess(
         )
         .await
         .unwrap();
-    jobs.run_worker_once("worker-1", &WorkerConfig::default(), T0)
-        .await
-        .unwrap()
-        .expect("claimed")
+    // Drain the older seed crawl job first (oldest-claim order).
+    for _ in 0..10 {
+        let e = jobs
+            .run_worker_once("worker-1", &WorkerConfig::default(), T0)
+            .await
+            .unwrap()
+            .expect("claimed");
+        if e.job_id == status.id {
+            return e;
+        }
+    }
+    panic!("reprocess job {} never claimed", status.id)
 }
 
 #[tokio::test]

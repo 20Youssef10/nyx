@@ -173,11 +173,20 @@ async fn secret_payload_quarantines_export_and_fails_job() {
         )
         .await
         .unwrap();
-    let executed = jobs
-        .run_worker_once("worker-1", &WorkerConfig::default(), T0)
-        .await
-        .unwrap()
-        .expect("claimed");
+    // Drain the older seed crawl job first (oldest-claim order).
+    let mut executed_opt = None;
+    for _ in 0..10 {
+        let e = jobs
+            .run_worker_once("worker-1", &WorkerConfig::default(), T0)
+            .await
+            .unwrap()
+            .expect("claimed");
+        if e.job_id == status.id {
+            executed_opt = Some(e);
+            break;
+        }
+    }
+    let executed = executed_opt.expect("export job executed");
     assert_eq!(executed.job_id, status.id);
     assert_eq!(
         executed.outcome,
