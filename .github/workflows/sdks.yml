@@ -25,6 +25,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Install SDK package (pulls httpx dependency)
+        working-directory: sdks/nyx-python
+        run: pip install .
       - name: Unit tests
         env:
           PYTHONPATH: sdks/nyx-python/src
