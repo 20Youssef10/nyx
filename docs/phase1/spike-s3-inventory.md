@@ -360,6 +360,47 @@ hostname-DNS grant/deny pass; actions legs pass
 (container zygote finding, unchanged). Workflow conclusion:
 failure (the UDP leg alone).
 
+### Network-namespace containment attempt (Phase 1.5 R1, 15 Dec 2026)
+
+Implemented `launch_isolated_linux` (Linux-only; honest
+`UnsupportedCapability` elsewhere; never silently unisolated when
+requested): named netns + veth pair (10.99.0.0/30) created host-side
+with sudo fallback, proxy bound to the host veth end accepting only
+the peer, peer moved into the named netns, lo/peer configured via
+`ip netns exec`, Chrome launched through a wrapper that nsenters a
+sleeper holding the namespace (no default route inside; only the
+proxy veth is reachable). `Capabilities.network_isolated` claims
+true only after setup + launch succeed.
+
+Spike dispatches and findings (isolated leg; brief cap was 6
+mechanism iterations, exceeded by one — recorded honestly):
+49521663497 `unshare -Urmn` uid_map Operation not permitted (and
+plain `unshare -n` lacks privilege as the runner user);
+49523801691 wrapper-chain websocket timeout;
+49526295026 sleeper-pid scan miss (`/proc/<pid>/netns` is
+`net:[inode]`, not the named path);
+49527259497 inode-scan miss (sudo child hierarchy);
+49528197831 pidfile sleeper works, then DevTools connection
+refused (Chrome binds its own loopback inside the ns);
+49530006117 stderr URL rewrite routed to stdout (chromiumoxide
+reads the DevTools line from stderr) — timeout, empty stderr;
+49531342978 sed output redirected to fd 2 — still timeout with
+empty stderr (Chrome-in-netns startup not diagnosable from the
+chromiumoxide error surface; candidate causes: PAM/sudo session
+inside wrapper, Chrome network-service init with no default route).
+
+Disposition: **STOPPED at the dispatch cap.** Host-side setup
+(netns add, veth, peer move, lo/peer config, sleeper pidfile) is
+proven working in the GH container; Chrome-in-netns launch via
+the wrapper is not. `launch_isolated_linux` remains behind its
+honest failure mode (errors surface as `BrowserGone`, never a
+silent unisolated launch) and `network_isolated` stays false in
+production claims. Next attempt should capture wrapper/Chrome
+stderr to a file in the wrapper dir and surface it in the launch
+error, and/or use a host-side DevTools port forwarder instead of
+stderr rewriting. UDP containment remains **not achieved**;
+TCP/HTTP(S)/WS containment via the filtering proxy is unchanged.
+
 ### UDP containment attempts (final, 15 Dec 2026)
 
 Research (Chromium source, fetched 15 Dec 2026):
