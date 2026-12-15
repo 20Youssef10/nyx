@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use nyx_fetch::{fetch_url_with_cache, FetchOptions, RobotsCache};
 use nyx_jobs::webhooks::{DispatchConfig, WebhookTransport};
-use nyx_store::{now_unix, DiffRecord, MonitorRecord, Store, StoreError};
+use nyx_store::{now_unix, DiffRecord, MonitorRecord, StateStore, Store, StoreError};
 
 /// Crate name, for diagnostics wiring.
 pub const CRATE_NAME: &str = "nyx-monitors";
@@ -88,17 +88,18 @@ fn random_hex(bytes: usize) -> String {
     out
 }
 
-/// Monitor checking service.
-pub struct MonitorService {
-    store: Arc<Store>,
+/// Monitor checking service over any [`StateStore`] backend
+/// (default SQLite; `serve` wires [`nyx_store::AnyStore`]).
+pub struct MonitorService<S: StateStore + Send + Sync + 'static = Store> {
+    store: Arc<S>,
     transport: Arc<dyn WebhookTransport>,
     dispatch_cfg: DispatchConfig,
     fetch_options: FetchOptions,
 }
 
-impl MonitorService {
+impl<S: StateStore + Send + Sync + 'static> MonitorService<S> {
     /// Production service (reqwest webhook transport, default fetch policy).
-    pub fn new(store: Arc<Store>) -> Self {
+    pub fn new(store: Arc<S>) -> Self {
         MonitorService {
             store,
             transport: Arc::new(nyx_jobs::webhooks::ReqwestTransport),
@@ -109,7 +110,7 @@ impl MonitorService {
 
     /// Service with injected transport/fetch options (tests).
     pub fn with_transport(
-        store: Arc<Store>,
+        store: Arc<S>,
         transport: Arc<dyn WebhookTransport>,
         dispatch_cfg: DispatchConfig,
         fetch_options: FetchOptions,
@@ -316,7 +317,9 @@ impl MonitorService {
 }
 
 /// Convenience: check all due monitors with the wall clock (serve loops).
-pub async fn check_all_due_now(service: &MonitorService) -> Result<usize, MonitorError> {
+pub async fn check_all_due_now<S: StateStore + Send + Sync + 'static>(
+    service: &MonitorService<S>,
+) -> Result<usize, MonitorError> {
     let results = service.check_all_due(now_unix()).await?;
     Ok(results.len())
 }

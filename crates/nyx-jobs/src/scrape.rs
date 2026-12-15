@@ -15,7 +15,7 @@ use nyx_iface::{
     ErrorBody, ErrorDetail, ExtractResultData, ExtractSpec, LinksInfo, MapRequest, MapResult,
     PageMetadata, Provenance, ScrapeResult, Usage,
 };
-use nyx_store::{now_unix, Store, StoreError};
+use nyx_store::{now_unix, StateStore, Store, StoreError};
 
 /// Canonical api-spec §8 error code for a fetch failure. Moved here in
 /// Batch 2 (was `nyx-cli::scrape_error_code`) so every surface shares
@@ -244,8 +244,8 @@ pub fn host_of_url(url: &str) -> String {
 /// blob + row via `store` (content-addressed; the returned
 /// `snapshot_id` is the persisted id). This is the Phase 1 CLI HTTP
 /// scrape semantics, now shared with REST.
-pub async fn execute_scrape(
-    store: &Store,
+pub async fn execute_scrape<S: StateStore>(
+    store: &S,
     url: &str,
     opts: &ScrapeExecutionOptions,
 ) -> Result<ScrapeResult, JobError> {
@@ -260,13 +260,13 @@ pub async fn execute_scrape_no_store(
     url: &str,
     opts: &ScrapeExecutionOptions,
 ) -> Result<ScrapeResult, JobError> {
-    execute_scrape_inner(url, opts, None).await
+    execute_scrape_inner::<Store>(url, opts, None).await
 }
 
-async fn execute_scrape_inner(
+async fn execute_scrape_inner<S: StateStore>(
     url: &str,
     opts: &ScrapeExecutionOptions,
-    store: Option<&Store>,
+    store: Option<&S>,
 ) -> Result<ScrapeResult, JobError> {
     let started = Instant::now();
     let outcome = nyx_fetch::fetch_url(url, &opts.fetch).await?;

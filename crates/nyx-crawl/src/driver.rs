@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use nyx_fetch::{fetch_url_with_cache, FetchError, FetchOptions, RobotsCache};
 use nyx_store::{
-    now_unix, CompletePage, FrontierClaim, FrontierOutcome, PageSnapshot, Store, StoreError,
+    now_unix, CompletePage, FrontierClaim, FrontierOutcome, PageSnapshot, StateStore, StoreError,
 };
 use url::Url;
 
@@ -241,8 +241,8 @@ fn json_escape(s: &str) -> String {
 }
 
 /// State shared across worker tasks for one `run_crawl` invocation.
-struct Shared {
-    store: Arc<Store>,
+struct Shared<S> {
+    store: Arc<S>,
     cache: Arc<RobotsCache>,
     job_id: String,
     cfg: Arc<CrawlConfig>,
@@ -276,7 +276,7 @@ struct Shared {
     batch_size: usize,
 }
 
-impl Shared {
+impl<S> Shared<S> {
     /// Reserve this host's next fetch-start slot (max of config delay
     /// and robots floor since the last reserved start), record it,
     /// and return how long to sleep before fetching.
@@ -308,7 +308,7 @@ impl Shared {
 
 /// Flush buffered progress events in one transaction (counted in
 /// `store_ms`). No-op when the buffer is empty.
-async fn flush_events(shared: &Shared) -> Result<(), CrawlError> {
+async fn flush_events<S: StateStore>(shared: &Shared<S>) -> Result<(), CrawlError> {
     let events: Vec<(String, String)> = {
         let mut buf = shared.events_buffer.lock().unwrap();
         std::mem::take(&mut *buf)
@@ -332,7 +332,11 @@ async fn flush_events(shared: &Shared) -> Result<(), CrawlError> {
 /// caller checks the 1s window (worker loop). See `events_buffer`
 /// for the durability tradeoff: <=100 events may be lost on kill-9,
 /// pages/dataset/frontier persist first in the completion tx.
-async fn push_event(shared: &Shared, kind: &str, payload: String) -> Result<(), CrawlError> {
+async fn push_event<S: StateStore>(
+    shared: &Shared<S>,
+    kind: &str,
+    payload: String,
+) -> Result<(), CrawlError> {
     let full = {
         let mut buf = shared.events_buffer.lock().unwrap();
         buf.push((kind.to_string(), payload));
@@ -357,8 +361,8 @@ async fn push_event(shared: &Shared, kind: &str, payload: String) -> Result<(), 
 ///
 /// Phase timings accumulate into the shared atomics (fetch / extract /
 /// store {blob, tx} / claim / other-politeness) for `CrawlStats`.
-async fn process_claim(
-    shared: &Shared,
+async fn process_claim<S: StateStore>(
+    shared: &Shared<S>,
     claim: &FrontierClaim,
     owner: &str,
 ) -> Result<(), CrawlError> {
@@ -567,7 +571,7 @@ async fn process_claim(
 /// Release queued-but-unprocessed claims back to `queued` (worker
 /// exit paths: done gate / deadline). Prevents batch-claimed items
 /// stranding in `fetching` until lease expiry at stop boundaries.
-async fn drain_queue_release(shared: &Shared) -> Result<(), CrawlError> {
+async fn drain_queue_release<S: StateStore>(shared: &Shared<S>) -> Result<(), CrawlError> {
     let items: Vec<(FrontierClaim, String)> = {
         let mut queue = shared.claim_queue.lock().unwrap();
         queue.drain(..).collect()
@@ -588,7 +592,10 @@ async fn drain_queue_release(shared: &Shared) -> Result<(), CrawlError> {
 /// quiescence still requires a fresh frontier count showing nothing
 /// queued or fetching. Unprocessed queue items are released back to
 /// `queued` on exit (done gate / deadline), never stranded.
-async fn worker_loop(shared: Arc<Shared>, index: usize) -> Result<(), CrawlError> {
+async fn worker_loop<S: StateStore + Send + Sync + 'static>(
+    shared: Arc<Shared<S>>,
+    index: usize,
+) -> Result<(), CrawlError> {
     let owner = format!("{}-w{index}", shared.owner_base);
     loop {
         let popped = {
@@ -671,13 +678,16 @@ async fn worker_loop(shared: Arc<Shared>, index: usize) -> Result<(), CrawlError
 /// done pages are skipped by the claim query, expired claims are
 /// reclaimable, and links that are already enqueued collapse on the
 /// frontier primary key.
-pub async fn run_crawl(
-    store: &Store,
+pub async fn run_crawl<S>(
+    store: &S,
     job_id: &str,
     seeds: &[String],
     cfg: &CrawlConfig,
     owner: &str,
-) -> Result<CrawlStats, CrawlError> {
+) -> Result<CrawlStats, CrawlError>
+where
+    S: StateStore + Clone + Send + Sync + 'static,
+{
     // The jobs row must exist (job_events FKs to it); enqueue_job with
     // a deterministic idempotency key makes re-runs return the same row.
     // Batch 1: `nyx-jobs` may already have submitted the row (with
@@ -781,13 +791,16 @@ pub async fn run_crawl(
 /// `cfg.max_pages = urls.len()`. Shares every mechanism with
 /// [`run_crawl`] (frontier claims, politeness, fetch, snapshot,
 /// extraction, single-tx completion) — only the enqueue policy differs.
-pub async fn run_batch(
-    store: &Store,
+pub async fn run_batch<S>(
+    store: &S,
     job_id: &str,
     urls: &[String],
     cfg: &CrawlConfig,
     owner: &str,
-) -> Result<CrawlStats, CrawlError> {
+) -> Result<CrawlStats, CrawlError>
+where
+    S: StateStore + Clone + Send + Sync + 'static,
+{
     run_crawl(store, job_id, urls, cfg, owner).await
 }
 

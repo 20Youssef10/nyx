@@ -7,7 +7,7 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
-use nyx_store::{DatasetItemRecord, Store};
+use nyx_store::{DatasetItemRecord, StateStore};
 use serde_json::json;
 
 use crate::JobError;
@@ -152,8 +152,8 @@ fn csv_escape(field: &str) -> String {
 
 /// Execute a dataset export end-to-end (stream → temp file → scan →
 /// content-addressed blob). Caller (executor) records job completion.
-pub async fn execute_export(
-    store: &Store,
+pub async fn execute_export<S: StateStore>(
+    store: &S,
     job_id: &str,
     dataset_name: &str,
     format: &str,
@@ -195,8 +195,8 @@ pub async fn execute_export(
     })
 }
 
-async fn write_export_stream(
-    store: &Store,
+async fn write_export_stream<S: StateStore>(
+    store: &S,
     dataset_name: &str,
     format: &str,
     tmp_path: &std::path::Path,
@@ -208,8 +208,8 @@ async fn write_export_stream(
     }
 }
 
-async fn write_delimited(
-    store: &Store,
+async fn write_delimited<S: StateStore>(
+    store: &S,
     dataset_name: &str,
     format: &str,
     tmp_path: &std::path::Path,
@@ -282,8 +282,8 @@ fn parquet_schema() -> Result<parquet::schema::types::Type, Box<dyn std::error::
         .build()?)
 }
 
-async fn write_parquet(
-    store: &Store,
+async fn write_parquet<S: StateStore>(
+    store: &S,
     dataset_name: &str,
     tmp_path: &std::path::Path,
     items_written: &mut usize,

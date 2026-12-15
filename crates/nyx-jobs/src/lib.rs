@@ -17,7 +17,7 @@ use nyx_auth::{require_scope, scopes, AuthError, PrincipalService};
 use nyx_crawl::driver::{run_batch, run_crawl, CrawlConfig};
 use nyx_fetch::FetchOptions;
 use nyx_iface::{JobState, JobStats, JobStatus, Principal};
-use nyx_store::{now_unix, JobRecord, ScheduleRecord, Store, StoreError};
+use nyx_store::{now_unix, AuthStore, JobRecord, ScheduleRecord, StateStore, Store, StoreError};
 use serde_json::Value;
 
 /// Crate name, for diagnostics wiring.
@@ -177,18 +177,19 @@ pub fn job_status_from_record(rec: &JobRecord) -> JobStatus {
     }
 }
 
-/// Job lifecycle + execution + scheduling over the SQLite store.
-pub struct JobService {
-    store: Arc<Store>,
-    auth: Arc<PrincipalService<Store>>,
+/// Job lifecycle + execution + scheduling over any [`StateStore`]
+/// backend (default SQLite; `serve` wires [`nyx_store::AnyStore`]).
+pub struct JobService<S: StateStore + AuthStore + Send + Sync + 'static = Store> {
+    store: Arc<S>,
+    auth: Arc<PrincipalService<S>>,
     transport: Arc<dyn webhooks::WebhookTransport>,
     dispatch_cfg: webhooks::DispatchConfig,
 }
 
-impl JobService {
+impl<S: StateStore + AuthStore + Send + Sync + 'static> JobService<S> {
     /// Build a service over a shared store + auth service (production
     /// reqwest webhook transport, 1/2/4/8s backoff).
-    pub fn new(store: Arc<Store>, auth: Arc<PrincipalService<Store>>) -> Self {
+    pub fn new(store: Arc<S>, auth: Arc<PrincipalService<S>>) -> Self {
         JobService {
             store,
             auth,
@@ -200,8 +201,8 @@ impl JobService {
     /// Build with an injected webhook transport + dispatch config
     /// (tests use a fake transport with zero backoff).
     pub fn with_webhook_transport(
-        store: Arc<Store>,
-        auth: Arc<PrincipalService<Store>>,
+        store: Arc<S>,
+        auth: Arc<PrincipalService<S>>,
         transport: Arc<dyn webhooks::WebhookTransport>,
         dispatch_cfg: webhooks::DispatchConfig,
     ) -> Self {

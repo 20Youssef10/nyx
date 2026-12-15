@@ -10,7 +10,7 @@
 //! `plugin:*` fail validation rather than silently producing
 //! non-deterministic output.
 
-use nyx_store::{DatasetVersionRecord, Store};
+use nyx_store::{DatasetVersionRecord, StateStore};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -77,8 +77,8 @@ pub struct ReprocessRequest {
 }
 
 /// Execute one reprocessing run (see module docs).
-pub async fn execute_reprocess(
-    store: &Store,
+pub async fn execute_reprocess<S: StateStore>(
+    store: &S,
     job_id: &str,
     req: ReprocessRequest,
     now: i64,
@@ -201,8 +201,8 @@ pub async fn execute_reprocess(
 
 /// Resolve the effective schema for a reprocess spec: explicit
 /// `schema` wins; otherwise `recipe_id` looks up a recipes row.
-pub async fn resolve_reprocess_request(
-    store: &Store,
+pub async fn resolve_reprocess_request<S: StateStore>(
+    store: &S,
     dataset_name: &str,
     dataset_entity_id: &str,
     schema: Option<serde_json::Value>,

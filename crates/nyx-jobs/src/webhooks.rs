@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
 use nyx_fetch::PrivateHostGrant;
-use nyx_store::{DeliveryRecord, Store};
+use nyx_store::{DeliveryRecord, StateStore};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -151,8 +151,8 @@ fn random_hex(bytes: usize) -> String {
 /// updated after each attempt; `delivered_at` set on the first 2xx.
 /// Returns the number of successful deliveries. Store errors abort the
 /// dispatch with `Err` (callers treat emission as best-effort).
-pub async fn dispatch_event(
-    store: &Store,
+pub async fn dispatch_event<S: StateStore>(
+    store: &S,
     transport: &dyn WebhookTransport,
     event: &str,
     payload: &serde_json::Value,
@@ -244,21 +244,23 @@ pub async fn dispatch_event(
 /// Fire-and-forget emission (executor/monitor paths must not block on
 /// retry backoff): spawns the dispatch; failures are dropped silently
 /// (the deliveries rows remain the record).
-pub fn emit_event_detached(
-    store: Arc<Store>,
+pub fn emit_event_detached<S>(
+    store: Arc<S>,
     transport: Arc<dyn WebhookTransport>,
     cfg: DispatchConfig,
     event: &'static str,
     payload: serde_json::Value,
     now: i64,
-) {
+) where
+    S: StateStore + Send + Sync + 'static,
+{
     tokio::spawn(async move {
         let _ = dispatch_event(&store, transport.as_ref(), event, &payload, &cfg, now).await;
     });
 }
 
 /// Dead-letter retention sweep (called from the serve scheduler tick).
-pub async fn cleanup_old_deliveries(store: &Store, now: i64) -> Result<u64, String> {
+pub async fn cleanup_old_deliveries<S: StateStore>(store: &S, now: i64) -> Result<u64, String> {
     store
         .delete_old_deliveries(now - DELIVERY_RETENTION_SECS)
         .await
