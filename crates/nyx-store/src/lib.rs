@@ -724,6 +724,39 @@ impl Store {
         .await
     }
 
+    /// Release a claim back to `queued` without recording an outcome
+    /// (batched-claim drain on worker exit: items claimed into a local
+    /// queue but never processed must not strand in `fetching` until
+    /// lease expiry). Fencing-guarded; `Ok(false)` when stale.
+    pub async fn release_frontier(
+        &self,
+        claim: &FrontierClaim,
+        owner: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let affected = self
+            .retry_busy(|| async {
+                let res = sqlx::query(
+                    "UPDATE frontier SET state = 'queued', lease_owner = NULL, \
+                     lease_until = NULL, updated_at = ?1 \
+                     WHERE job_id = ?2 AND url = ?3 AND state = 'fetching' \
+                       AND lease_owner = ?4 AND fencing_token = ?5",
+                )
+                .bind(now)
+                .bind(&claim.job_id)
+                .bind(&claim.url)
+                .bind(owner)
+                .bind(claim.fencing_token)
+                .execute(&pool)
+                .await?;
+                Ok::<u64, sqlx::Error>(res.rows_affected())
+            })
+            .await?;
+        Ok(affected == 1)
+    }
+
     /// Record the outcome of a claimed frontier URL. Fencing-guarded
     /// (owner + token + `fetching`): a stale owner gets `Ok(false)`
     /// and changes nothing. Success marks the row `done`; failure

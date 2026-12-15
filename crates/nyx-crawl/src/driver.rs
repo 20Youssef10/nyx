@@ -533,43 +533,71 @@ async fn process_claim(
     }
 }
 
+/// Release queued-but-unprocessed claims back to `queued` (worker
+/// exit paths: done gate / deadline). Prevents batch-claimed items
+/// stranding in `fetching` until lease expiry at stop boundaries.
+async fn drain_queue_release(shared: &Shared) -> Result<(), CrawlError> {
+    let items: Vec<(FrontierClaim, String)> = {
+        let mut queue = shared.claim_queue.lock().unwrap();
+        queue.drain(..).collect()
+    };
+    for (claim, owner) in &items {
+        shared
+            .store
+            .release_frontier(claim, owner, now_unix())
+            .await?;
+    }
+    Ok(())
+}
+
 /// One worker loop: draw claimed items from the shared batch queue
 /// (refilling via `claim_frontier_batch` when empty) -> process until
 /// quiescence or the done gate. See the module docs for the
 /// termination argument; queue items are claimed work in flight, so
 /// quiescence still requires a fresh frontier count showing nothing
-/// queued or fetching.
+/// queued or fetching. Unprocessed queue items are released back to
+/// `queued` on exit (done gate / deadline), never stranded.
 async fn worker_loop(shared: Arc<Shared>, index: usize) -> Result<(), CrawlError> {
     let owner = format!("{}-w{index}", shared.owner_base);
     loop {
-        if shared
-            .cfg
-            .deadline_unix_secs
-            .is_some_and(|deadline| now_unix() >= deadline)
-        {
-            return Ok(());
-        }
-        if shared.done_total.load(Ordering::SeqCst) >= shared.cfg.max_pages {
-            return Ok(());
-        }
-        let item = {
+        let popped = {
             let mut queue = shared.claim_queue.lock().unwrap();
             queue.pop_front()
         };
-        let (claim, claim_owner) = match item {
+        let past_deadline = shared
+            .cfg
+            .deadline_unix_secs
+            .is_some_and(|deadline| now_unix() >= deadline);
+        let done_reached = shared.done_total.load(Ordering::SeqCst) >= shared.cfg.max_pages;
+        if past_deadline || done_reached {
+            if let Some((claim, claim_owner)) = &popped {
+                shared
+                    .store
+                    .release_frontier(claim, claim_owner, now_unix())
+                    .await?;
+            }
+            drain_queue_release(&shared).await?;
+            return Ok(());
+        }
+        let (claim, claim_owner) = match popped {
             Some(item) => item,
             None => {
                 let counts = shared.store.frontier_counts(&shared.job_id).await?;
                 if counts.done as usize >= shared.cfg.max_pages {
                     return Ok(());
                 }
+                let remaining = shared
+                    .cfg
+                    .max_pages
+                    .saturating_sub(shared.done_total.load(Ordering::SeqCst));
+                let want = shared.batch_size.min(remaining.max(1));
                 let t_claim = Instant::now();
                 let batch = shared
                     .store
                     .claim_frontier_batch(
                         &shared.job_id,
                         &owner,
-                        shared.batch_size,
+                        want,
                         shared.cfg.lease_ttl_secs,
                         now_unix(),
                     )
