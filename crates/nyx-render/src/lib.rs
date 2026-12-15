@@ -2725,7 +2725,7 @@ mod tests {
             let udp_thread = Arc::clone(&udp_hits);
             std::thread::spawn(move || {
                 let mut buf = [0u8; 2048];
-                while let Ok(_) = listener.recv_from(&mut buf) {
+                while listener.recv_from(&mut buf).is_ok() {
                     udp_thread.fetch_add(1, Ordering::SeqCst);
                 }
             });
