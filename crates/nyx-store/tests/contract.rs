@@ -20,8 +20,8 @@ use std::sync::Arc;
 
 use nyx_store::{
     AnyBlobStore, AnyStore, AuthStore, BlobStore, BudgetRecord, CompletePage, DiffRecord,
-    FrontierOutcome, JobClaim, LocalBlobStore, MonitorRecord, PageSnapshot, PgStore,
-    PrincipalRecord, S3BlobStore, S3Config, ScheduleRecord, SqliteStore, StateStore,
+    FrontierOutcome, LocalBlobStore, MonitorRecord, PageSnapshot, PgStore, PrincipalRecord,
+    S3BlobStore, S3Config, ScheduleRecord, SqliteStore, StateStore,
 };
 
 const T0: i64 = 1_782_000_000;
@@ -101,6 +101,37 @@ async fn harness(tag: &str) -> Harness {
         store,
         blobs,
         _dir: dir,
+    }
+}
+
+/// Claim + complete one queued jobs-table row by id (test isolation
+/// on a shared Postgres database: sibling scenarios enqueue jobs-row
+/// fixtures that must not linger `queued`, where a later
+/// `claim_next_job` would claim them instead of its own job). Any
+/// foreign leftover encountered on the way is failed off — callers
+/// run single-threaded, after their own assertions, so this cannot
+/// disturb a live scenario.
+async fn drain_own_job(h: &Harness, job_id: &str) {
+    for _ in 0..16 {
+        match h
+            .store
+            .claim_next_job("contract-drain", 60, T0 + 10_000)
+            .await
+            .unwrap()
+        {
+            Some(c) if c.job_id == job_id => {
+                assert!(h
+                    .store
+                    .complete_job(&c, "contract-drain", T0 + 10_000)
+                    .await
+                    .unwrap());
+                return;
+            }
+            Some(c) => {
+                let _ = h.store.fail_job(&c, "contract-drain", T0 + 10_000).await;
+            }
+            None => return,
+        }
     }
 }
 
@@ -325,6 +356,7 @@ async fn frontier_complete_page_atomicity() {
     // Claim B is still completable by its real owner (stale attempt changed nothing).
     assert_eq!(h.store.frontier_counts(&job_id).await.unwrap().fetching, 1);
     let _ = claim_b;
+    drain_own_job(h, &job_id).await;
 }
 
 #[tokio::test]
@@ -416,6 +448,7 @@ async fn schedules_fire_once_under_lease() {
     assert_eq!(job.op, "crawl");
     let sched = h.store.get_schedule(&sid).await.unwrap().expect("schedule");
     assert_eq!(sched.next_due, T0 + 3600);
+    drain_own_job(h, &format!("job_{sid}_{T0}")).await;
 }
 
 #[tokio::test]
@@ -538,5 +571,5 @@ async fn seq_counters_monotonic() {
         item_seqs.windows(2).all(|w| w[0] < w[1]),
         "dataset seqs strictly increasing: {item_seqs:?}"
     );
-    let _claim_unused: Option<JobClaim> = None;
+    drain_own_job(h, &job_id).await;
 }

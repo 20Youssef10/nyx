@@ -78,7 +78,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/seaweedfs-data"
           nohup "$RUNNER_TEMP/seaweedfsbin/weed" server \
             -s3 -s3.port=9000 -s3.port.iceberg=0 -s3.port.lance=0 \
-            -ip.bind=127.0.0.1 \
+            -ip=127.0.0.1 \
             -dir="$RUNNER_TEMP/seaweedfs-data" \
             -master.port=9333 -volume.port=18080 \
             > "$RUNNER_TEMP/seaweedfs.log" 2>&1 &
@@ -103,6 +103,12 @@ jobs:
           echo "bucket created; verifying list:"
           curl -fsS http://127.0.0.1:9000/nyx-contract
           echo
+          # Object data-path probe (bucket ops alone do not prove the
+          # volume write path the contract suite exercises).
+          curl -fsS -X PUT --data-binary 'seaweedfs-probe' \
+            http://127.0.0.1:9000/nyx-contract/__contract_probe__
+          test "$(curl -fsS http://127.0.0.1:9000/nyx-contract/__contract_probe__)" = "seaweedfs-probe"
+          echo "object PUT/GET probe ok"
 
       - name: Contract tests (Postgres + S3)
         env:
@@ -115,6 +121,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: nyx-secret-test
           AWS_DEFAULT_REGION: us-east-1
         run: |
+          set -o pipefail
           # Single-threaded: the suite shares one Postgres database and
           # the global scheduler-lease singleton (fresh containers per
           # run keep the claim/lease scenarios deterministic).
