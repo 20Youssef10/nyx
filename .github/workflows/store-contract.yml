@@ -43,7 +43,7 @@ jobs:
           --health-timeout 3s
           --health-retries 12
       minio:
-        image: minio/minio:latest
+        image: quay.io/minio/minio:latest
         env:
           MINIO_ROOT_USER: nyxaccess
           MINIO_ROOT_PASSWORD: nyx-secret-test
