@@ -100,9 +100,7 @@ pub async fn execute_reprocess(
 
     let options_hash = sha256_hex(&format!(
         "{}:{}:{}",
-        req.strategy,
-        req.pipeline_version,
-        req.schema.to_string()
+        req.strategy, req.pipeline_version, req.schema
     ));
 
     let mut processed = 0usize;
