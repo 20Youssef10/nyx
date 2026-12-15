@@ -224,7 +224,9 @@ fn kind_from_str(s: &str) -> PrincipalKind {
     }
 }
 
-fn record_to_principal(rec: &PrincipalRecord) -> Principal {
+/// Map a store principal row to the surface `Principal` (shared with
+/// the MCP stdio --agent resolution path).
+pub fn principal_from_record(rec: &PrincipalRecord) -> Principal {
     Principal {
         id: rec.id.clone(),
         name: rec.name.clone(),
@@ -272,7 +274,7 @@ impl<S: AuthStore + ?Sized> PrincipalService<S> {
     /// [`require_scope`], exercised only by interactive/loopback callers.
     pub async fn bootstrap_owner(&self, now: i64) -> Result<Principal, AuthError> {
         if let Some(rec) = self.store.get_principal("owner").await? {
-            return Ok(record_to_principal(&rec));
+            return Ok(principal_from_record(&rec));
         }
         let rec = PrincipalRecord {
             id: "owner".to_string(),
@@ -289,7 +291,7 @@ impl<S: AuthStore + ?Sized> PrincipalService<S> {
         self.store
             .append_audit("owner", "principal.bootstrap", "owner", "record", "{}", now)
             .await?;
-        Ok(record_to_principal(&rec))
+        Ok(principal_from_record(&rec))
     }
 
     /// Create a principal and mint its API key. The plaintext key is
@@ -331,7 +333,7 @@ impl<S: AuthStore + ?Sized> PrincipalService<S> {
             created_at: now,
         };
         self.store.create_principal(&rec).await?;
-        let principal = record_to_principal(&rec);
+        let principal = principal_from_record(&rec);
         self.store
             .append_audit(
                 &actor.id,
@@ -396,7 +398,7 @@ impl<S: AuthStore + ?Sized> PrincipalService<S> {
                 .await?;
             return Err(AuthError::Revoked);
         }
-        Ok(record_to_principal(&rec))
+        Ok(principal_from_record(&rec))
     }
 
     /// Revoke a principal (admin scope on `actor` required). Audited.
@@ -425,7 +427,7 @@ impl<S: AuthStore + ?Sized> PrincipalService<S> {
     pub async fn list_principals(&self, actor: &Principal) -> Result<Vec<Principal>, AuthError> {
         require_scope(actor, scopes::ADMIN)?;
         let rows = self.store.list_principals().await?;
-        Ok(rows.iter().map(record_to_principal).collect())
+        Ok(rows.iter().map(principal_from_record).collect())
     }
 
     /// Check that adding `pages`/`requests` today stays within budget.

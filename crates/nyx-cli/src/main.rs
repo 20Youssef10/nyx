@@ -272,11 +272,15 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:7410")]
         addr: String,
     },
-    /// Run the MCP server on stdio for agent CLIs.
+    /// Run the MCP server on stdio for agent CLIs (Phase 2: `--agent`
+    /// provisioned principal required; `--as-owner` TTY-only).
     Mcp {
-        /// Provisioned agent principal name (required from Phase 2).
+        /// Provisioned agent principal name to run as.
         #[arg(long)]
         agent: Option<String>,
+        /// Run as the implicit owner principal (interactive TTY only).
+        #[arg(long = "as-owner")]
+        as_owner: bool,
     },
 }
 
@@ -1245,13 +1249,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             nyx_server::serve_with_db(&addr, &db_path).await?;
             Ok(())
         }
-        Some(Command::Mcp { agent }) => {
-            if agent.is_none() {
-                eprintln!(
-                    "note: provisioned --agent principals are enforced from Phase 2 (api-spec §4)"
-                );
-            }
-            nyx_mcp::serve_stdio().await?;
+        Some(Command::Mcp { agent, as_owner }) => {
+            let db_path = nyx_cli::default_db_path();
+            let principal = match nyx_cli::mcp_principal(&db_path, agent.as_deref(), as_owner).await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("nyx mcp: {e}");
+                    std::process::exit(platform_exit(&e));
+                }
+            };
+            nyx_mcp::serve_stdio_for(&db_path, principal).await?;
             Ok(())
         }
     }

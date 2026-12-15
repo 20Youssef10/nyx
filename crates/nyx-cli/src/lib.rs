@@ -1290,6 +1290,50 @@ pub async fn webhook_rm(db_path: &Path, id: &str) -> PlatformResult<bool> {
     Ok(store.delete_webhook(id).await?)
 }
 
+/// Resolve the MCP stdio principal (Batch 4): `--as-owner` only on a
+/// TTY (stdin+stdout), `--agent <name>` must exist and be live;
+/// neither is a usage error (fail closed, never silently owner).
+pub async fn mcp_principal(
+    db_path: &Path,
+    agent: Option<&str>,
+    as_owner: bool,
+) -> PlatformResult<Principal> {
+    use std::io::IsTerminal as _;
+    let store = open_platform_store(db_path).await?;
+    let auth = PrincipalService::new(std::sync::Arc::clone(&store));
+    if as_owner {
+        if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+            return Err(PlatformCliError::Message(
+                "--as-owner requires an interactive TTY (stdin and stdout); use --agent for non-interactive launches"
+                    .into(),
+            ));
+        }
+        return Ok(auth.bootstrap_owner(nyx_store::now_unix()).await?);
+    }
+    let Some(name) = agent else {
+        return Err(PlatformCliError::Message(
+            "nyx mcp requires --agent <name> (provisioned agent principal) or --as-owner on a TTY"
+                .into(),
+        ));
+    };
+    let rec = store.get_principal_by_name(name).await?.ok_or_else(|| {
+        PlatformCliError::Message(format!(
+            "agent principal '{name}' not found; provision it first (nyx auth key create)"
+        ))
+    })?;
+    if rec.revoked {
+        return Err(PlatformCliError::Message(format!(
+            "agent principal '{name}' is revoked"
+        )));
+    }
+    if rec.kind == "owner" {
+        return Err(PlatformCliError::Message(
+            "the owner principal is only available via --as-owner on a TTY".into(),
+        ));
+    }
+    Ok(nyx_auth::principal_from_record(&rec))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

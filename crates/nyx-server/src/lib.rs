@@ -2048,9 +2048,58 @@ async fn webhooks_delete(
     Ok(Json(json!({"id": id, "revoked": true})))
 }
 
+/// Auth middleware for the `/mcp` mount: authenticate the bearer
+/// key (or implicit owner in loopback mode) and insert the resolved
+/// principal as an axum Extension, which rmcp surfaces to tool
+/// handlers via `Parts.extensions` (per-request principal).
+async fn mcp_auth_middleware(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut request: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, ApiErrorResponse> {
+    let principal = authenticate(&state, &headers)
+        .await
+        .map_err(|e| err("mcp", e))?;
+    request
+        .extensions_mut()
+        .insert(nyx_mcp::McpPrincipal(principal));
+    Ok(next.run(request).await)
+}
+
+/// Stateless streamable-HTTP MCP service (2026-07-28: sessions are
+/// gone; `NeverSessionManager` + legacy mode off), principal per
+/// request via [`mcp_auth_middleware`].
+pub fn mcp_router(state: AppState) -> Router {
+    use rmcp::transport::streamable_http_server::{
+        session::NeverSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    };
+    let services = nyx_mcp::McpServices::from_parts(
+        Arc::clone(&state.store),
+        Arc::clone(&state.jobs),
+        Arc::clone(&state.auth),
+        Arc::clone(&state.monitors),
+        state.fetch_options.clone(),
+    );
+    let http_service = StreamableHttpService::new(
+        move || Ok(nyx_mcp::NyxMcp::for_http(Arc::clone(&services))),
+        Arc::new(NeverSessionManager::default()),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .with_allowed_hosts(["localhost", "127.0.0.1", "::1"]),
+    );
+    Router::new()
+        .route_service("/mcp", http_service)
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            mcp_auth_middleware,
+        ))
+}
+
 /// Build the production router over explicit [`AppState`].
 pub fn router_with_state(state: AppState) -> Router {
-    Router::new()
+    let rest = Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/scrape", post(scrape_sync))
         .route("/v1/scrape/batch", post(scrape_batch_submit))
@@ -2079,7 +2128,8 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/v1/webhooks/{id}", delete(webhooks_delete))
         .route("/metrics", get(metrics_handler))
         .route("/openapi.json", get(openapi_json_auth))
-        .with_state(state)
+        .with_state(state.clone());
+    rest.merge(mcp_router(state))
 }
 
 fn is_loopback_bind(addr: &str) -> bool {

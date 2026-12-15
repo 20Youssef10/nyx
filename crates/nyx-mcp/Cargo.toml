@@ -10,9 +10,26 @@ description = "Nyx MCP server (stdio + streamable HTTP via nyx serve): tool proj
 
 [dependencies]
 nyx-iface = { path = "../nyx-iface" }
-rmcp = { workspace = true, features = ["transport-io"] }
+nyx-store = { path = "../nyx-store" }
+nyx-jobs = { path = "../nyx-jobs" }
+nyx-auth = { path = "../nyx-auth" }
+nyx-monitors = { path = "../nyx-monitors" }
+nyx-fetch = { path = "../nyx-fetch" }
+nyx-extract = { path = "../nyx-extract" }
+rmcp = { workspace = true, features = ["transport-io", "elicitation", "request-state", "transport-streamable-http-server", "transport-streamable-http-server-session"] }
 tokio.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+sha2.workspace = true
+rand.workspace = true
+chrono.workspace = true
+croner.workspace = true
+async-trait.workspace = true
+url.workspace = true
+http = "1"
+
+[dev-dependencies]
+rmcp = { workspace = true, features = ["client", "transport-async-rw"] }
 
 [lints]
 workspace = true

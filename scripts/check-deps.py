@@ -44,7 +44,8 @@ ALLOWED: dict[str, set[str]] = {
     # Batch 2: the REST surface hosts platform services (jobs/auth/store)
     # in-process; edges point surface -> platform only.
     "nyx-server": {"nyx-iface", "nyx-store", "nyx-jobs", "nyx-auth", "nyx-fetch", "nyx-extract", "nyx-monitors"},
-    "nyx-mcp": {"nyx-iface"},
+    # Batch 4: MCP is a surface over the same platform services as REST.
+    "nyx-mcp": {"nyx-iface", "nyx-store", "nyx-jobs", "nyx-auth", "nyx-monitors", "nyx-fetch", "nyx-extract"},
     # nyx-cli is the binary shell: direct personalities (embedded engine,
     # architecture §4.1) may call engine crates; serve/mcp personalities
     # go through their own surface crates.

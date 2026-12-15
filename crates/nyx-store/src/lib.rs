@@ -3632,6 +3632,30 @@ impl SqliteStore {
         }))
     }
 
+    /// Most recent snapshot rows, newest first (MCP resources, P7).
+    pub async fn list_recent_snapshots(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<SnapshotRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT snapshot_id, content_type, size_bytes, blob_relpath, created_at \
+             FROM snapshots ORDER BY created_at DESC, snapshot_id DESC LIMIT ?1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| SnapshotRecord {
+                snapshot_id: r.get("snapshot_id"),
+                content_type: r.get("content_type"),
+                size_bytes: r.get("size_bytes"),
+                blob_relpath: r.get("blob_relpath"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
     /// Startup integrity sweep (R3d): counts snapshot rows whose blob
     /// file is missing — the observable residue of the power-loss
     /// window accepted when per-blob fsync was dropped. Process-crash
@@ -3891,6 +3915,8 @@ pub trait StateStore: Send + Sync {
     async fn create_recipe(&self, rec: &RecipeRecord) -> Result<(), StoreError>;
     /// Fetch a recipe.
     async fn get_recipe(&self, id: &str) -> Result<Option<RecipeRecord>, StoreError>;
+    /// Recent snapshots newest-first (MCP resources).
+    async fn list_recent_snapshots(&self, limit: usize) -> Result<Vec<SnapshotRecord>, StoreError>;
     /// Snapshot metadata by id.
     async fn get_snapshot(&self, snapshot_id: &str) -> Result<Option<SnapshotRecord>, StoreError>;
     /// List a dataset's versions.
@@ -4231,6 +4257,9 @@ impl StateStore for SqliteStore {
     }
     async fn get_recipe(&self, id: &str) -> Result<Option<RecipeRecord>, StoreError> {
         SqliteStore::get_recipe(self, id).await
+    }
+    async fn list_recent_snapshots(&self, limit: usize) -> Result<Vec<SnapshotRecord>, StoreError> {
+        SqliteStore::list_recent_snapshots(self, limit).await
     }
     async fn get_snapshot(&self, snapshot_id: &str) -> Result<Option<SnapshotRecord>, StoreError> {
         SqliteStore::get_snapshot(self, snapshot_id).await
