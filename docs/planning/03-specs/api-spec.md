@@ -39,6 +39,8 @@
 | `job.events` | stream | SSE progress for a job | stream |
 | `schedule.create` / `.list` / `.delete` | sync | cron → op | yes |
 | `dataset.get` / `.list` / `.items` / `.export` | sync | dataset read/export | yes |
+| `dataset.reprocess` | job | re-run extraction/markdown pipeline over a dataset's existing snapshots → new dataset version (offline; no fetch/render) | no |
+| `recall` | sync | search the caller's **own** snapshot/dataset corpus → cited chunks (BM25/FTS-class ranking) | yes |
 | `monitor.create` / `.list` / `.diffs` | sync | change watching | yes |
 | `principal.create` / `.list` / `.revoke` | sync | identity mgmt (owner/admin scope) | yes |
 | `answer` | sync (optional) | page(s) + question → cited answer (needs LLM config) | yes |
@@ -47,6 +49,8 @@
 Optional ops (`answer`, `search`) are **always advertised** (including in MCP tool lists via `server/discover`) and return `configuration_required` (HTTP 503 on REST; structured tool error on MCP) when unconfigured —
 they are never hidden from discovery; the MCP server advertises them with their requirements
 so agents can surface a clear error instead of a missing tool.
+
+`dataset.reprocess` (P0, FR-46) and `recall` (P7, FR-47) are adopted Phase 2 (v0.2) operations (15 Dec 2026, Batch 0). `recall` searches only corpora the calling principal may read — it is never a web search and implies no web index. An empty corpus returns an empty page; an unavailable/absent index returns `configuration_required` (HTTP 503) rather than fabricated results.
 
 ## 3. REST projection
 
@@ -183,12 +187,16 @@ GET  /v1/schedules / DELETE /v1/schedules/{id}
 GET  /v1/datasets           / GET /v1/datasets/{id}            Dataset + stats
 GET  /v1/datasets/{id}/items ?cursor=                          item stream (JSONL-page)
 POST /v1/datasets/{id}/export  {format: jsonl|csv|parquet}      202 → export artifact
+POST /v1/datasets/{id}/reprocess {schema?, recipe?, pipeline_version?, strategy?}  202 → JobAccepted (job: dataset.reprocess)
+GET  /v1/recall?query=&limit=&cursor=                              RecallPage (own-corpus cited chunks; cursor page)
 POST /v1/monitors            {targets, threshold, webhook}      Monitor
 GET  /v1/monitors/{id}/diffs ?cursor=                           diff events
 POST /v1/webhooks            {events[], https_url, secret}    webhook registration (HTTPS only via API; `webhook:register` scope)
 GET  /v1/principals / POST /v1/principals {scopes, budgets}    identity mgmt
 GET  /healthz · GET /metrics (Prometheus) · GET /openapi.json
 ```
+
+`POST /v1/datasets/{id}/reprocess` submits an offline `dataset.reprocess` job: it re-runs the pipeline over the dataset's existing snapshots (no network fetch, no render) and publishes a new dataset version (`data-model.md` §2.3), leaving prior versions untouched. Missing/GC'd snapshots are reported in job stats as coverage (`snapshots_present`/`snapshots_missing`), never invented. Determinism terms are exactly §10.1 / `extraction-spec.md` §5.1: same snapshot corpus + options (incl. recipe/pipeline hashes) + pipeline version + deterministic strategy → byte-identical new-version artefacts; LLM/heuristic-learning strategies are labelled and excluded. `GET /v1/recall` is a synchronous cursor page over the caller's own corpus: `{data: [{chunk, snapshot_id, dataset_id, seq, rank, citation}], next_cursor}`; every chunk carries `source_trust: untrusted_web_content`.
 
 Webhook delivery: POST with `X-Nyx-Signature: sha256=<hmac>`, 5 attempts exponential
 backoff, dead-letter record retained 7 days. HTTPS delivery passes the SSRF guard. `file:`/`command:` handlers exist **only** in owner-controlled local configuration (never API/MCP-registered): fixed argv arrays, no shell, JSON on stdin, dedicated spool directory, timeouts, environment allow-list (see `security-and-compliance.md`).
@@ -215,6 +223,9 @@ Server: `nyx mcp --agent <name>` (stdio; engine embedded; owner-provisioned agen
 | `job_list` | job.list | Filter by state/op (cursor pagination) |
 | `schedule_create` / `schedule_list` / `schedule_delete` | schedule.* | Cron/interval → op |
 | `dataset_list` / `dataset_items` / `dataset_export` | dataset.* | Datasets (export requires `dataset:export`) |
+| `dataset_reprocess` | dataset.reprocess | Offline reprocessing → 202 job handle (consequential; elicitation-gated, §4.3) |
+| `recall` | recall | Own-corpus cited chunks only; never web search |
+| *(resource)* `snapshot://{id}` | — | MCP resource: read one snapshot by id (ACL-checked); resource list returns the caller's recent snapshots (§4.3) |
 | `monitor_create` / `monitor_list` / `monitor_diffs` | monitor.* | Change watching |
 | `webhook_register` / `webhook_list` / `webhook_revoke` | webhook.* | HTTPS only; requires `webhook:register` |
 | `principal_create` / `principal_list` / `principal_revoke` | principal.* | Owner/admin scope only |
@@ -255,6 +266,28 @@ Example tool description (generated):
 }
 ```
 
+### 4.3 Elicitation gate, resources and recall (P1/P7, FR-47/FR-48)
+
+**Consequential operations** require a confirmation before execution — in MCP, form-mode elicitation per MCP 2026-07-28 MRTR (`InputRequiredResult` + `requestState`); the re-issued request after approval executes exactly once (idempotent handlers, state-bound approval; no double budget charge):
+
+- `principal_create` / `principal_revoke` (and equivalent principal-lifecycle mutations)
+- `webhook_register`
+- `dataset_export`
+- `dataset_reprocess` (`dataset_reprocess`)
+- `monitor_create` when a webhook target/delivery is configured
+- session evaluate-class actions, **when sessions exist** (Phase 3): `evaluate`-class `session_act` actions and any action requiring a grant scope (`session:evaluate`, `session:cdp`, `credential:use`, `profile:mount`). Phase 2 session routes are `configuration_required` (D8), so this leg is inert until Phase 3.
+
+Rules:
+
+- The elicitation form is flat (form mode only in Phase 2) and summarises actor, required scope, target resource and the operation — ids and hashes only, **never page content and never secret values**: secrets are **never** requested via an MCP form (credential entry is Studio/vault only). URL-mode elicitation is deferred until client support is proven.
+- **Fail-closed**: decline, timeout, malformed/absent `requestState`, or a client declaring no elicitation capability → no action executes and the caller receives the structured §8 error (`elicitation_declined` / `elicitation_unavailable`). The manual path is the Studio confirmation UI (owner decision D2); there is no silent local bypass for agent principals.
+- Page content (`source_trust: untrusted_web_content`) can never satisfy, steer or skip the gate (prompt-injection rule); the approval binds to the executor principal + operation + parameter hash carried in `requestState`.
+- Approval does not mint scopes: the principal must still hold the underlying scope/grant (§10 matrix); elicitation is an additional human-confirmation control, not an authorisation substitute.
+
+**Resources (P7).** `snapshot://{id}` reads a single snapshot (bytes + metadata) subject to the same principal ACL as every other read; the advertised resource list returns the caller's recent snapshots (cursor/limit as negotiated). MCP subscriptions may surface new snapshots/dataset versions where negotiated, with polling (`job_get` / list) as the universal fallback — no resumability is assumed (MRTR/stateless model, §4.2 rule 2).
+
+**Recall (P7).** The `recall` tool mirrors `GET /v1/recall` (§3.5): BM25/FTS-class ranking over the caller's own snapshot/dataset corpus only, returning cited chunks labelled `untrusted_web_content`. No web index exists or is implied.
+
 ## 5. CLI projection
 
 ```
@@ -269,6 +302,8 @@ nyx session watch <id>          # attach TTY live view (ASCII thumbnails) — v1
 nyx job ls|get|cancel|logs <id…>
 nyx schedule ls|add|rm         (add: wizard for non-developers)
 nyx dataset ls|items|export <name> [--fmt jsonl|csv|parquet]
+nyx dataset reprocess <name|id> [--schema schema.json|--recipe recipe.json] [--pipeline-version <v>] [--strategy auto|css|xpath|jsonld] [--json]   (offline; submits dataset.reprocess job)
+nyx recall <query> [--dataset <name|id>] [--limit N] [--json]   (own-corpus search; cited chunks)
 nyx monitor ls|add|diffs <id>
 nyx webhook ls|add|rm <…>                    (HTTPS only; owner-local file/command handlers live in config, not CLI registration)
 nyx store gc [--dry-run] | purge --url-set <file>   blob GC / subject erasure
@@ -348,7 +383,7 @@ port automatically — the "it just works on a laptop" path). SDKs never access 
 Canonical codes: `authn_failed`, `authz_scope_missing`, `budget_exceeded`,
 `robots_disallow` (policy), `ssrf_blocked`, `blocked_by_target` (403/429 classification),
 `render_required`, `timeout`, `too_large`, `schema_invalid`, `strategy_failed`,
-`configuration_required` (HTTP 503), `element_not_found`, `navigation_failed`, `action_timeout` (session failures, HTTP 422), `not_found`, `conflict`, `internal`. MCP tools map these to tool
+`configuration_required` (HTTP 503), `elicitation_declined` (HTTP 403; MCP MRTR form declined/invalid state — no action executed), `elicitation_unavailable` (HTTP 503; no elicitation-capable client — fail-closed per §4.3), `element_not_found`, `navigation_failed`, `action_timeout` (session failures, HTTP 422), `not_found`, `conflict`, `internal`. MCP tools map these to tool
 result errors carrying the same JSON; CLI renders them as readable messages with the hint.
 
 ## 9. Versioning policy

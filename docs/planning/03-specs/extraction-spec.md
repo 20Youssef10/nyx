@@ -172,6 +172,10 @@ says "not found in these pages" rather than confabulating. Tokens metered per pr
 - NyxBench golden corpus pins expected outputs per version — regressions in markdown
   fidelity block releases (see `../05-engineering/testing-and-benchmarks.md`).
 
+### 5.1 Reprocessing determinism (P0, FR-46)
+
+Offline reprocessing (`dataset.reprocess`) re-runs this pipeline over a dataset's **existing snapshots** — no fetch, no render. Under the §5/NFR-8 terms (same snapshot corpus + options incl. recipe/pipeline hashes + pipeline version + deterministic strategy) the new dataset version's artefacts are byte-identical to a fresh run over the same inputs. LLM and heuristic-learning strategies are labelled and excluded from the guarantee. Snapshots that are missing/GC'd are omitted and reported as coverage in job stats — reprocessing never invents content, and every derived record keeps `source_trust: untrusted_web_content` with its provenance chain.
+
 ## 6. Edge-case policy (the honest table)
 
 | Case | Behavior |

@@ -277,6 +277,7 @@ Details in `data-model.md`; architecture-relevant facts:
   `allow_private_hosts` for internal crawls).
 - Three principal kinds, never conflated: interactive **owner** (local CLI / loopback Studio), provisioned **agent** principals (stdio MCP `--agent`, scoped + budgeted), and server principals (API keys).
   confirmation for destructive ops).
+- MCP elicitation gate (FR-48, Phase 2): consequential MCP operations (`api-spec.md` §4.3) require form-mode elicitation confirmation (MCP 2026-07-28 MRTR) before execution and **fail closed** on decline/timeout/no client support; the Studio confirmation UI is the manual path (owner decision D2). Secrets are never requested via an MCP form, and page content can never satisfy the gate.
 - Profiles/credentials encrypted at rest (libsodium sealed boxes; passphrase-sealed vault in v1, OS keychain in v2 —
   see `security-and-compliance.md` §5).
 - Plugin sandbox (v2 runtime; v1 ships the internal trait slot only — FR-43a/b): WASM with explicit capabilities; no ambient authority; per-plugin

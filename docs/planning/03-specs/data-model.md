@@ -52,7 +52,7 @@ runaway agents, which is the point of the wedge.
 
 ### 2.2 Job / Run / Page / Snapshot
 
-- **Job** (`job_…`): `op` (crawl|scrape.batch|extract.batch|export), `spec` (JSON of op
+- **Job** (`job_…`): `op` (crawl|scrape.batch|extract.batch|export|dataset.reprocess), `spec` (JSON of op
   input), `state` (queued|running|paused|completed|failed|canceled), `submitted_by`
   (principal), `idempotency_key`, `stats` (pages, bytes, errors, retries, duration),
   `created_at/started_at/finished_at`, `run_id` (current Run: attempt #, lease owner/heartbeat/expiry in **all** backends, fencing token).
@@ -60,7 +60,7 @@ runaway agents, which is the point of the wedge.
 - **Run** (`run_…`): one attempt at a job — `attempt`, `lease_owner`, `lease_until`, `heartbeat_at`, `started_at`, `finished_at`, `error`, `fencing_token` (a stale worker holding an old token cannot commit results).
 - **Page** (`pg_…`): belongs to job; unique on `(job_id, canonical_url)` so crash-replay cannot double-enqueue or double-charge; `url`, `canonical_url`, `depth`, `status_code`,
   `snapshot_id`, `fetched_at`, `duration_ms`, `render` (bool), `error` (code), `dedup`
-  (new|canonical-dup|content-dup), `simhash`. The page row is the *event*; content lives in
+  (new|canonical-dup|content-dup), `simhash`. A `dataset.reprocess` job's spec names the source dataset + schema/recipe, `pipeline_version` and strategy; its stats carry coverage (`snapshots_present`, `snapshots_missing`) and the resulting `dataset_version` (§2.3). The page row is the *event*; content lives in
   the snapshot.
 - **Snapshot** (content-addressed): `sha256` of raw bytes + `content_type` + `charset` +
   `final_url` + `etag`/`last_modified` + `fetched_at` + `tls` (SNI, ALPN) + `har_id?`.
@@ -80,6 +80,7 @@ runaway agents, which is the point of the wedge.
   url+content-hash), `payload` (the extraction/row), `first_seen_at`/`last_seen_at`,
   `change_count`. Incremental re-crawls update `last_seen` and bump `change_count` when
   content differs; exports support `?since=` for incremental sync.
+- **DatasetVersion** (FR-46, Phase 2): reprocessing publishes a new **immutable** version of a dataset — `(dataset_id, version_seq, job_id, recipe_hash, pipeline_version, options_hash, created_at, coverage{snapshots_present, snapshots_missing})`. Items in a version reference their source snapshot and source `seq`; prior versions stay addressable and untouched (determinism: `extraction-spec.md` §5.1). The recall index (FR-47) is a derived, rebuildable BM25/FTS index over snapshots/items, ACL-scoped per principal — never a source of truth and never a web index.
 
 ### 2.4 Extraction
 

@@ -253,6 +253,12 @@ follow-up releases. Severity: M = must, S = should, C = could.
   (BYO key) behind one `/v1/search` interface; default = none configured (honest zero-
   network default).
 
+### 5.8 Platform & memory additions (Phase 2 / v0.2, adopted Batch 0, 15 Dec 2026)
+
+- FR-46 (M, v1): Offline reprocessing (`dataset.reprocess`, P0): re-run extraction/markdown over a dataset's existing snapshots with a new recipe/schema/pipeline version, publishing a new immutable dataset version; prior versions untouched; snapshot-coverage reported honestly (missing/GC'd snapshots named in job stats, never invented). No fetch/render. Determinism per NFR-8 / `extraction-spec.md` §5.1 (`api-spec.md` §2, §3.5, §4.1; `data-model.md` §2.2–§2.3).
+- FR-47 (S, v1): Web memory over the operator's own corpus (P7): MCP resources `snapshot://{id}` (read + recent list, ACL-checked) and the `recall` op (sync BM25/FTS-class search over own snapshots/datasets → cited chunks labelled `untrusted_web_content`); never a web index (`api-spec.md` §2, §3.5, §4.1, §4.3).
+- FR-48 (M, v1): MCP elicitation gate (P1): consequential operations (§4.3 list: principal create/revoke, webhook register, dataset export, reprocess, monitor-with-webhook create, session evaluate-class actions when sessions exist) require form-mode elicitation confirmation (2026-07-28 MRTR) before execution; secrets never via MCP form; fail-closed on decline/timeout/no client support, with Studio confirmation as the manual path (owner decision D2) (`api-spec.md` §4.3, §8).
+
 ## 6. Non-functional requirements
 
 | ID | Requirement | Target (v1) |
@@ -307,7 +313,7 @@ Operator satisfaction:
 
 ## 8. Release scope split (v1 vs. v2 at a glance)
 
-**v1.0 (Phases 1–3; v0.1–v0.3 are pre-releases):** FR-1..7, 10..13, 15..19, 21..26 (26 minimal: passphrase vault), 28..34 (33=S), 36..42, 43a, 45 (op stub only) —
+**v1.0 (Phases 1–3; v0.1–v0.3 are pre-releases):** FR-1..7, 10..13, 15..19, 21..26 (26 minimal: passphrase vault), 28..34 (33=S), 36..42, 43a, 45 (op stub only), 46..48 (Phase 2 / v0.2 slice adopted 15 Dec 2026: FR-46 reprocess P0, FR-47 recall/resources P7, FR-48 elicitation gate P1 — see §5.8) —
 i.e., full local engine + API/MCP/SDK/CLI + Studio basics + jobs/schedules/datasets/monitors/
 webhooks + sessions/actions/profiles/live-view + deterministic extraction ladder.
 
