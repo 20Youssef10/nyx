@@ -9,6 +9,7 @@ import {
   Nyx,
   NyxApiError,
   NyxConfigurationRequiredError,
+  NyxNotConfiguredError,
   findBinary,
   verifyWebhookSignature,
   webhookSignatureHeader,
@@ -158,6 +159,13 @@ test("webhook signature vectors", async () => {
   assert.equal(await verifyWebhookSignature(payload, secret, expected), true);
   assert.equal(await verifyWebhookSignature(payload, secret, `sha256=${"0".repeat(64)}`), false);
   assert.equal(await verifyWebhookSignature(Buffer.from("tampered"), secret, `sha256=${expected}`), false);
+});
+
+test("embedded with missing binary fails loudly (no crash)", async () => {
+  await assert.rejects(
+    Nyx.embedded({ env: { NYX_BINARY: "/nonexistent/nyx-xyz-bin" } }),
+    (err) => err instanceof NyxNotConfiguredError && /NYX_BINARY|failed to spawn|did not become healthy/.test(err.message),
+  );
 });
 
 test("findBinary env override wins", () => {

@@ -315,7 +315,7 @@ export class Nyx {
   constructor(options: NyxOptions = {}) {
     this.#url = options.url?.replace(/\/$/, "");
     this.#key = options.key;
-    this.#env = options.env ?? {};
+    this.#env = options.env ?? (globalThis.process?.env ?? {});
     this.#timeoutMs = options.timeoutMs ?? 30000;
     this.#maxRetries = options.maxRetries ?? 3;
     this.#retryBackoffMs = options.retryBackoffMs ?? 100;
@@ -407,14 +407,18 @@ export class Nyx {
       env: procEnv,
       stdio: ["ignore", "ignore", "pipe"],
     });
+    let spawnError: Error | undefined;
+    child.once("error", (e: Error) => {
+      spawnError = e;
+    });
     child.stderr?.on("data", (chunk: Buffer) => {
       stderrTail = (stderrTail + chunk.toString()).slice(-8000);
     });
     const exited = new Promise<void>((resolve) => {
-      child.once("exit", () => resolve());
+      child.once("close", () => resolve());
     });
     this.#embeddedCleanup = async () => {
-      if (child.exitCode === null) {
+      if (child.exitCode === null && !spawnError) {
         child.kill("SIGTERM");
         const done = await Promise.race([
           exited.then(() => true),
@@ -435,7 +439,7 @@ export class Nyx {
     const deadline = Date.now() + 30000;
     let lastError = "";
     while (Date.now() < deadline) {
-      if (child.exitCode !== null) break;
+      if (spawnError || child.exitCode !== null) break;
       try {
         const resp = await this.#fetchFn(`${baseUrl}/healthz`);
         if (resp.ok) {
@@ -452,6 +456,7 @@ export class Nyx {
     this.#embeddedCleanup = undefined;
     throw new NyxNotConfiguredError(
       `nyx serve did not become healthy on ${baseUrl} within 30s (binary: ${binary}, db: ${dbPath}` +
+        (spawnError ? `; failed to spawn: ${spawnError.message}` : "") +
         (lastError ? `; last probe error: ${lastError}` : "") +
         (stderrTail ? `; serve log tail:\n${stderrTail}` : "") +
         ")",
