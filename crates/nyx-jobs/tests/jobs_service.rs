@@ -144,7 +144,7 @@ async fn submit_crawl_executes_and_writes_dataset() {
         .submit(
             "crawl",
             spec,
-            Some("key-exec-1".into()),
+            Some("key-exec-1"),
             &agent,
             Some("docs"),
             T0,
@@ -159,7 +159,7 @@ async fn submit_crawl_executes_and_writes_dataset() {
         .submit(
             "crawl",
             serde_json::json!({"seeds": []}),
-            Some("key-exec-1".into()),
+            Some("key-exec-1"),
             &agent,
             None,
             T0,
