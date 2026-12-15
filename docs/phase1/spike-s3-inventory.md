@@ -216,7 +216,7 @@ fails navigation closed. Superseded pages are closed explicitly.
 CDP Fetch interception was **removed**: the proxy supersedes it — a
 check-then-continue design re-resolves in Chromium (TOCTOU R-01) and
 covers only the page session (R-02), while the proxy pins and sees
-all egress classes (workers, WebSockets via CONNECT/upgrade,
+all TCP egress classes (workers, WebSockets via CONNECT/upgrade,
 popups/OOPIF) because the browser itself is pointed at it.
 
 Delivery bug found by spike evidence (run 49281207742, `/proc`
@@ -337,7 +337,7 @@ as expected; sandbox-on remains unproven in CI containers.
 Capabilities after Batch D: `navigate`, `input`, `screenshot`
 **claimed** (actions legs passed in 49431458593/49432366189/
 49433042170; flip landed in `1eae603`). `profiles` stays **false**
-(localStorage persistence proven; cookie persistence unprobed, and
+(localStorage persistence observed passing intermittently in container runs — PASS in 49433042170/49435207166, UNPROVEN in 49436282465 — flag stays false; cookie persistence unprobed, and
 the field's claim bundles both). `screencast`, `intercept`, `pdf`
 stay false.
 
@@ -377,7 +377,7 @@ worker egress (dedicated-worker *fetch* and service-worker fetch
 are proven; shared workers unprobed), downloads,
 prerender/speculation, preconnect socket pooling, OOPIF beyond the
 dynamic-iframe leg (cross-origin subframe documents unprobed),
-cookie persistence (localStorage proven), WebRTC/WebTransport UDP
+cookie persistence (localStorage intermittent-pass, see above), WebRTC/WebTransport UDP
 **containment** (probed: direct UDP observed — switches
 insufficient; M-K open), sandbox-on launch in CI (container
 zygote failure is an environment finding, not a pass), per-principal

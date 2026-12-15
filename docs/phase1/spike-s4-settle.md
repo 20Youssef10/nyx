@@ -19,7 +19,7 @@ decide acceptability), and an always-empty page is a
 Fixture `/settle` page: script sets ready text at 400 ms and
 appends more text at 900 ms. Metric: `navigate()` start →
 first content containing the ready marker (test polls at 50 ms).
-Five dispatches, 15 reps total (runs 49427176342, 49428014339,
+Six dispatches, 18 reps total (runs 49427176342, 49428014339,
 49429631763, 49431458593, 49432366189, 49433042170 logs):
 
 | Dispatch | ready_ms per rep |
@@ -38,7 +38,8 @@ settle time on this fixture class is dominated by page script
 timers, not browser variance.
 
 `wait_for` leg (element inserted at 800 ms by page script):
-detected at 739–742 ms from wait start across runs (the wait began
+detected at 736–742 ms from wait start across runs (736 ms in
+49435207166, 738 ms in 49436282465; the wait began
 ~60 ms after navigation in the leg sequence).
 
 ## Constants chosen (rule: poll = fine-grained vs page churn;
