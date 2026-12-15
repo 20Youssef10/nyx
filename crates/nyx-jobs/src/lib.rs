@@ -23,6 +23,7 @@ use serde_json::Value;
 /// Crate name, for diagnostics wiring.
 pub const CRATE_NAME: &str = "nyx-jobs";
 
+pub mod export;
 pub mod scrape;
 pub use scrape::{
     execute_map, execute_scrape, execute_scrape_no_store, fetch_error_code, host_of_url, JobError,
@@ -434,6 +435,63 @@ impl JobService {
                     .await
                     .map_err(ExecutionFailure::driver)?;
                 Ok((stats.pages_done, stats.pages_failed, stats.dataset_items))
+            }
+            "dataset.export" => {
+                let dataset_name = dataset
+                    .clone()
+                    .or_else(|| {
+                        spec.get("dataset_name")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .ok_or_else(|| ExecutionFailure {
+                        error_kind: "schema_invalid".into(),
+                        detail: "dataset.export requires spec.dataset (name)".into(),
+                    })?;
+                let format = spec
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .unwrap_or("jsonl")
+                    .to_string();
+                let outcome = crate::export::execute_export(
+                    &self.store,
+                    &rec.id,
+                    &dataset_name,
+                    &format,
+                    now_unix(),
+                )
+                .await
+                .map_err(|e| match e {
+                    crate::export::ExportError::Quarantined { pattern, url } => ExecutionFailure {
+                        error_kind: "export_quarantined".into(),
+                        detail: format!("{pattern} pattern in item {url}"),
+                    },
+                    crate::export::ExportError::Job(JobError::InvalidRequest(m)) => {
+                        ExecutionFailure {
+                            error_kind: "schema_invalid".into(),
+                            detail: m,
+                        }
+                    }
+                    crate::export::ExportError::Job(other) => ExecutionFailure {
+                        error_kind: other.code().to_string(),
+                        detail: other.to_string(),
+                    },
+                })?;
+                let _ = self
+                    .store
+                    .record_event(
+                        &rec.id,
+                        "export",
+                        &serde_json::json!({
+                            "artifact_snapshot_id": outcome.artifact_snapshot_id,
+                            "items": outcome.items,
+                            "format": outcome.format,
+                        })
+                        .to_string(),
+                        now_unix(),
+                    )
+                    .await;
+                Ok((outcome.items, 0, outcome.items))
             }
             other => Err(ExecutionFailure {
                 error_kind: "configuration_required".into(),

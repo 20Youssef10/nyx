@@ -57,6 +57,8 @@ pub enum JobError {
     InvalidRequest(String),
     /// Internal execution failure (HTTP 500).
     Internal(String),
+    /// Export quarantined by the D10 secret scan (HTTP 422).
+    ExportQuarantined(String),
 }
 
 impl std::fmt::Display for JobError {
@@ -68,6 +70,7 @@ impl std::fmt::Display for JobError {
             JobError::ConfigurationRequired(m) => write!(f, "{m}"),
             JobError::InvalidRequest(m) => write!(f, "{m}"),
             JobError::Internal(m) => write!(f, "internal error: {m}"),
+            JobError::ExportQuarantined(m) => write!(f, "export quarantined: {m}"),
         }
     }
 }
@@ -108,6 +111,7 @@ impl JobError {
             JobError::ConfigurationRequired(_) => "configuration_required",
             JobError::InvalidRequest(_) => "invalid_request",
             JobError::Internal(_) => "internal",
+            JobError::ExportQuarantined(_) => "export_quarantined",
         }
     }
 
@@ -129,6 +133,7 @@ impl JobError {
             JobError::ConfigurationRequired(_) => 503,
             JobError::InvalidRequest(_) => 400,
             JobError::Internal(_) => 500,
+            JobError::ExportQuarantined(_) => 422,
         }
     }
 
@@ -161,6 +166,7 @@ impl JobError {
                 "Daily {budget} budget is {limit}; it resets at 00:00 UTC."
             )),
             JobError::ConfigurationRequired(m) => Some(m.clone()),
+            JobError::ExportQuarantined(m) => Some(format!("Remove the secret-like content, then retry: {m}")),
             _ => None,
         }
     }
