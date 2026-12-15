@@ -28,8 +28,9 @@ name: Store contract (Postgres + S3)
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+  # Weekly cron removed 15 Dec 2026: every MinIO server binary tried
+  # is licence-gated upstream (see header + PHASE2 Batch 5 status).
+  # Re-enable once an alternative S3-compatible server is pinned.
 
 permissions:
   contents: read
