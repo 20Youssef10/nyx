@@ -421,9 +421,8 @@ async fn claim_batch_and_events_batch() {
         .unwrap();
     assert_eq!(claims.len(), 3);
     assert_eq!(claims[0].url, "https://example.com/0");
-    assert!(claims
-        .windows(2)
-        .all(|w| w[1].fencing_token > w[0].fencing_token));
+    // Fencing tokens are per-row counters: first claim of each row is 1.
+    assert!(claims.iter().all(|c| c.fencing_token == 1));
     // Remainder claimable; batch caps at available rows.
     let rest = store
         .claim_frontier_batch("job7", "worker-b", 10, 60, T0)
