@@ -481,22 +481,14 @@ fn decode_items_cursor(s: &str) -> Option<(i64, i64, String)> {
 /// reason; secrets are never requested via form mode).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConfirmationForm {
-    /// Approve or deny the consequential action.
-    pub decision: ConfirmationDecision,
+    /// Approve or deny the consequential action (`"approve"` |
+    /// `"deny"` — a flat string because rmcp's form-schema validator
+    /// only accepts primitive/enum-flat schemas, not anyOf enums).
+    pub decision: String,
     /// Optional operator reason (recorded nowhere sensitive; not
     /// persisted to audit detail beyond presence).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-}
-
-/// Approve/deny enum for [`ConfirmationForm`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfirmationDecision {
-    /// Execute the action once.
-    Approve,
-    /// Abort without executing.
-    Deny,
 }
 
 elicit_safe!(ConfirmationForm);
@@ -620,6 +612,13 @@ impl NyxMcp {
         );
         let params_hash =
             sha256_hex(&serde_json::to_string(&request.arguments).unwrap_or_default());
+        eprintln!(
+            "[nyx-mcp gate] peer_info_version={:?} modes={:?}",
+            ctx.peer
+                .peer_info()
+                .map(|info| format!("{:?}", info.protocol_version)),
+            ctx.peer.supported_elicitation_modes()
+        );
         let is_2026 = ctx
             .peer
             .peer_info()
@@ -749,7 +748,7 @@ impl NyxMcp {
             )
             .await
         {
-            Ok(Some(form)) if form.decision == ConfirmationDecision::Approve => {
+            Ok(Some(form)) if form.decision == "approve" => {
                 self.audit_gate(principal, tool, scope, true).await;
                 GateVerdict::Proceed
             }
@@ -2274,7 +2273,7 @@ impl ServerHandler for NyxMcp {
             .iter()
             .map(|r| {
                 Resource::new(
-                    r.snapshot_id.clone(),
+                    format!("snapshot://{}", r.snapshot_id),
                     format!("snapshot://{}", r.snapshot_id),
                 )
                 .with_description(format!(
