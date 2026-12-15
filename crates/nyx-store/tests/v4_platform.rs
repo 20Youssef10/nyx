@@ -51,7 +51,7 @@ async fn v3_database_upgrades_preserving_rows() {
             .fetch_all(store.pool())
             .await
             .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6]);
 
     let job = store
         .get_job("job-old")
@@ -315,7 +315,7 @@ async fn v4_database_upgrades_to_v5() {
             .fetch_all(store.pool())
             .await
             .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6]);
 
     let mon = store.get_monitor("mon-v4").await.unwrap().expect("monitor");
     assert_eq!(mon.check_interval_secs, 3600);
