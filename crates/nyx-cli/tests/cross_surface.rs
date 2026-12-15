@@ -21,7 +21,7 @@ use nyx_iface::{Budget, CreatePrincipalRequest, Principal, PrincipalKind};
 use nyx_jobs::WorkerConfig;
 use nyx_mcp::{McpServices, NyxMcp};
 use nyx_server::{router_with_state, state_for_with_options};
-use nyx_store::StateStore as _;
+use nyx_store::AuthStore as _;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, ElicitRequestParams,
     ElicitResult, ElicitationAction, Implementation, ProtocolVersion,
@@ -204,7 +204,7 @@ async fn rest_leg(fixture: &str, db: &Path) -> Result<LegResult, String> {
             &CreatePrincipalRequest {
                 name: "xs-rest-agent".to_string(),
                 kind: PrincipalKind::Agent,
-                scopes: ["job".to_string(), "net:private".to_string()],
+                scopes: vec!["job".to_string(), "net:private".to_string()],
                 budget: Budget::default(),
             },
             &owner,
@@ -421,7 +421,7 @@ async fn mcp_leg(fixture: &str, db: &Path) -> Result<LegResult, String> {
             &CreatePrincipalRequest {
                 name: "xs-mcp-agent".to_string(),
                 kind: PrincipalKind::Agent,
-                scopes: ["job".to_string(), "net:private".to_string()],
+                scopes: vec!["job".to_string(), "net:private".to_string()],
                 budget: Budget::default(),
             },
             &owner,
