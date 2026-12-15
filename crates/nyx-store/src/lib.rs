@@ -1081,11 +1081,32 @@ impl SqliteStore {
                     ("webhooks", "secret", "ALTER TABLE webhooks ADD COLUMN secret TEXT NOT NULL DEFAULT ''"),
                     ("webhooks", "allow_private", "ALTER TABLE webhooks ADD COLUMN allow_private INTEGER NOT NULL DEFAULT 0"),
                 ] {
-                    let cols: Vec<String> = sqlx::query_scalar(&format!(
-                        "SELECT name FROM pragma_table_info('{table}')"
-                    ))
-                    .fetch_all(&pool)
-                    .await?;
+                    // Static per-table pragma queries (sqlx audits
+                    // dynamic SQL strings; table names here are
+                    // compile-time constants from the match).
+                    let cols: Vec<String> = match table {
+                        "dataset_items" => {
+                            sqlx::query_scalar(
+                                "SELECT name FROM pragma_table_info('dataset_items')",
+                            )
+                            .fetch_all(&pool)
+                            .await?
+                        }
+                        "monitors" => {
+                            sqlx::query_scalar(
+                                "SELECT name FROM pragma_table_info('monitors')",
+                            )
+                            .fetch_all(&pool)
+                            .await?
+                        }
+                        _ => {
+                            sqlx::query_scalar(
+                                "SELECT name FROM pragma_table_info('webhooks')",
+                            )
+                            .fetch_all(&pool)
+                            .await?
+                        }
+                    };
                     if !cols.iter().any(|c| c == col) {
                         sqlx::query(ddl).execute(&pool).await?;
                     }
