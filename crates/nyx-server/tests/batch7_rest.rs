@@ -111,7 +111,7 @@ async fn schedules_crud_round_trip_and_cron_validation() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "bad cron: {bad}");
-    assert_eq!(bad["error"]["code"], json!("schema_invalid"));
+    assert_eq!(bad["error"]["code"], json!("invalid_request"));
 
     let (status, listed) = json_call(&state, "GET", "/v1/schedules", None, None).await;
     assert_eq!(status, StatusCode::OK);

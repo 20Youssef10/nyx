@@ -8,6 +8,12 @@ from enum import Enum
 from typing import Any, TypeAlias
 
 
+@dataclass
+class Budget:
+    max_pages_per_day: int | None = None
+    max_requests_per_day: int | None = None
+
+
 class CacheMode(Enum):
     use = 'use'
     revalidate = 'revalidate'
@@ -19,6 +25,14 @@ class CreateMonitorRequest:
     targets: list[str]
     threshold: int | None = None
     webhook_id: str | None = None
+
+
+@dataclass
+class CreateScheduleRequest:
+    cron: str
+    op: str
+    dataset: str | None = None
+    spec: Any | None = None
 
 
 @dataclass
@@ -252,11 +266,25 @@ class PageMetadata:
     title: str | None = None
 
 
+class PrincipalKind(Enum):
+    owner = 'owner'
+    agent = 'agent'
+    server = 'server'
+
+
 @dataclass
 class Provenance:
     confidence: float
     strategy: str
     selector: str | None = None
+
+
+@dataclass
+class RecallHit:
+    score: float
+    snapshot_id: str
+    snippet: str
+    url: str
 
 
 class RenderMode(Enum):
@@ -271,6 +299,18 @@ class ReprocessRequest:
     recipe_id: str | None = None
     schema: Any | None = None
     strategy: str | None = None
+
+
+@dataclass
+class Schedule:
+    created_at: str
+    id: str
+    op: str
+    spec: Any
+    cron: str | None = None
+    dataset: str | None = None
+    enabled: bool | None = None
+    next_due: str | None = None
 
 
 @dataclass
@@ -331,6 +371,14 @@ class CrawlStarted:
 
 
 @dataclass
+class CreatePrincipalRequest:
+    name: str
+    budget: Budget | None = None
+    kind: PrincipalKind | None = None
+    scopes: list[str] | None = None
+
+
+@dataclass
 class ErrorBody:
     error: ErrorDetail
 
@@ -355,6 +403,17 @@ JobEvent: TypeAlias = JobEvent1 | JobEvent2 | JobEvent3 | JobEvent4
 
 
 @dataclass
+class Principal:
+    created_at: str
+    id: str
+    kind: PrincipalKind
+    name: str
+    budget: Budget | None = None
+    revoked: bool | None = None
+    scopes: list[str] | None = None
+
+
+@dataclass
 class ScrapeResult:
     final_url: str
     metadata: PageMetadata
@@ -373,6 +432,12 @@ class ScrapeResult:
 class StartCrawl:
     spec: CrawlSpec
     schedule: str | None = None
+
+
+@dataclass
+class CreatedPrincipal:
+    api_key: str
+    principal: Principal
 
 
 @dataclass

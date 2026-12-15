@@ -366,6 +366,96 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/principals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v1/principals` (scope `admin`; non-revoked, secret-free). */
+        get: operations["principals_list"];
+        put?: never;
+        /** `POST /v1/principals` (scope `admin`; plaintext key returned once). */
+        post: operations["principals_create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/principals/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** `DELETE /v1/principals/{id}` (scope `admin`; revoke). */
+        delete: operations["principals_revoke"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/recall": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v1/recall` (scope `dataset`; own-corpus lexical hits, §3.5). */
+        get: operations["recall_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/schedules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v1/schedules` (scope `job`). */
+        get: operations["schedules_list"];
+        put?: never;
+        /**
+         * `POST /v1/schedules` (scope `job`; creator stamped for execution-time
+         *     grant derivation — see `nyx-jobs` tick/grant_fetch).
+         */
+        post: operations["schedules_create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/schedules/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** `DELETE /v1/schedules/{id}` (scope `job`). */
+        delete: operations["schedules_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/scrape": {
         parameters: {
             query?: never;
@@ -446,6 +536,22 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
+         * @description Daily budget caps for a principal (`None` = unlimited for that kind;
+         *     the owner principal is unlimited by default).
+         */
+        Budget: {
+            /**
+             * Format: int64
+             * @description Maximum pages per day, when bounded.
+             */
+            max_pages_per_day?: number | null;
+            /**
+             * Format: int64
+             * @description Maximum requests (job submissions + sync ops) per day, when bounded.
+             */
+            max_requests_per_day?: number | null;
+        };
+        /**
          * @description Snapshot cache behaviour.
          * @enum {string}
          */
@@ -502,6 +608,31 @@ export interface components {
             webhook_id?: string | null;
         };
         /**
+         * @description `principal.create` request (admin scope required; owner is implicit
+         *     and cannot be created through this op).
+         */
+        CreatePrincipalRequest: {
+            /** @description Requested budget caps. */
+            budget?: components["schemas"]["Budget"];
+            /** @description Identity kind (`agent` or `server`). */
+            kind?: components["schemas"]["PrincipalKind"];
+            /** @description Human-readable unique name. */
+            name: string;
+            /** @description Requested scopes (grants are never self-authorised by base scopes). */
+            scopes?: string[];
+        };
+        /** @description `schedule.create` request. */
+        CreateScheduleRequest: {
+            /** @description Five-field cron expression. */
+            cron: string;
+            /** @description Dataset the submitted jobs write to, when bound. */
+            dataset?: string | null;
+            /** @description Operation id to submit when due. */
+            op: string;
+            /** @description Operation spec payload. */
+            spec?: unknown;
+        };
+        /**
          * @description `webhook.register` request (`webhook:register` scope required).
          *     `secret` is write-only: used as the HMAC signing key, never echoed.
          */
@@ -515,6 +646,17 @@ export interface components {
             secret: string;
             /** @description HTTPS delivery URL. */
             url: string;
+        };
+        /**
+         * @description Result of principal creation. `api_key` is the plaintext
+         *     `nyx_<token>` credential, returned **once** at creation: only its
+         *     argon2id hash is stored, so it cannot be recovered afterwards.
+         */
+        CreatedPrincipal: {
+            /** @description Plaintext API key (`nyx_…`), shown once. */
+            api_key: string;
+            /** @description The created principal. */
+            principal: components["schemas"]["Principal"];
         };
         /** @description A first-class dataset entity (named append-log, ACL-enforced). */
         Dataset: {
@@ -855,6 +997,34 @@ export interface components {
             /** @description Document title. */
             title?: string | null;
         };
+        /** @description A principal (human or agent identity, or the local owner). */
+        Principal: {
+            /** @description Daily budget caps. */
+            budget?: components["schemas"]["Budget"];
+            /** @description Creation timestamp (RFC 3339 UTC). */
+            created_at: string;
+            /** @description Principal identifier (`prn_…`). */
+            id: string;
+            /** @description Identity kind. */
+            kind: components["schemas"]["PrincipalKind"];
+            /** @description Human-readable unique name. */
+            name: string;
+            /** @description Whether the principal has been revoked. */
+            revoked?: boolean;
+            /**
+             * @description Granted scopes: base (`scrape`, `crawl`, `extract`, `session`,
+             *     `job`, `dataset`, `monitor`) plus grant scopes from
+             *     security-and-compliance §10 (`net:private`, `dataset:export`,
+             *     `webhook:register`, `admin`, …).
+             */
+            scopes?: string[];
+        };
+        /**
+         * @description Principal identity kind (security-and-compliance §10: the three kinds
+         *     never merge — there is no implicit escalation between them).
+         * @enum {string}
+         */
+        PrincipalKind: "owner" | "agent" | "server";
         /** @description Per-field extraction provenance (extraction-spec §3). */
         Provenance: {
             /**
@@ -866,6 +1036,23 @@ export interface components {
             selector?: string | null;
             /** @description Strategy that produced the record (e.g. `"jsonld"`). */
             strategy: string;
+        };
+        /** @description One recall hit: a cited chunk from the caller's own corpus. */
+        RecallHit: {
+            /**
+             * Format: double
+             * @description Ranking score (BM25/FTS-class; higher is more relevant).
+             */
+            score: number;
+            /** @description Content-addressed snapshot the chunk came from. */
+            snapshot_id: string;
+            /**
+             * @description Matching text snippet (page-derived:
+             *     `source_trust: untrusted_web_content` applies).
+             */
+            snippet: string;
+            /** @description URL the snapshot was fetched from. */
+            url: string;
         };
         /**
          * @description Whether (and how eagerly) JavaScript rendering is used.
@@ -886,6 +1073,28 @@ export interface components {
             schema?: unknown;
             /** @description Extraction strategy. Default: `auto`. */
             strategy?: string;
+        };
+        /**
+         * @description A schedule: a cron (or interval, see `nyx-jobs` dual-read) trigger
+         *     that submits an operation (api-spec §3.5).
+         */
+        Schedule: {
+            /** @description Creation timestamp (RFC 3339 UTC). */
+            created_at: string;
+            /** @description Five-field cron expression (empty for legacy interval-only rows). */
+            cron?: string;
+            /** @description Dataset the submitted jobs write to, when bound. */
+            dataset?: string | null;
+            /** @description Whether the schedule fires when due. */
+            enabled?: boolean;
+            /** @description Schedule identifier. */
+            id: string;
+            /** @description Next due instant (RFC 3339 UTC), when known. */
+            next_due?: string | null;
+            /** @description Operation id the schedule submits. */
+            op: string;
+            /** @description Operation spec payload. */
+            spec: unknown;
         };
         /** @description `scrape` request: one URL → requested formats (api-spec §3.2). */
         ScrapeRequest: {
@@ -2032,6 +2241,256 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
+            };
+            /** @description Error */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    principals_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Principal list */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    principals_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreatePrincipalRequest"];
+            };
+        };
+        responses: {
+            /** @description Created principal (api_key shown once) */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatedPrincipal"];
+                };
+            };
+            /** @description Error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    principals_revoke: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Principal identifier */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revoked */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    recall_handler: {
+        parameters: {
+            query: {
+                /** @description Search text */
+                query: string;
+                /** @description Page size (default 20, max 100) */
+                limit?: number;
+                /** @description Opaque cursor from a previous page */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recall page {data, next_cursor} */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    schedules_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Schedule list */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    schedules_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateScheduleRequest"];
+            };
+        };
+        responses: {
+            /** @description Schedule */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Schedule"];
+                };
+            };
+            /** @description Error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    schedules_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Schedule identifier */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Error */
             404: {

@@ -1217,6 +1217,283 @@
         }
       }
     },
+    "/v1/principals": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /v1/principals` (scope `admin`; non-revoked, secret-free).",
+        "operationId": "principals_list",
+        "responses": {
+          "200": {
+            "description": "Principal list"
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "summary": "`POST /v1/principals` (scope `admin`; plaintext key returned once).",
+        "operationId": "principals_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePrincipalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created principal (api_key shown once)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedPrincipal"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/principals/{id}": {
+      "delete": {
+        "tags": [],
+        "summary": "`DELETE /v1/principals/{id}` (scope `admin`; revoke).",
+        "operationId": "principals_revoke",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Principal identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Revoked"
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/recall": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /v1/recall` (scope `dataset`; own-corpus lexical hits, §3.5).",
+        "operationId": "recall_handler",
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "description": "Search text",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (default 20, max 100)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque cursor from a previous page",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recall page {data, next_cursor}"
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/schedules": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /v1/schedules` (scope `job`).",
+        "operationId": "schedules_list",
+        "responses": {
+          "200": {
+            "description": "Schedule list"
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "summary": "`POST /v1/schedules` (scope `job`; creator stamped for execution-time\ngrant derivation — see `nyx-jobs` tick/grant_fetch).",
+        "operationId": "schedules_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateScheduleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Schedule",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Schedule"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/schedules/{id}": {
+      "delete": {
+        "tags": [],
+        "summary": "`DELETE /v1/schedules/{id}` (scope `job`).",
+        "operationId": "schedules_delete",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Schedule identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted"
+          },
+          "404": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/scrape": {
       "post": {
         "tags": [],
@@ -1508,6 +1785,30 @@
   },
   "components": {
     "schemas": {
+      "Budget": {
+        "type": "object",
+        "description": "Daily budget caps for a principal (`None` = unlimited for that kind;\nthe owner principal is unlimited by default).",
+        "properties": {
+          "max_pages_per_day": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Maximum pages per day, when bounded.",
+            "minimum": 0
+          },
+          "max_requests_per_day": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Maximum requests (job submissions + sync ops) per day, when bounded.",
+            "minimum": 0
+          }
+        }
+      },
       "CacheMode": {
         "type": "string",
         "description": "Snapshot cache behaviour.",
@@ -1637,6 +1938,62 @@
           }
         }
       },
+      "CreatePrincipalRequest": {
+        "type": "object",
+        "description": "`principal.create` request (admin scope required; owner is implicit\nand cannot be created through this op).",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "budget": {
+            "$ref": "#/components/schemas/Budget",
+            "description": "Requested budget caps."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/PrincipalKind",
+            "description": "Identity kind (`agent` or `server`)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Human-readable unique name."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Requested scopes (grants are never self-authorised by base scopes)."
+          }
+        }
+      },
+      "CreateScheduleRequest": {
+        "type": "object",
+        "description": "`schedule.create` request.",
+        "required": [
+          "op",
+          "cron"
+        ],
+        "properties": {
+          "cron": {
+            "type": "string",
+            "description": "Five-field cron expression."
+          },
+          "dataset": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Dataset the submitted jobs write to, when bound."
+          },
+          "op": {
+            "type": "string",
+            "description": "Operation id to submit when due."
+          },
+          "spec": {
+            "description": "Operation spec payload."
+          }
+        }
+      },
       "CreateWebhookRequest": {
         "type": "object",
         "description": "`webhook.register` request (`webhook:register` scope required).\n`secret` is write-only: used as the HMAC signing key, never echoed.",
@@ -1659,6 +2016,24 @@
           "url": {
             "type": "string",
             "description": "HTTPS delivery URL."
+          }
+        }
+      },
+      "CreatedPrincipal": {
+        "type": "object",
+        "description": "Result of principal creation. `api_key` is the plaintext\n`nyx_<token>` credential, returned **once** at creation: only its\nargon2id hash is stored, so it cannot be recovered afterwards.",
+        "required": [
+          "principal",
+          "api_key"
+        ],
+        "properties": {
+          "api_key": {
+            "type": "string",
+            "description": "Plaintext API key (`nyx_…`), shown once."
+          },
+          "principal": {
+            "$ref": "#/components/schemas/Principal",
+            "description": "The created principal."
           }
         }
       },
@@ -2455,6 +2830,58 @@
           }
         }
       },
+      "Principal": {
+        "type": "object",
+        "description": "A principal (human or agent identity, or the local owner).",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "created_at"
+        ],
+        "properties": {
+          "budget": {
+            "$ref": "#/components/schemas/Budget",
+            "description": "Daily budget caps."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "Creation timestamp (RFC 3339 UTC)."
+          },
+          "id": {
+            "type": "string",
+            "description": "Principal identifier (`prn_…`)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/PrincipalKind",
+            "description": "Identity kind."
+          },
+          "name": {
+            "type": "string",
+            "description": "Human-readable unique name."
+          },
+          "revoked": {
+            "type": "boolean",
+            "description": "Whether the principal has been revoked."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Granted scopes: base (`scrape`, `crawl`, `extract`, `session`,\n`job`, `dataset`, `monitor`) plus grant scopes from\nsecurity-and-compliance §10 (`net:private`, `dataset:export`,\n`webhook:register`, `admin`, …)."
+          }
+        }
+      },
+      "PrincipalKind": {
+        "type": "string",
+        "description": "Principal identity kind (security-and-compliance §10: the three kinds\nnever merge — there is no implicit escalation between them).",
+        "enum": [
+          "owner",
+          "agent",
+          "server"
+        ]
+      },
       "Provenance": {
         "type": "object",
         "description": "Per-field extraction provenance (extraction-spec §3).",
@@ -2478,6 +2905,35 @@
           "strategy": {
             "type": "string",
             "description": "Strategy that produced the record (e.g. `\"jsonld\"`)."
+          }
+        }
+      },
+      "RecallHit": {
+        "type": "object",
+        "description": "One recall hit: a cited chunk from the caller's own corpus.",
+        "required": [
+          "snapshot_id",
+          "url",
+          "score",
+          "snippet"
+        ],
+        "properties": {
+          "score": {
+            "type": "number",
+            "format": "double",
+            "description": "Ranking score (BM25/FTS-class; higher is more relevant)."
+          },
+          "snapshot_id": {
+            "type": "string",
+            "description": "Content-addressed snapshot the chunk came from."
+          },
+          "snippet": {
+            "type": "string",
+            "description": "Matching text snippet (page-derived:\n`source_trust: untrusted_web_content` applies)."
+          },
+          "url": {
+            "type": "string",
+            "description": "URL the snapshot was fetched from."
           }
         }
       },
@@ -2514,6 +2970,55 @@
           "strategy": {
             "type": "string",
             "description": "Extraction strategy. Default: `auto`."
+          }
+        }
+      },
+      "Schedule": {
+        "type": "object",
+        "description": "A schedule: a cron (or interval, see `nyx-jobs` dual-read) trigger\nthat submits an operation (api-spec §3.5).",
+        "required": [
+          "id",
+          "op",
+          "spec",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "Creation timestamp (RFC 3339 UTC)."
+          },
+          "cron": {
+            "type": "string",
+            "description": "Five-field cron expression (empty for legacy interval-only rows)."
+          },
+          "dataset": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Dataset the submitted jobs write to, when bound."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the schedule fires when due."
+          },
+          "id": {
+            "type": "string",
+            "description": "Schedule identifier."
+          },
+          "next_due": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Next due instant (RFC 3339 UTC), when known."
+          },
+          "op": {
+            "type": "string",
+            "description": "Operation id the schedule submits."
+          },
+          "spec": {
+            "description": "Operation spec payload."
           }
         }
       },
