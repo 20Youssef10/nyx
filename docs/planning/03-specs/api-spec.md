@@ -198,6 +198,8 @@ GET  /healthz · GET /metrics (Prometheus) · GET /openapi.json
 
 `POST /v1/datasets/{id}/reprocess` submits an offline `dataset.reprocess` job: it re-runs the pipeline over the dataset's existing snapshots (no network fetch, no render) and publishes a new dataset version (`data-model.md` §2.3), leaving prior versions untouched. Missing/GC'd snapshots are reported in job stats as coverage (`snapshots_present`/`snapshots_missing`), never invented. Determinism terms are exactly §10.1 / `extraction-spec.md` §5.1: same snapshot corpus + options (incl. recipe/pipeline hashes) + pipeline version + deterministic strategy → byte-identical new-version artefacts; LLM/heuristic-learning strategies are labelled and excluded. `GET /v1/recall` is a synchronous cursor page over the caller's own corpus: `{data: [{chunk, snapshot_id, dataset_id, seq, rank, citation}], next_cursor}`; every chunk carries `source_trust: untrusted_web_content`.
 
+Dataset export artefacts are downloaded from `GET /v1/jobs/{id}/artifact` (Batch 3 route choice; scope `dataset:export`): the artefact bytes of a **completed** `dataset.export` job with `Content-Disposition: attachment`. Non-export jobs return 404 `not_found`; export jobs not yet completed return 409 `conflict`. Exports are secret-scanned before writing (D10): any secret-like pattern in a URL or payload fails the job with `export_quarantined` (§8) and no artefact is written.
+
 Webhook delivery: POST with `X-Nyx-Signature: sha256=<hmac>`, 5 attempts exponential
 backoff, dead-letter record retained 7 days. HTTPS delivery passes the SSRF guard. `file:`/`command:` handlers exist **only** in owner-controlled local configuration (never API/MCP-registered): fixed argv arrays, no shell, JSON on stdin, dedicated spool directory, timeouts, environment allow-list (see `security-and-compliance.md`).
 A laptop has no public endpoint, so owner-configured local handlers deliver events to files/scripts only under those constraints.
@@ -383,7 +385,7 @@ port automatically — the "it just works on a laptop" path). SDKs never access 
 Canonical codes: `authn_failed`, `authz_scope_missing`, `budget_exceeded`,
 `robots_disallow` (policy), `ssrf_blocked`, `blocked_by_target` (403/429 classification),
 `render_required`, `timeout`, `too_large`, `schema_invalid`, `strategy_failed`,
-`configuration_required` (HTTP 503), `elicitation_declined` (HTTP 403; MCP MRTR form declined/invalid state — no action executed), `elicitation_unavailable` (HTTP 503; no elicitation-capable client — fail-closed per §4.3), `element_not_found`, `navigation_failed`, `action_timeout` (session failures, HTTP 422), `not_found`, `conflict`, `internal`. MCP tools map these to tool
+`configuration_required` (HTTP 503), `export_quarantined` (HTTP 422; dataset export blocked by the D10 secret scan — no artefact written), `elicitation_declined` (HTTP 403; MCP MRTR form declined/invalid state — no action executed), `elicitation_unavailable` (HTTP 503; no elicitation-capable client — fail-closed per §4.3), `element_not_found`, `navigation_failed`, `action_timeout` (session failures, HTTP 422), `not_found`, `conflict`, `internal`. MCP tools map these to tool
 result errors carrying the same JSON; CLI renders them as readable messages with the hint.
 
 ## 9. Versioning policy

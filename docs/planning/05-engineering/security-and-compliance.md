@@ -129,6 +129,7 @@ Base scopes (`scrape`, `crawl`, `extract`, `session`, `job`, `dataset`, `monitor
 | `evaluate` JS in a page | `session:evaluate` | Denied in credentialed profiles by default |
 | Attach an external browser endpoint | `session:cdp` | Owner allow-list only (T12) |
 | Export a dataset | `dataset:export` | Secret-scan quarantine applies |
+| Offline-reprocess a dataset | `dataset:reprocess` | Deterministic strategies only (`auto|css|xpath|jsonld`); LLM/plugin strategies fail validation (FR-46) |
 | Register an HTTPS webhook | `webhook:register` | `file:`/`command:` are owner config only (§3a) |
 | Install/enable plugins | `plugin:install` | Indexed plugins must be signed (§4) |
 | Configure/use LLM or search egress | `llm:egress` | Per-strategy, per-principal budgets |
