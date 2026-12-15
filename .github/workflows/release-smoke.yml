@@ -1,0 +1,117 @@
+name: Release smoke
+
+# Clean-machine clock evidence (Phase 1.5 R2): build the release
+# binary per OS, then on a fresh ubuntu runner download the ubuntu
+# artifact into an empty dir and prove scrape-smoke end to end with
+# a measured download→scrape wall time (<5min gate for the binary
+# install path; the measured value is printed either way).
+# Dispatch-only: release builds are heavy and this is evidence, not
+# a per-push merge gate.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-release:
+    name: build-release (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ubuntu
+            os: ubuntu-latest
+            binary: nyx
+          - label: macos
+            os: macos-latest
+            binary: nyx
+          - label: windows
+            os: windows-latest
+            binary: nyx.exe
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build nyx release (locked)
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo build --release --locked -p nyx-cli
+          else
+            echo "::warning::Cargo.lock not committed yet - resolving fresh."
+            cargo build --release -p nyx-cli
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nyx-${{ matrix.label }}
+          path: target/release/${{ matrix.binary }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release-smoke-ubuntu:
+    name: release-smoke (downloaded binary scrape, <5min)
+    needs: [build-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download ubuntu release artifact into fresh dir
+        uses: actions/download-artifact@v4
+        with:
+          name: nyx-ubuntu
+          path: ${{ runner.temp }}/fresh
+
+      - name: Downloaded-binary scrape-smoke (timed)
+        shell: bash
+        run: |
+          set -u
+          T0=$(date +%s)
+          echo "RELEASE-SMOKE-CLOCK-START epoch=$T0 (smoke-step start, immediately after artifact download action)"
+          BIN="$RUNNER_TEMP/fresh/nyx"
+          chmod +x "$BIN"
+          python3 bench/fixture-server/server.py > /tmp/fixture.out 2> /tmp/fixture.err &
+          echo $! > /tmp/fixture.pid
+          port=""
+          deadline=$((SECONDS + 30))
+          while [ -z "$port" ] && [ "$SECONDS" -lt "$deadline" ]; do
+            port=$(sed -n 's/.*NYX_FIXTURE_PORT=\([0-9]*\).*/\1/p' /tmp/fixture.out 2>/dev/null | head -n 1)
+            [ -z "$port" ] && sleep 0.5
+          done
+          if [ -z "$port" ]; then
+            echo "::error::fixture server did not publish NYX_FIXTURE_PORT within 30s"
+            cat /tmp/fixture.err || true
+            exit 1
+          fi
+          "$BIN" scrape "http://127.0.0.1:$port/" --json \
+            --allow-private-host 127.0.0.1 \
+            --allow-private-reason release-smoke > /tmp/scrape.json 2> /tmp/scrape.err
+          RC=$?
+          kill "$(cat /tmp/fixture.pid)" 2>/dev/null || true
+          T1=$(date +%s)
+          ELAPSED=$((T1 - T0))
+          echo "RELEASE-SMOKE measured download-to-scrape secs=$ELAPSED (gate <300)"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::downloaded nyx scrape exited $RC"
+            cat /tmp/scrape.err || true
+            exit 1
+          fi
+          grep -q "Nyx Fixture Home" /tmp/scrape.json || { echo "::error::fixture marker missing in downloaded-binary scrape"; exit 1; }
+          if [ "$ELAPSED" -ge 300 ]; then
+            echo "::error::release-smoke clock $ELAPSED"s meets/exceeds the 300s gate"
+            exit 1
+          fi
+          echo "RELEASE-SMOKE-OK: downloaded binary scraped in ${ELAPSED}s"
+
+      - name: Stop fixture server
+        if: always()
+        shell: bash
+        run: kill "$(cat /tmp/fixture.pid)" 2>/dev/null || true

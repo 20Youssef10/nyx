@@ -311,8 +311,17 @@ jobs:
           set -u
           WSROOT=$(pwd)
           if [ ! -f "$WSROOT/Cargo.toml" ]; then echo "WSL2-SMOKE-BLOCKED: pwd $WSROOT has no Cargo.toml (--cd did not land in the workspace)"; exit 1; fi
-          echo "WSL2-SMOKE: workspace in distro: $WSROOT"
-          cd "$WSROOT" || { echo "WSL2-SMOKE-BLOCKED: cannot cd to workspace"; exit 1; }
+          echo "WSL2-SMOKE: 9p workspace in distro: $WSROOT (epoch $(date +%s))"
+          # Clone into distro-native fs: the 9p mount dominated the
+          # previous 7m10s workspace->scrape wall (build 5m59s).
+          DEST="$HOME/nyx-ws"
+          CLONE_START=$(date +%s)
+          echo "WSL2-NATIVE-CLONE-START epoch=$CLONE_START from=$WSROOT to=$DEST"
+          rm -rf "$DEST"; mkdir -p "$DEST"
+          cp -a "$WSROOT"/. "$DEST"/ || { echo "WSL2-SMOKE-BLOCKED: native clone failed"; exit 1; }
+          echo "WSL2-NATIVE-CLONE-DONE epoch=$(date +%s) secs=$(( $(date +%s) - CLONE_START ))"
+          cd "$DEST" || { echo "WSL2-SMOKE-BLOCKED: cannot cd to native clone"; exit 1; }
+          echo "WSL2-SMOKE: native workspace in distro: $DEST"
           if ! command -v cargo >/dev/null 2>&1; then
             echo "WSL2-SMOKE: installing rustup (minimal profile)"
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/tmp/rustup.log 2>&1 \
@@ -346,7 +355,7 @@ jobs:
           kill $PID 2>/dev/null || true
           if [ "$RC" -ne 0 ]; then echo "WSL2-SMOKE-BLOCKED: nyx scrape exited $RC"; cat /tmp/scrape.err || true; exit 1; fi
           grep -q "Nyx Fixture Home" /tmp/scrape.json || { echo "WSL2-SMOKE-BLOCKED: fixture marker missing"; exit 1; }
-          echo "WSL2-SMOKE-OK: built and scraped inside WSL2 distro"
+          echo "WSL2-SMOKE-OK: built and scraped inside WSL2 distro (native clone->scrape wall $(( $(date +%s) - CLONE_START ))s incl. toolchain bootstrap; 9p baseline was 7m10s workspace->scrape)"
           '@
           $script = $script -replace "`r`n", "`n"
           [IO.File]::WriteAllText("$env:GITHUB_WORKSPACE\wsl-smoke.sh", $script)

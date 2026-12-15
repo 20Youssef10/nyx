@@ -1630,7 +1630,7 @@ impl ChromiumCdpRuntime {
         // it), then exec real Chrome with chromiumoxide's arguments.
         let wrapper_path = wrapper_dir.join("wrap.sh");
         let script = format!(
-            "#!/bin/bash\nset -u\nif [ -z \"${{NYX_IN_NS:-}}\" ]; then\n  export NYX_IN_NS=1\n  exec {sudo_prefix}nsenter -t {sleeper_pid} -n \"$0\" \"$@\"\nfi\nexec \"{}\" \"$@\" 2> >(sed -u 's|ws://127.0.0.1|ws://10.99.0.2|g')\n",
+            "#!/bin/bash\nset -u\nif [ -z \"${{NYX_IN_NS:-}}\" ]; then\n  export NYX_IN_NS=1\n  exec {sudo_prefix}nsenter -t {sleeper_pid} -n \"$0\" \"$@\"\nfi\nexec \"{}\" \"$@\" 2> >(sed -u 's|ws://127.0.0.1|ws://10.99.0.2|g' >&2)\n",
             real_chrome.display(),
             sudo_prefix = if use_sudo { "sudo -n " } else { "" },
             sleeper_pid = sleeper_pid,
