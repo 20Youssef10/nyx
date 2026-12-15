@@ -38,6 +38,32 @@ shell is `no-cache`; extensionless paths fall back to the index
 (single-page app). Content types are mapped explicitly
 (html/js/css/svg/json/png/ico/woff…).
 
+## Design
+
+Strategic context lives in [`PRODUCT.md`](../PRODUCT.md) (two
+personas on the same screens — plain-language default path,
+JSON specs/events/payloads behind "Advanced" disclosures — plus
+anti-references) and the visual system in
+[`DESIGN.md`](../DESIGN.md) (OKLCH tokens, measured contrast ratios,
+typography, component states, motion, bans). `.impeccable/live/
+config.json` pre-configures impeccable live mode for this Vite SPA.
+
+- **Theme switch**: dark (default) / light via the toggle at the
+  bottom of the sidebar. Implemented as `[data-theme]` custom
+  properties; persisted in `localStorage["nyx-theme"]`; initial
+  theme is stored → `prefers-color-scheme` → dark, applied pre-paint
+  by the inline script in `index.html`. Respects
+  `prefers-reduced-motion`.
+- **Dev loop**: `npm run dev` proxies `/v1`, `/mcp`, `/healthz` to a
+  local `nyx serve` on `127.0.0.1:7410` (see `vite.config.ts`); run
+  `npm run build` for the embedded bundle CI ships.
+
+Selector note (2026 redesign): every `data-testid` from the previous
+UI is preserved except one additive change — the schedule-spec JSON
+textarea now sits inside a closed "Advanced" `<details>`, so
+`tests/e2e/u11-smoke.spec.ts` opens it via the new
+`schedule-spec-toggle` test ID before filling `schedule-spec`.
+
 ## Auth token
 
 The header token field stores `nyx_token` in `localStorage` and
