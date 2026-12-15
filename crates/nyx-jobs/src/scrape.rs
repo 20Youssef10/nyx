@@ -162,10 +162,17 @@ impl JobError {
 
     /// Render as the uniform §8 error envelope for `op`.
     pub fn into_error_body(self, op: &str) -> ErrorBody {
-        let mut detail = ErrorDetail::new(self.code(), self.to_string(), self.status());
+        let (code, message, status, retryable, hint) = (
+            self.code(),
+            self.to_string(),
+            self.status(),
+            self.retryable(),
+            self.hint(),
+        );
+        let mut detail = ErrorDetail::new(code, &message, status);
         detail.op = Some(op.to_string());
-        detail.retryable = self.retryable();
-        detail.hint = self.hint();
+        detail.retryable = retryable;
+        detail.hint = hint;
         ErrorBody::new(detail)
     }
 }
@@ -282,7 +289,7 @@ async fn execute_scrape_inner(
                     data: rec.data.clone(),
                     provenance: Provenance {
                         strategy: rec.provenance.strategy.clone(),
-                        selector: Some(rec.provenance.selector.clone()),
+                        selector: rec.provenance.selector.clone(),
                         confidence: rec.provenance.confidence,
                     },
                     validation: rec.validation.clone(),
