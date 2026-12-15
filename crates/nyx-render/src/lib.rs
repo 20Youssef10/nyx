@@ -441,14 +441,15 @@ impl FileAuditSink {
             ),
         };
         let mut state = self.state.lock().unwrap();
-        if state.size >= FILE_AUDIT_CAP_BYTES && state.file.is_some() {
-            if !self.rotate_locked(&mut state) {
-                // Fresh-file open failed after a successful rename:
-                // count this record dropped exactly once (no
-                // double-count from the write path below).
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
+        if state.size >= FILE_AUDIT_CAP_BYTES
+            && state.file.is_some()
+            && !self.rotate_locked(&mut state)
+        {
+            // Fresh-file open failed after a successful rename:
+            // count this record dropped exactly once (no
+            // double-count from the write path below).
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
         }
         // Single write_all of line+newline: no partial-line splits.
         let mut buf = line.into_bytes();
@@ -2790,52 +2791,134 @@ mod tests {
             drop(page);
         }
 
-        // Popup leg: trusted click (CDP input via the actions API)
-        // opens a denied-host popup; zero hits must arrive.
+        // Popup leg (attempt-evidenced): the button's handler sets a
+        // page flag immediately before window.open; we poll the flag
+        // (attempt proof, no fixed sleep as evidence), then poll for
+        // the proxy Deny delta naming the denied host, then assert
+        // zero hits. A popup suppressed pre-network would show the
+        // flag but no Deny — the leg then fails honestly.
         {
             let before = deny_hits_now();
+            let denies_before = denied_decisions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|d| matches!(d, PolicyDecision::Deny(r) if r.contains("127.0.0.2")))
+                .count();
             rt.navigate(&base).await.unwrap();
             let page = rt.page.clone().expect("page");
+            let _ = eval_string(&page, "window.__nyxPopupAttempted = false").await;
             let _ = eval_string(
                 &page,
                 &format!(
                     "const b = document.createElement('button'); b.id = 'popup-btn'; \
                      b.textContent = 'popup'; \
-                     b.onclick = () => window.open('{evil_base}popup', '_blank'); \
+                     b.onclick = () => {{ window.__nyxPopupAttempted = true; window.open('{evil_base}popup', '_blank'); }}; \
                      document.body.appendChild(b); 'injected'"
                 ),
             )
             .await;
             drop(page);
             rt.click("#popup-btn").await.unwrap();
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            let page = rt.page.clone().expect("page");
+            let attempted = poll_until(
+                || async {
+                    let v = eval_string(&page, "String(!!window.__nyxPopupAttempted)").await;
+                    (v.as_deref() == Some("true")).then_some(())
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(
+                attempted.is_some(),
+                "popup handler never ran (no attempt evidence)"
+            );
+            let denied = poll_until(
+                || async {
+                    let n = denied_decisions
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|d| matches!(d, PolicyDecision::Deny(r) if r.contains("127.0.0.2")))
+                        .count();
+                    (n > denies_before).then_some(())
+                },
+                Duration::from_secs(10),
+            )
+            .await;
+            assert!(
+                denied.is_some(),
+                "popup attempt produced no proxy Deny for the denied host (suppressed pre-network?)"
+            );
             assert_eq!(
                 deny_hits_now(),
                 before,
                 "popup navigation reached the denied network"
             );
+            drop(page);
         }
 
-        // Iframe leg: a dynamically-added denied-host subframe must
-        // produce zero hits.
+        // Iframe leg (attempt-evidenced): flag set before src
+        // assignment, frame presence polled, Deny delta polled —
+        // no fixed sleep as proof.
         {
             let before = deny_hits_now();
+            let denies_before = denied_decisions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|d| matches!(d, PolicyDecision::Deny(r) if r.contains("127.0.0.2")))
+                .count();
+            rt.navigate(&base).await.unwrap();
             let page = rt.page.clone().expect("page");
+            let _ = eval_string(&page, "window.__nyxFrameAttempted = false").await;
             let _ = eval_string(
                 &page,
                 &format!(
-                    "const f = document.createElement('iframe'); f.src = '{evil_base}frame'; \
+                    "window.__nyxFrameAttempted = true; \
+                     const f = document.createElement('iframe'); f.id = 'evil-frame'; f.src = '{evil_base}frame'; \
                      document.body.appendChild(f); 'framed'"
                 ),
             )
             .await;
-            drop(page);
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            let framed = poll_until(
+                || async {
+                    let flagged = eval_string(&page, "String(!!window.__nyxFrameAttempted)").await;
+                    let present =
+                        eval_string(&page, "String(!!document.getElementById('evil-frame'))").await;
+                    (flagged.as_deref() == Some("true") && present.as_deref() == Some("true"))
+                        .then_some(())
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(
+                framed.is_some(),
+                "iframe never attached (no attempt evidence)"
+            );
+            let denied = poll_until(
+                || async {
+                    let n = denied_decisions
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|d| matches!(d, PolicyDecision::Deny(r) if r.contains("127.0.0.2")))
+                        .count();
+                    (n > denies_before).then_some(())
+                },
+                Duration::from_secs(10),
+            )
+            .await;
+            assert!(
+                denied.is_some(),
+                "iframe attempt produced no proxy Deny for the denied host"
+            );
             assert_eq!(
                 deny_hits_now(),
                 before,
                 "iframe subframe reached the denied network"
             );
+            drop(page);
         }
 
         // Hostname-DNS leg: `localhost` exact-host+port grant loads;
