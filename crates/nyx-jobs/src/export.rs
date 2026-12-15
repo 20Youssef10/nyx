@@ -275,9 +275,9 @@ fn parquet_schema() -> Result<parquet::schema::types::Type, Box<dyn std::error::
     };
     Ok(Type::group_type_builder("nyx_dataset")
         .with_fields(vec![
-            field("url")?,
-            field("snapshot_id")?,
-            field("payload_json")?,
+            Arc::new(field("url")?),
+            Arc::new(field("snapshot_id")?),
+            Arc::new(field("payload_json")?),
         ])
         .build()?)
 }
@@ -328,9 +328,9 @@ async fn write_parquet(
             .next_row_group()
             .map_err(|e| JobError::Internal(format!("parquet row group: {e}")))?;
         for col in &columns {
-            let mut column_writer = row_group
-                .next_column()
-                .map_err(|e| JobError::Internal(format!("parquet column: {e}")))?;
+            let mut column_writer = row_group.next_column().ok_or_else(|| {
+                JobError::Internal("parquet: row group has no next column".into())
+            })?;
             column_writer
                 .typed::<ByteArrayType>()
                 .write_batch(col, &def, &rep)
