@@ -20,6 +20,7 @@ rmcp = { workspace = true, features = ["transport-io", "elicitation", "request-s
 tokio.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+schemars.workspace = true
 sha2.workspace = true
 rand.workspace = true
 chrono.workspace = true

@@ -440,7 +440,7 @@ async fn resources_and_recall_over_fixture_corpus() {
         .await
         .expect("read resource");
     let text = match &read.contents[0] {
-        rmcp::model::ResourceContents::TextResourceContents(t) => t.text.clone(),
+        rmcp::model::ResourceContents::TextResourceContents { text, .. } => text.clone(),
         other => panic!("expected text contents, got {other:?}"),
     };
     assert!(text.contains("quixotic"), "{text}");

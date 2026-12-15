@@ -44,13 +44,13 @@ use nyx_store::{now_unix, Store};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitRequest,
-    ElicitRequestParams, ElicitResult, ElicitationAction, ElicitationMode, ErrorCode, ErrorData,
-    InputRequest, InputRequests, InputRequiredResult, PaginatedRequestParams, ProtocolVersion,
+    ElicitRequestParams, ElicitResult, ElicitationAction, ErrorCode, ErrorData, InputRequest,
+    InputRequests, InputRequiredResult, PaginatedRequestParams, ProtocolVersion,
     ReadResourceRequestParams, ReadResourceResult, RequestStateCodec, Resource, ResourceContents,
-    ServerCapabilities, ServerConfig, TextResourceContents,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::schemars::JsonSchema;
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{ElicitationMode, RequestContext, RoleServer};
 use rmcp::{elicit_safe, tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -79,27 +79,27 @@ pub struct McpServices {
 
 /// Services construction failure.
 #[derive(Debug)]
-pub enum McpError {
+pub enum McpServiceError {
     /// Store failure.
     Store(nyx_store::StoreError),
     /// Request-state codec setup failure.
     Codec(String),
 }
 
-impl std::fmt::Display for McpError {
+impl std::fmt::Display for McpServiceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            McpError::Store(e) => write!(f, "{e}"),
-            McpError::Codec(m) => write!(f, "request-state codec: {m}"),
+            McpServiceError::Store(e) => write!(f, "{e}"),
+            McpServiceError::Codec(m) => write!(f, "request-state codec: {m}"),
         }
     }
 }
 
-impl std::error::Error for McpError {}
+impl std::error::Error for McpServiceError {}
 
-impl From<nyx_store::StoreError> for McpError {
+impl From<nyx_store::StoreError> for McpServiceError {
     fn from(e: nyx_store::StoreError) -> Self {
-        McpError::Store(e)
+        McpServiceError::Store(e)
     }
 }
 
@@ -2290,13 +2290,12 @@ impl ServerHandler for NyxMcp {
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         match bytes {
             Some(bytes) => Ok(ReadResourceResult::new(vec![
-                ResourceContents::TextResourceContents(
-                    TextResourceContents::new(
-                        uri.clone(),
-                        String::from_utf8_lossy(&bytes).into_owned(),
-                    )
-                    .with_mime_type("text/html"),
-                ),
+                ResourceContents::TextResourceContents {
+                    uri: uri.clone(),
+                    mime_type: Some("text/html".to_string()),
+                    text: String::from_utf8_lossy(&bytes).into_owned(),
+                    meta: None,
+                },
             ])),
             None => Err(ErrorData::new(
                 ErrorCode::RESOURCE_NOT_FOUND,
