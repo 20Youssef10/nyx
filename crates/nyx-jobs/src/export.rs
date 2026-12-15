@@ -328,9 +328,9 @@ async fn write_parquet(
             .next_row_group()
             .map_err(|e| JobError::Internal(format!("parquet row group: {e}")))?;
         for col in &columns {
-            let mut column_writer = row_group
-                .next_column()
-                .map_err(|e| JobError::Internal(format!("parquet column: {e}")))?;
+            let mut column_writer = row_group.next_column().ok_or_else(|| {
+                JobError::Internal("parquet: row group has no next column".into())
+            })?;
             column_writer
                 .typed::<ByteArrayType>()
                 .write_batch(col, &def, &rep)

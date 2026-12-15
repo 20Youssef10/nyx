@@ -21,7 +21,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use nyx_fetch::PrivateHostGrant;
 use nyx_store::{DeliveryRecord, Store};
 use sha2::Sha256;
@@ -98,11 +98,14 @@ impl WebhookTransport for ReqwestTransport {
         };
         nyx_fetch::check_resolved_ips(&host, &ips, &grants)
             .map_err(|e| format!("webhook ssrf guard: {e}"))?;
+        // Pin the first classified address (every answer was checked
+        // above); reqwest's resolve() takes a single SocketAddr.
+        let pinned = addrs[0];
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
-            .resolve(&host, &addrs)
+            .resolve(&host, pinned)
             .build()
             .map_err(|e| format!("webhook client: {e}"))?;
         let mut request = client.post(url);
@@ -188,7 +191,7 @@ pub async fn dispatch_event(
             ("X-Nyx-Delivery-Id".into(), delivery_id.clone()),
             ("Content-Type".into(), "application/json".into()),
         ];
-        let mut last_status: u16 = 0;
+        let mut last_status: u16;
         let mut succeeded = false;
         for attempt in 0..MAX_ATTEMPTS {
             if attempt > 0 {

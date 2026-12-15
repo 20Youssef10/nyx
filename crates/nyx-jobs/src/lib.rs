@@ -24,6 +24,7 @@ use serde_json::Value;
 pub const CRATE_NAME: &str = "nyx-jobs";
 
 pub mod export;
+pub mod reprocess;
 pub mod scrape;
 pub mod webhooks;
 pub use scrape::{
@@ -555,6 +556,85 @@ impl JobService {
                     )
                     .await;
                 Ok((outcome.items, 0, outcome.items))
+            }
+            "dataset.reprocess" => {
+                let dataset_name = dataset
+                    .clone()
+                    .or_else(|| {
+                        spec.get("dataset_name")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .ok_or_else(|| ExecutionFailure {
+                        error_kind: "schema_invalid".into(),
+                        detail: "dataset.reprocess requires spec.dataset (name)".into(),
+                    })?;
+                let entity_id = match self.store.get_dataset_by_name(&dataset_name).await {
+                    Ok(Some(rec)) => rec.id,
+                    Ok(None) => self
+                        .store
+                        .create_dataset(&format!("ds_{dataset_name}"), &dataset_name, now_unix())
+                        .await
+                        .map_err(|e| ExecutionFailure {
+                            error_kind: "internal".into(),
+                            detail: e.to_string(),
+                        })?,
+                    Err(e) => {
+                        return Err(ExecutionFailure {
+                            error_kind: "internal".into(),
+                            detail: e.to_string(),
+                        })
+                    }
+                };
+                let schema = spec.get("schema").cloned();
+                let recipe_id = spec
+                    .get("recipe_id")
+                    .or_else(|| spec.get("recipe"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let pipeline_version = spec
+                    .get("pipeline_version")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let strategy = spec
+                    .get("strategy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto")
+                    .to_string();
+                let request = crate::reprocess::resolve_reprocess_request(
+                    &self.store,
+                    &dataset_name,
+                    &entity_id,
+                    schema,
+                    recipe_id,
+                    pipeline_version,
+                    strategy,
+                )
+                .await
+                .map_err(|e| match e {
+                    JobError::InvalidRequest(m) => ExecutionFailure {
+                        error_kind: "schema_invalid".into(),
+                        detail: m,
+                    },
+                    other => ExecutionFailure {
+                        error_kind: other.code().to_string(),
+                        detail: other.to_string(),
+                    },
+                })?;
+                let outcome =
+                    crate::reprocess::execute_reprocess(&self.store, &rec.id, request, now_unix())
+                        .await
+                        .map_err(|e| match e {
+                            JobError::InvalidRequest(m) => ExecutionFailure {
+                                error_kind: "schema_invalid".into(),
+                                detail: m,
+                            },
+                            other => ExecutionFailure {
+                                error_kind: other.code().to_string(),
+                                detail: other.to_string(),
+                            },
+                        })?;
+                Ok((outcome.extracted, outcome.failed, outcome.extracted))
             }
             other => Err(ExecutionFailure {
                 error_kind: "configuration_required".into(),
