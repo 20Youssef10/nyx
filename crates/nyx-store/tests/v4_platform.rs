@@ -51,7 +51,7 @@ async fn v3_database_upgrades_preserving_rows() {
             .fetch_all(store.pool())
             .await
             .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5]);
 
     let job = store
         .get_job("job-old")
