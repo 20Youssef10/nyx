@@ -409,6 +409,19 @@ pub struct JobRecord {
     pub errors: i64,
 }
 
+/// One durable `job_events` row (SSE tail source, api-spec §3.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobEventRecord {
+    /// Per-job monotonic sequence (resume cursor for SSE `?after_seq=`).
+    pub seq: i64,
+    /// Event kind (`page`, `page_failed`, `failed`, …).
+    pub kind: String,
+    /// Event payload (JSON text).
+    pub payload: String,
+    /// Append time (unix seconds).
+    pub created_at: i64,
+}
+
 fn row_to_principal(row: &sqlx::sqlite::SqliteRow) -> PrincipalRecord {
     let scopes: Vec<String> =
         serde_json::from_str(&row.get::<String, _>("scopes_json")).unwrap_or_default();
@@ -2954,6 +2967,70 @@ impl SqliteStore {
             .collect())
     }
 
+    /// Keyset-paginated job list (cursor = `(created_at, id)` of the
+    /// last row of the previous page; newest-first). Optional state/op
+    /// filters. Backs `GET /v1/jobs` opaque cursors (Batch 2).
+    pub async fn list_jobs_keyset(
+        &self,
+        limit: usize,
+        state: Option<&str>,
+        op: Option<&str>,
+        after: Option<(i64, String)>,
+    ) -> Result<Vec<JobRecord>, StoreError> {
+        let (after_at, after_id) = match &after {
+            Some((at, id)) => (Some(*at), Some(id.clone())),
+            None => (None, None),
+        };
+        let rows = sqlx::query(
+            "SELECT j.id, j.op, j.state, j.spec, j.submitted_by, j.dataset, \
+                    j.created_at, j.updated_at, \
+                    (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'done') AS pages, \
+                    (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'queued') AS queued, \
+                    (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'failed') AS errors \
+             FROM jobs j \
+             WHERE (?1 IS NULL OR j.state = ?1) \
+               AND (?2 IS NULL OR j.op = ?2) \
+               AND (?3 IS NULL OR (j.created_at < ?3 OR (j.created_at = ?3 AND j.id < ?4))) \
+             ORDER BY j.created_at DESC, j.id DESC LIMIT ?5",
+        )
+        .bind(state)
+        .bind(op)
+        .bind(after_at)
+        .bind(after_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(job_row).collect())
+    }
+
+    /// Tail `job_events` for one job after `after_seq` (SSE resume
+    /// cursor), ascending, bounded. Empty when caught up.
+    pub async fn list_job_events(
+        &self,
+        job_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<JobEventRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT seq, kind, payload, created_at FROM job_events \
+             WHERE job_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
+        )
+        .bind(job_id)
+        .bind(after_seq)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| JobEventRecord {
+                seq: r.get("seq"),
+                kind: r.get("kind"),
+                payload: r.get("payload"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
     /// Startup integrity sweep (R3d): counts snapshot rows whose blob
     /// file is missing — the observable residue of the power-loss
     /// window accepted when per-blob fsync was dropped. Process-crash
@@ -3053,6 +3130,21 @@ pub trait StateStore: Send + Sync {
     ) -> Result<bool, StoreError>;
     /// Fail a claimed job (fencing-guarded).
     async fn fail_job(&self, claim: &JobClaim, owner: &str, now: i64) -> Result<bool, StoreError>;
+    /// Keyset-paginated job list for cursors.
+    async fn list_jobs_keyset(
+        &self,
+        limit: usize,
+        state: Option<&str>,
+        op: Option<&str>,
+        after: Option<(i64, String)>,
+    ) -> Result<Vec<JobRecord>, StoreError>;
+    /// Tail job events after a seq cursor (SSE).
+    async fn list_job_events(
+        &self,
+        job_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<JobEventRecord>, StoreError>;
     /// Append a durable job event.
     async fn record_event(
         &self,
@@ -3247,6 +3339,23 @@ impl StateStore for SqliteStore {
     }
     async fn fail_job(&self, claim: &JobClaim, owner: &str, now: i64) -> Result<bool, StoreError> {
         SqliteStore::fail_job(self, claim, owner, now).await
+    }
+    async fn list_jobs_keyset(
+        &self,
+        limit: usize,
+        state: Option<&str>,
+        op: Option<&str>,
+        after: Option<(i64, String)>,
+    ) -> Result<Vec<JobRecord>, StoreError> {
+        SqliteStore::list_jobs_keyset(self, limit, state, op, after).await
+    }
+    async fn list_job_events(
+        &self,
+        job_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<JobEventRecord>, StoreError> {
+        SqliteStore::list_job_events(self, job_id, after_seq, limit).await
     }
     async fn record_event(
         &self,
