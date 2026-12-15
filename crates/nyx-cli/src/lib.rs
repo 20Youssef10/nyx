@@ -1443,8 +1443,7 @@ pub async fn schedule_add(
         ));
     }
     let now = nyx_store::now_unix();
-    let next_due =
-        nyx_jobs::cron_next_after(cron, now).map_err(|m| PlatformCliError::Message(m))?;
+    let next_due = nyx_jobs::cron_next_after(cron, now).map_err(PlatformCliError::Message)?;
     let store = open_platform_store(db_path).await?;
     let (auth, owner) = platform_owner(&store).await?;
     let rec = nyx_store::ScheduleRecord {
@@ -1849,7 +1848,7 @@ pub async fn export_everything(
             let last = page.last().expect("non-empty page");
             after = Some((last.created_at, last.seq, last.url_key.clone()));
         }
-        let safe = ds.name.replace('/', "_").replace('\\', "_");
+        let safe = ds.name.replace(['/', '\\'], "_");
         std::fs::write(dir.join("datasets").join(format!("{safe}.jsonl")), lines)
             .map_err(io_err)?;
         manifest_datasets.push(ExportDatasetEntry {
@@ -2327,7 +2326,7 @@ mod tests {
         let listed = job_ls(&db, 50, None, None).await.unwrap();
         assert!(listed.iter().any(|j| j.id == "job_b8"), "ls: {listed:?}");
         let got = job_get(&db, "job_b8").await.unwrap();
-        assert_eq!(got.state.to_string(), "completed");
+        assert_eq!(format!("{:?}", got.state).to_lowercase(), "completed");
         let logs = job_logs(&db, "job_b8", 200).await.unwrap();
         assert!(
             logs.iter().any(|e| e.kind == "page"),
@@ -2342,7 +2341,7 @@ mod tests {
             .await
             .unwrap();
         let canceled = job_cancel(&db, "job_b8_cancel").await.unwrap();
-        assert_eq!(canceled.state.to_string(), "canceled");
+        assert_eq!(format!("{:?}", canceled.state).to_lowercase(), "canceled");
         let _ = std::fs::remove_dir_all(db.parent().unwrap());
     }
 
@@ -2366,7 +2365,7 @@ mod tests {
         // Fire via the real tick at the schedule's next_due instant,
         // then execute the fired job to completion.
         let store = open_platform_store(&db).await.unwrap();
-        let (auth, _owner) = platform_owner(&store).await?;
+        let (auth, _owner) = platform_owner(&store).await.unwrap();
         let jobs = JobService::new(std::sync::Arc::clone(&store), std::sync::Arc::new(auth));
         let fired = jobs
             .tick("test-tick", &WorkerConfig::default(), rec.next_due)
@@ -2426,7 +2425,7 @@ mod tests {
         let (status, artefact) = dataset_export(&db, "x8", "jsonl", Some(&out))
             .await
             .unwrap();
-        assert_eq!(status.state.to_string(), "completed");
+        assert_eq!(format!("{:?}", status.state).to_lowercase(), "completed");
         assert!(artefact.is_some());
         let text = std::fs::read_to_string(&out).unwrap();
         assert!(
@@ -2442,7 +2441,7 @@ mod tests {
         let (rstatus, version) = dataset_reprocess(&db, "x8", Some(schema), None, None, "css")
             .await
             .unwrap();
-        assert_eq!(rstatus.state.to_string(), "completed");
+        assert_eq!(format!("{:?}", rstatus.state).to_lowercase(), "completed");
         assert_eq!(version, Some(1));
         let items = store
             .list_dataset_items_page("x8@v1", None, 10)
