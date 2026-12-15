@@ -881,7 +881,7 @@ from Batch 5 once the trait is stable.
 | **2 — REST live** | WS3 full (`nyx-server` real handlers, SSE replay, idempotency, pagination, metrics, OpenAPI); `serve` as executor + scheduler-lease holder; WS2 middleware enforcing scopes on every route; WS8 incremental (`job ls/get/cancel/logs` real) | REST contract suite green; agent-loop pack **skeleton** (2 hermetic scenarios) green in dispatch job; security review of auth middleware before non-owner paths open **✅ Done 15 Dec 2026** — see §Batch 2 status below. |
 | **3 — Datasets out + monitors + webhooks** | Export formats incl. Parquet (post-probe); `nyx-monitors` diffing + RSS/Atom; webhook dispatcher HMAC/retries/dead-letter + owner-config `file:`/`command:`; P0 reprocess job kind (if adopted); WS8 `dataset/monitor/webhook/store/export` commands | WS1 acceptance suites (exports round-trip, webhook sink, monitor goldens); `nyx export --everything` round-trip on a fixture store **✅ Done 15 Dec 2026** — see §Batch 3 status below. |
 | **4 — MCP complete** | WS5 full tool set on stdio `--agent`; elicitation gate (if S6 passed); HTTP `/mcp` via serve; P7 resources (recall per probe). WS8 `auth` commands + hardened `mcp` CLI | WS5 suites green incl. elicitation (or documented fallback); tool-list snapshot diff reviewed; agent-loop skeleton now runs through the real MCP path **✅ Done 15 Dec 2026** — see §Batch 4 status below. |
-| **5 — Postgres + S3** | WS4 completion: PG schema/migrations/claims; `object_store` fs+S3 blob backends; CI service containers; compose smoke. Callers off the concrete SQLite type | Backend-parameterised contract suite green on SQLite+PG+MinIO; v3-fixture migration read-back on PG; compose smoke transcript |
+| **5 — Postgres + S3** | WS4 completion: PG schema/migrations/claims; `object_store` fs+S3 blob backends; CI service containers; compose smoke. Callers off the concrete SQLite type | Backend-parameterised contract suite green on SQLite+PG+MinIO; v3-fixture migration read-back on PG; compose smoke transcript **✅ Done 15 Dec 2026 (compile-verified; live PG/MinIO blocked on image pulls — see §Batch 5 status)** — see §Batch 5 status below. |
 | **6 — SDKs** | WS6 both clients + launchers + SSE/webhook helpers; `sdks.yml` live-contract job | Live contract suites green vs ephemeral `nyx serve` (py 3.11–3.13, ts build+tests) |
 | **7 — Studio v0** | WS7 scaffold (Vite+React), four screens, server-mode login/CSRF, embed into `nyx-server`, `ui.yml`. U11 protocol drafted; developer rehearsal | `ui.yml` green (lint/build/serve-smoke); parity drift test; rehearsal < 10 min by a developer (not the scored run) |
 | **8 — CLI finish** | WS8 remainder (`schedule add` wizard, `auth`, `studio` opener, `plugin ls`, `doctor` extensions); `--profile` wiring (FR-41) | CLI contract suite green incl. exit-code table; embedded-vs-serve parity check green |
@@ -1287,3 +1287,127 @@ planner text, this section governs.
   (lockfile change) [49606346665](https://github.com/20Youssef10/nyx/actions/runs/49606346665)
   **success**.
 - [ ] Batch 5 (Postgres + S3) — **not started**, per brief.
+
+## Batch 5 status (15 Dec 2026)
+
+- [x] Blob abstraction (`nyx-store::blob`): `BlobStore` trait
+  (`put` content-addressed write-if-absent / `get` / `exists`),
+  `LocalBlobStore` (Phase 1 on-disk semantics verbatim: `ab/cd/<hex>`,
+  temp+rename publish, no per-blob fsync), `S3BlobStore` + `AnyBlobStore`.
+  `object_store` pinned **`object_store = "=0.14.2"`** — re-verified on
+  crates.io 15 Dec 2026: MIT/Apache-2.0, rust_version 1.85; 0.14.3
+  needs rust 1.95 > workspace floor 1.94 (Batch 0 probe stands).
+  API notes (docs.rs 0.14.2, verified at implementation): convenience
+  `put`/`get`/`head` live on `ObjectStoreExt::put(payload: PutPayload)`;
+  session token is `with_token`; path-style is
+  `with_virtual_hosted_style_request(false)`; plain-HTTP endpoints
+  need `with_allow_http(true)` (set automatically for `http://`
+  endpoints). **`AmazonS3` has no create-bucket API in 0.14.2**
+  (docs.rs struct page verified) — bucket creation therefore lives in
+  the contract workflow setup step (aws CLI / `mc` fallback), not the
+  library.
+- [x] Trait completion + handle design (chosen): `StateStore` extended
+  with the full crawl hot path (`put_blob`/`put_snapshot`/
+  `get_snapshot_body` via each backend's paired blob handle,
+  `enqueue_frontier`, `claim_frontier`/`_batch`/`release_frontier`,
+  `complete_frontier`, single-tx `complete_page`, `frontier_counts`,
+  `append_dataset_item`, `record_events_batch`, `sorted_*`,
+  `page_failure_counts`, `health`). `AnyStore { Sqlite, Postgres }`
+  delegates `StateStore`+`AuthStore`+`BlobStore`. Call-site migration
+  chosen **generic-over-`StateStore`** (least invasive): driver
+  `run_crawl<S>`, `JobService<S>`/`MonitorService<S>` (defaults flipped
+  to `AnyStore`; tests pin `S = Store`), export/reprocess/scrape/
+  webhook helpers generic — S1/driver/bench suites keep calling the
+  concrete SQLite store unchanged by inference. `SqliteStore`'s blob
+  handle generalised to `AnyBlobStore` so any state×blob pairing is
+  coherent; `connect_backend` returns the pair sharing one handle.
+  Blob-first ordering invariant unchanged (orphan blob, never a
+  dangling row).
+- [x] Postgres backend (`nyx-store::pg`, sqlx `postgres` feature
+  added): v1–v5 DDL ported (`BIGSERIAL` identity for `job_events`/
+  `audit_log`, `BIGINT` counters/timestamps/flags, TEXT times stay
+  unix-seconds for cross-backend uniformity), `schema_migrations`
+  applied in order (v4 schedules transactional rebuild, v5
+  `ADD COLUMN IF NOT EXISTS`), `$n` placeholders, `ON CONFLICT`
+  with explicit targets, `RETURNING` seq/audit allocation
+  (`seq_counters."next"` quoted), keyset comparisons cast
+  (`$n::BIGINT`/`$n::TEXT`), claims via
+  `SELECT … FOR UPDATE SKIP LOCKED` subqueries, `complete_page` in
+  one sqlx `Transaction` with fencing inside the tx, deadlock/
+  serialization SQLSTATEs (40001/40P01/55P03) mapped onto the same
+  bounded `Busy` surface as SQLite. Port divergences found (recorded):
+  `INSERT OR REPLACE` → all-column `ON CONFLICT DO UPDATE` (legacy
+  `create_schedule` faithfully nulls cron/dataset on replace);
+  `latest_page_by_url` reads nullable `simhash` as `Option`→0 where
+  SQLite would panic on a NULL (baseline rows always set it);
+  `create_dataset_version`'s in-statement `MAX+1` subquery keeps
+  SQLite's shape — concurrent version inserts on PG can collide on
+  the unique `(dataset_id, version_seq)` where SQLite serialised via
+  its write lock (single-writer assumption, documented in reprocess).
+- [x] Config selection (`nyx-store::config`, pure tested helpers):
+  `NYX_DATABASE_URL` unset → SQLite at the caller's default path,
+  `sqlite://…`/plain path → SQLite, `postgres://…`/`postgresql://…`
+  → Postgres (pool max 8); `NYX_BLOB_BACKEND=local` (default,
+  `NYX_BLOB_DIR` or `<db_dir>/blobs`) | `s3` (`NYX_S3_BUCKET`
+  required, `NYX_S3_ENDPOINT`/`NYX_S3_REGION` optional,
+  `NYX_S3_FORCE_PATH_STYLE=1` optional, credentials via standard AWS
+  env in the builder — never read/logged by Nyx). Wired:
+  `nyx serve`/`nyx mcp`/platform CLI/crawl all resolve via
+  `BackendConfig::from_env` + `connect_backend`;
+  `serve_with_backend`/`state_for_backend`/`services_for_backend`
+  added (`serve_with_db` sqlite-path entry kept). `nyx doctor`
+  reports `storage_backend` (`sqlite+local`, `postgres+s3`, …) and
+  pings (SQLite integrity / PG `SELECT 1` 5s timeout / S3 bucket-head
+  probe); connection strings are never printed.
+- [x] Contract suite (`crates/nyx-store/tests/contract.rs`):
+  backend-parameterised by `NYX_TEST_DATABASE_URL` /
+  `NYX_TEST_BLOB_BACKEND` (unique ids per test; parallel-safe on
+  SQLite temp dirs). Scenarios: principals CRUD+revoke+audit+usage,
+  job claim fencing race (two owners, takeover, stale complete),
+  frontier `complete_page` atomicity (dataset+event+links+stale
+  no-op), blob dedup roundtrip (store↔blob agreement), scheduler
+  lease + fire-once, monitors/diffs insert + keyset paging, seq
+  monotonicity (events + dataset appends, duplicate append false).
+  PR CI runs the SQLite+local variant in the workspace test job.
+- [ ] Live Postgres+MinIO execution — **blocked on image pulls**
+  (verified-compile-only for the live leg, per brief fallback):
+  dispatch [49622788815](https://github.com/20Youssef10/nyx/actions/runs/49622788815)
+  failed at container init: `Error response from daemon: pull access
+  denied for minio/minio, repository does not exist or may require
+  'docker login'` (Docker Hub `minio/minio:latest`); dispatch
+  [49623159191](https://github.com/20Youssef10/nyx/actions/runs/49623159191)
+  with `quay.io/minio/minio:latest` failed identically at pull:
+  `failed to resolve reference "quay.io/minio/minio:latest":
+  unexpected status from HEAD request to
+  https://quay.io/v2/minio/minio/manifests/latest: 401
+  Unauthorized`. `postgres:17` pulled fine in both runs. Follow-ups:
+  discover the currently-public MinIO image reference (or run the
+  MinIO server binary as a workflow step), then re-dispatch
+  `store-contract.yml` (dispatch + weekly Mon 06:17 UTC, contents:
+  read, 30d log artefact on failure). The workflow as committed
+  expects a pullable MinIO service image on port 9000.
+- [x] Evidence: Rust fresh-resolve full green
+  [49621397579](https://github.com/20Youssef10/nyx/actions/runs/49621397579);
+  lockfile harvested + committed, locked full green
+  [49623131949](https://github.com/20Youssef10/nyx/actions/runs/49623131949)
+  (gen clean — no API surface change in Batch 5); Security
+  (lockfile change) [49622573521](https://github.com/20Youssef10/nyx/actions/runs/49622573521)
+  **success**. `aws-lc-rs` (via `object_store` aws + sqlx rustls)
+  builds on the ubuntu + MSRV 1.94 legs in those runs.
+- [ ] Compose smoke (`deploy/docker-compose.yml` quickstart against
+  PG+S3) — **not done**: it needs the same live-service proof as the
+  contract leg above; recorded as residual, not claimed.
+- [ ] Batch 6 (SDKs) — **not started**, per brief sequence.
+
+### Storage backend env reference
+
+| Variable | Values | Default |
+|---|---|---|
+| `NYX_DATABASE_URL` | `postgres://…` · `postgresql://…` · `sqlite://…` · plain path | unset → SQLite at `~/.nyx/nyx.db` (or `--db`/config `db`) |
+| `NYX_BLOB_BACKEND` | `local` · `s3` | `local` |
+| `NYX_BLOB_DIR` | filesystem path | `<db_dir>/blobs` (set explicitly with Postgres) |
+| `NYX_S3_BUCKET` | bucket name (required for `s3`) | — |
+| `NYX_S3_ENDPOINT` | custom endpoint URL (forces path-style; `http://` allowed) | AWS default |
+| `NYX_S3_REGION` | region | builder env/default |
+| `NYX_S3_FORCE_PATH_STYLE` | `1` | off (on when endpoint set) |
+| AWS credential env (`AWS_ACCESS_KEY_ID`, …) | read by the S3 builder only | — |

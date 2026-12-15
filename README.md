@@ -66,6 +66,16 @@ clean diff. Contributions are under the Developer Certificate of Origin —
 see [`CONTRIBUTING.md`](CONTRIBUTING.md). Security reports:
 [`SECURITY.md`](SECURITY.md).
 
+## Storage backends
+
+SQLite + local files work offline by default. Set
+`NYX_DATABASE_URL=postgres://…` for a Postgres state backend and
+`NYX_BLOB_BACKEND=s3` (with `NYX_S3_BUCKET`, optional
+`NYX_S3_ENDPOINT`/`NYX_S3_REGION`, credentials via the usual AWS env
+vars) for S3-compatible blob storage; `nyx doctor` reports the
+selected pairing. See `docs/phase2/PHASE2.md` §Batch 5 for the full
+env reference.
+
 ## Licence
 
 Apache-2.0 — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). No CLA, ever
