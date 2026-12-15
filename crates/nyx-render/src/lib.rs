@@ -1190,7 +1190,6 @@ impl Drop for ChromiumCdpRuntime {
 #[derive(Debug)]
 struct IsolatedNet {
     host_iface: String,
-    peer_iface: String,
     wrapper_dir: PathBuf,
     use_sudo: bool,
 }
@@ -1488,7 +1487,6 @@ impl ChromiumCdpRuntime {
         ));
         let net = IsolatedNet {
             host_iface: host_iface.clone(),
-            peer_iface: peer_iface.clone(),
             wrapper_dir: wrapper_dir.clone(),
             use_sudo,
         };
