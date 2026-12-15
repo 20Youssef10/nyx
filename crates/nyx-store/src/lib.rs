@@ -192,15 +192,257 @@ pub struct StoreHealth {
     pub missing_blobs: u64,
 }
 
+/// Budget caps as stored (JSON) — mirrors `nyx_iface::Budget` without
+/// the store depending on the interface crate (direction rule).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BudgetRecord {
+    /// Maximum pages per day, when bounded.
+    pub max_pages_per_day: Option<u64>,
+    /// Maximum requests per day, when bounded.
+    pub max_requests_per_day: Option<u64>,
+}
+
+/// A principal row (Phase 2 v4). `api_key_hash` is the argon2id PHC
+/// string; `api_key_lookup_hash` is sha256 of the presented token used
+/// only for O(1) lookup (salted argon2 cannot be looked up) — both are
+/// hashes, never plaintext. Times are unix seconds (spike schema
+/// convention; surfaces format RFC 3339).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrincipalRecord {
+    /// Principal identifier (`prn_…`, or `"owner"` for bootstrap).
+    pub id: String,
+    /// Unique human-readable name.
+    pub name: String,
+    /// Kind: `owner` | `agent` | `server`.
+    pub kind: String,
+    /// Granted scopes (base + grants, security §10).
+    pub scopes: Vec<String>,
+    /// Budget caps.
+    pub budget: BudgetRecord,
+    /// Argon2id PHC hash of the API key, when one was issued.
+    pub api_key_hash: Option<String>,
+    /// sha256 lookup hash of the API key token, when issued.
+    pub api_key_lookup_hash: Option<String>,
+    /// Whether the principal is revoked.
+    pub revoked: bool,
+    /// Creation time (unix seconds).
+    pub created_at: i64,
+}
+
+/// A schedule row (v4 dual-read: cron rows carry `cron_expr`, legacy
+/// interval rows carry `every_seconds`; at least one is set, and
+/// `next_due` is always maintained by the firing layer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleRecord {
+    /// Schedule identifier.
+    pub id: String,
+    /// Operation id submitted when due.
+    pub op: String,
+    /// Operation spec (JSON text).
+    pub spec: String,
+    /// Five-field cron expression, when cron-based.
+    pub cron_expr: Option<String>,
+    /// Interval seconds, when interval-based (legacy rows).
+    pub every_seconds: Option<i64>,
+    /// Bound dataset name, when any.
+    pub dataset: Option<String>,
+    /// Whether the schedule fires when due.
+    pub enabled: bool,
+    /// Next due instant (unix seconds).
+    pub next_due: i64,
+    /// Creation time (unix seconds; 0 for pre-v4 rows).
+    pub created_at: i64,
+}
+
+/// A monitor row (FR-32).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorRecord {
+    /// Monitor identifier.
+    pub id: String,
+    /// Watched URLs.
+    pub targets: Vec<String>,
+    /// SimHash threshold (fires when distance > threshold).
+    pub threshold: u32,
+    /// Webhook notified on change, when configured.
+    pub webhook_id: Option<String>,
+    /// Whether enabled.
+    pub enabled: bool,
+    /// Creation time (unix seconds).
+    pub created_at: i64,
+}
+
+/// A diff event row (FR-32).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffRecord {
+    /// Diff identifier.
+    pub id: String,
+    /// Owning monitor.
+    pub monitor_id: String,
+    /// Changed URL.
+    pub url: String,
+    /// Snapshot before the change.
+    pub snapshot_before: String,
+    /// Snapshot after the change.
+    pub snapshot_after: String,
+    /// SimHash hamming distance.
+    pub simhash_distance: u32,
+    /// Detection time (unix seconds).
+    pub created_at: i64,
+}
+
+/// A webhook registration row. `secret_hash` holds the stored secret
+/// verifier supplied by the caller (see Batch 3 delivery note).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookRecord {
+    /// Webhook identifier.
+    pub id: String,
+    /// HTTPS delivery URL.
+    pub url: String,
+    /// Subscribed event names.
+    pub events: Vec<String>,
+    /// Stored secret verifier (never the plaintext secret).
+    pub secret_hash: String,
+    /// Whether enabled.
+    pub enabled: bool,
+    /// Creation time (unix seconds).
+    pub created_at: i64,
+}
+
+/// An append-only audit row (ids only, never page content).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRecord {
+    /// Row id (AUTOINCREMENT).
+    pub id: i64,
+    /// Acting principal id (empty for system/unknown actors).
+    pub principal_id: String,
+    /// Action verb (e.g. `job.submit`, `principal.create`).
+    pub action: String,
+    /// Target resource id, when applicable.
+    pub target: String,
+    /// Decision (`allow` | `deny` | `record`).
+    pub decision: String,
+    /// Structured detail (JSON text; ids/hashes only).
+    pub detail_json: String,
+    /// Time (unix seconds).
+    pub created_at: i64,
+}
+
+/// Per-principal per-day usage counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageRecord {
+    /// Principal identifier.
+    pub principal_id: String,
+    /// UTC day (`YYYY-MM-DD`).
+    pub day: String,
+    /// Pages consumed.
+    pub pages: i64,
+    /// Requests consumed.
+    pub requests: i64,
+}
+
+/// A dataset entity row (v4). `item_count` is computed from
+/// `dataset_items` (keyed by dataset name, the Phase 1 convention).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatasetRecord {
+    /// Dataset identifier.
+    pub id: String,
+    /// Unique dataset name.
+    pub name: String,
+    /// Items currently appended under this name.
+    pub item_count: i64,
+    /// Creation time (unix seconds).
+    pub created_at: i64,
+    /// Last-update time (unix seconds).
+    pub updated_at: i64,
+}
+
+/// A dataset version row (FR-46, data-model §2.3): one immutable
+/// reprocessing output. Rows only in Batch 1; the reprocess executor
+/// lands in Batch 3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatasetVersionRecord {
+    /// Version identifier.
+    pub id: String,
+    /// Owning dataset id.
+    pub dataset_id: String,
+    /// Monotonic version sequence within the dataset.
+    pub version_seq: i64,
+    /// Job that produced this version, when known.
+    pub job_id: Option<String>,
+    /// Recipe hash, when a recipe was used.
+    pub recipe_hash: Option<String>,
+    /// Pipeline version the version was produced under.
+    pub pipeline_version: Option<String>,
+    /// Options hash (schema/strategy/…).
+    pub options_hash: Option<String>,
+    /// Coverage JSON (`snapshots_present`/`snapshots_missing`).
+    pub coverage_json: String,
+    /// Creation time (unix seconds).
+    pub created_at: i64,
+}
+
+/// A job row as read back by the platform layer (with frontier-derived
+/// counters). `spec` is the raw JSON text submitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRecord {
+    /// Job identifier.
+    pub id: String,
+    /// Operation id.
+    pub op: String,
+    /// Lifecycle state.
+    pub state: String,
+    /// Submitted spec (JSON text).
+    pub spec: String,
+    /// Submitting principal id, when recorded (v4+).
+    pub submitted_by: Option<String>,
+    /// Bound dataset name, when recorded (v4+).
+    pub dataset: Option<String>,
+    /// Creation time (unix seconds).
+    pub created_at: i64,
+    /// Last-update time (unix seconds).
+    pub updated_at: i64,
+    /// Pages completed (`done` frontier rows).
+    pub pages: i64,
+    /// URLs still queued.
+    pub queued: i64,
+    /// Pages terminally failed.
+    pub errors: i64,
+}
+
+fn row_to_principal(row: &sqlx::sqlite::SqliteRow) -> PrincipalRecord {
+    let scopes: Vec<String> =
+        serde_json::from_str(row.get::<String, _>("scopes_json")).unwrap_or_default();
+    let budget: BudgetRecord =
+        serde_json::from_str(row.get::<String, _>("budget_json")).unwrap_or_default();
+    PrincipalRecord {
+        id: row.get("id"),
+        name: row.get("name"),
+        kind: row.get("kind"),
+        scopes,
+        budget: BudgetRecord {
+            max_pages_per_day: budget.max_pages_per_day,
+            max_requests_per_day: budget.max_requests_per_day,
+        },
+        api_key_hash: row.get("api_key_hash"),
+        api_key_lookup_hash: row.get("api_key_lookup_hash"),
+        revoked: row.get::<i64, _>("revoked") != 0,
+        created_at: row.get("created_at"),
+    }
+}
+
 /// SQLite-backed spike store. One `Store` per process personality; several
 /// processes may share one database file (WAL arbitrates).
 #[derive(Clone)]
-pub struct Store {
+pub struct SqliteStore {
     pool: SqlitePool,
     write_lock: Arc<tokio::sync::Mutex<()>>,
     max_retries: u32,
     blobs_dir: PathBuf,
 }
+
+/// Backwards-compatible alias: Phase 1 callers/tests use `Store`;
+/// Phase 2 renamed the concrete type to `SqliteStore` (trait split).
+pub type Store = SqliteStore;
 
 const SCHEMA: [&str; 6] = [
     "CREATE TABLE IF NOT EXISTS jobs (
@@ -304,6 +546,89 @@ const SCHEMA_V3: [&str; 3] = [
     "CREATE INDEX IF NOT EXISTS idx_frontier_claim_order ON frontier(job_id, depth, created_at, url, state, next_attempt_at, lease_until)",
 ];
 
+/// v4 (Phase 2 Batch 1): platform entities — principals, schedules
+/// extension (dual-read cron/interval; rebuilt in `init_schema`),
+/// monitors/diffs, webhooks, audit log, daily usage, dataset entities
+/// and dataset versions (FR-46 rows). All `CREATE TABLE IF NOT EXISTS`
+/// so the v4 branch is idempotent beyond the version gate.
+const SCHEMA_V4: [&str; 13] = [
+    "CREATE TABLE IF NOT EXISTS principals (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL,
+        scopes_json TEXT NOT NULL DEFAULT '[]',
+        budget_json TEXT NOT NULL DEFAULT '{}',
+        api_key_hash TEXT,
+        api_key_lookup_hash TEXT UNIQUE,
+        revoked INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS monitors (
+        id TEXT PRIMARY KEY,
+        targets_json TEXT NOT NULL DEFAULT '[]',
+        threshold INTEGER NOT NULL DEFAULT 3,
+        webhook_id TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS diffs (
+        id TEXT PRIMARY KEY,
+        monitor_id TEXT NOT NULL REFERENCES monitors(id),
+        url TEXT NOT NULL,
+        snapshot_before TEXT NOT NULL,
+        snapshot_after TEXT NOT NULL,
+        simhash_distance INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_diffs_monitor ON diffs(monitor_id, created_at)",
+    "CREATE TABLE IF NOT EXISTS webhooks (
+        id TEXT PRIMARY KEY,
+        url TEXT NOT NULL,
+        events_json TEXT NOT NULL DEFAULT '[]',
+        secret_hash TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS audit_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        principal_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target TEXT NOT NULL DEFAULT '',
+        decision TEXT NOT NULL,
+        detail_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_audit_principal ON audit_log(principal_id, created_at)",
+    "CREATE TABLE IF NOT EXISTS usage_daily (
+        principal_id TEXT NOT NULL,
+        day TEXT NOT NULL,
+        pages INTEGER NOT NULL DEFAULT 0,
+        requests INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (principal_id, day)
+    )",
+    "CREATE TABLE IF NOT EXISTS datasets (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS dataset_versions (
+        id TEXT PRIMARY KEY,
+        dataset_id TEXT NOT NULL REFERENCES datasets(id),
+        version_seq INTEGER NOT NULL,
+        job_id TEXT,
+        recipe_hash TEXT,
+        pipeline_version TEXT,
+        options_hash TEXT,
+        coverage_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL,
+        UNIQUE(dataset_id, version_seq)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_due)",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_state_created ON jobs(state, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at)",
+];
+
 /// Snapshot-row parameters for [`Store::complete_page`]: the blob
 /// file must already exist (written by [`Store::put_blob`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,7 +680,69 @@ pub struct CompletePageResult {
     pub links_enqueued: usize,
 }
 
-impl Store {
+fn job_row(r: &sqlx::sqlite::SqliteRow) -> JobRecord {
+    JobRecord {
+        id: r.get("id"),
+        op: r.get("op"),
+        state: r.get("state"),
+        spec: r.get("spec"),
+        submitted_by: r.get("submitted_by"),
+        dataset: r.get("dataset"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+        pages: r.get("pages"),
+        queued: r.get("queued"),
+        errors: r.get("errors"),
+    }
+}
+
+fn schedule_row(r: &sqlx::sqlite::SqliteRow) -> ScheduleRecord {
+    ScheduleRecord {
+        id: r.get("id"),
+        op: r.get("op"),
+        spec: r.get("spec"),
+        cron_expr: r.get("cron_expr"),
+        every_seconds: r.get("every_seconds"),
+        dataset: r.get("dataset"),
+        enabled: r.get::<i64, _>("enabled") != 0,
+        next_due: r.get("next_due"),
+        created_at: r.get("created_at"),
+    }
+}
+
+fn monitor_row(r: &sqlx::sqlite::SqliteRow) -> MonitorRecord {
+    MonitorRecord {
+        id: r.get("id"),
+        targets: serde_json::from_str(r.get::<String, _>("targets_json")).unwrap_or_default(),
+        threshold: r.get::<i64, _>("threshold") as u32,
+        webhook_id: r.get("webhook_id"),
+        enabled: r.get::<i64, _>("enabled") != 0,
+        created_at: r.get("created_at"),
+    }
+}
+
+fn webhook_row(r: &sqlx::sqlite::SqliteRow) -> WebhookRecord {
+    WebhookRecord {
+        id: r.get("id"),
+        url: r.get("url"),
+        events: serde_json::from_str(r.get::<String, _>("events_json")).unwrap_or_default(),
+        secret_hash: r.get("secret_hash"),
+        enabled: r.get::<i64, _>("enabled") != 0,
+        created_at: r.get("created_at"),
+    }
+}
+
+fn dataset_row(r: &sqlx::sqlite::SqliteRow) -> DatasetRecord {
+    DatasetRecord {
+        id: r.get("id"),
+        name: r.get("name"),
+        item_count: r.get("item_count"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    }
+}
+
+impl SqliteStore {
     /// Open (creating if needed) the SQLite database at `path` with WAL,
     /// a 5s busy timeout, and the default bounded retry budget (5).
     pub async fn connect(path: &Path) -> Result<Self, StoreError> {
@@ -395,7 +782,7 @@ impl Store {
             .parent()
             .map(|p| p.join("blobs"))
             .unwrap_or_else(|| PathBuf::from("blobs"));
-        Ok(Store {
+        Ok(SqliteStore {
             pool,
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
             max_retries,
@@ -469,6 +856,61 @@ impl Store {
                 }
                 sqlx::query(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(3, ?1)",
+                )
+                .bind(now_unix())
+                .execute(&pool)
+                .await?;
+            }
+            if !applied.contains(&4) {
+                // v4 schedules rebuild (once): the v1 table has
+                // `every_seconds NOT NULL`, which cannot hold cron-only
+                // rows. Rebuild preserving every row; interval rows keep
+                // `every_seconds` with `cron_expr NULL` (dual-read in the
+                // jobs layer — no silent cron invention: a `*/N` guess
+                // would change firing semantics around minute boundaries).
+                let sched_cols: Vec<String> = sqlx::query_scalar(
+                    "SELECT name FROM pragma_table_info('schedules')",
+                )
+                .fetch_all(&pool)
+                .await?;
+                if !sched_cols.iter().any(|c| c == "cron_expr") {
+                    sqlx::query(
+                        "CREATE TABLE schedules_v4 (                             id TEXT PRIMARY KEY, op TEXT NOT NULL,                              spec TEXT NOT NULL DEFAULT '{}',                              cron_expr TEXT, every_seconds INTEGER,                              dataset TEXT, next_due INTEGER NOT NULL,                              enabled INTEGER NOT NULL DEFAULT 1,                              created_at INTEGER NOT NULL DEFAULT 0)",
+                    )
+                    .execute(&pool)
+                    .await?;
+                    sqlx::query(
+                        "INSERT INTO schedules_v4(id, op, spec, every_seconds, next_due, enabled) \
+                         SELECT id, op, spec, every_seconds, next_due, enabled FROM schedules",
+                    )
+                    .execute(&pool)
+                    .await?;
+                    sqlx::query("DROP TABLE schedules").execute(&pool).await?;
+                    sqlx::query("ALTER TABLE schedules_v4 RENAME TO schedules")
+                        .execute(&pool)
+                        .await?;
+                }
+                // jobs: submitted_by / dataset attribution (nullable;
+                // pre-v4 rows carry NULL, read back as None).
+                let job_cols: Vec<String> =
+                    sqlx::query_scalar("SELECT name FROM pragma_table_info('jobs')")
+                        .fetch_all(&pool)
+                        .await?;
+                if !job_cols.iter().any(|c| c == "submitted_by") {
+                    sqlx::query("ALTER TABLE jobs ADD COLUMN submitted_by TEXT")
+                        .execute(&pool)
+                        .await?;
+                }
+                if !job_cols.iter().any(|c| c == "dataset") {
+                    sqlx::query("ALTER TABLE jobs ADD COLUMN dataset TEXT")
+                        .execute(&pool)
+                        .await?;
+                }
+                for stmt in SCHEMA_V4 {
+                    sqlx::query(stmt).execute(&pool).await?;
+                }
+                sqlx::query(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(4, ?1)",
                 )
                 .bind(now_unix())
                 .execute(&pool)
@@ -1248,6 +1690,47 @@ impl Store {
         idempotency_key: Option<&str>,
         now: i64,
     ) -> Result<String, StoreError> {
+        self.enqueue_job_inner(job_id, op, spec, idempotency_key, None, None, now)
+            .await
+    }
+
+    /// Like [`SqliteStore::enqueue_job`] with v4 attribution: the
+    /// submitting principal and bound dataset are stamped on the row
+    /// (idempotent replay returns the original row untouched).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_job_for_principal(
+        &self,
+        job_id: &str,
+        op: &str,
+        spec: &str,
+        idempotency_key: Option<&str>,
+        submitted_by: Option<&str>,
+        dataset: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        self.enqueue_job_inner(
+            job_id,
+            op,
+            spec,
+            idempotency_key,
+            submitted_by,
+            dataset,
+            now,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_job_inner(
+        &self,
+        job_id: &str,
+        op: &str,
+        spec: &str,
+        idempotency_key: Option<&str>,
+        submitted_by: Option<&str>,
+        dataset: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError> {
         let _guard = self.write_lock.lock().await;
         let pool = self.pool.clone();
         let (job_id, op, spec, key) = (
@@ -1256,37 +1739,55 @@ impl Store {
             spec.to_string(),
             idempotency_key.map(str::to_string),
         );
-        self.retry_busy(|| async {
-            match &key {
-                Some(k) => {
-                    sqlx::query(
-                        "INSERT OR IGNORE INTO jobs(id, op, spec, idempotency_key, created_at, updated_at) \
-                         VALUES(?1, ?2, ?3, ?4, ?5, ?5)",
-                    )
-                    .bind(&job_id)
-                    .bind(&op)
-                    .bind(&spec)
-                    .bind(k)
-                    .bind(now)
-                    .execute(&pool)
-                    .await?;
-                    let row = sqlx::query("SELECT id FROM jobs WHERE idempotency_key = ?1")
+        let (submitted_by, dataset) = (
+            submitted_by.map(str::to_string),
+            dataset.map(str::to_string),
+        );
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let job_id_c = job_id.clone();
+            let op_c = op.clone();
+            let spec_c = spec.clone();
+            let key_c = key.clone();
+            let sub_c = submitted_by.clone();
+            let ds_c = dataset.clone();
+            async move {
+                match &key_c {
+                    Some(k) => {
+                        sqlx::query(
+                            "INSERT OR IGNORE INTO jobs(id, op, spec, idempotency_key, submitted_by, dataset, created_at, updated_at) \
+                             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                        )
+                        .bind(&job_id_c)
+                        .bind(&op_c)
+                        .bind(&spec_c)
                         .bind(k)
-                        .fetch_one(&pool)
+                        .bind(&sub_c)
+                        .bind(&ds_c)
+                        .bind(now)
+                        .execute(&pool)
                         .await?;
-                    Ok::<String, sqlx::Error>(row.get("id"))
-                }
-                None => {
-                    sqlx::query(
-                        "INSERT INTO jobs(id, op, spec, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?4)",
-                    )
-                    .bind(&job_id)
-                    .bind(&op)
-                    .bind(&spec)
-                    .bind(now)
-                    .execute(&pool)
-                    .await?;
-                    Ok::<String, sqlx::Error>(job_id.clone())
+                        let row = sqlx::query("SELECT id FROM jobs WHERE idempotency_key = ?1")
+                            .bind(k)
+                            .fetch_one(&pool)
+                            .await?;
+                        Ok::<String, sqlx::Error>(row.get("id"))
+                    }
+                    None => {
+                        sqlx::query(
+                            "INSERT INTO jobs(id, op, spec, submitted_by, dataset, created_at, updated_at) \
+                             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                        )
+                        .bind(&job_id_c)
+                        .bind(&op_c)
+                        .bind(&spec_c)
+                        .bind(&sub_c)
+                        .bind(&ds_c)
+                        .bind(now)
+                        .execute(&pool)
+                        .await?;
+                        Ok::<String, sqlx::Error>(job_id_c.clone())
+                    }
                 }
             }
         })
@@ -1710,7 +2211,7 @@ impl Store {
                 }
                 let rows = sqlx::query(
                     "SELECT id, op, spec, every_seconds, next_due FROM schedules \
-                     WHERE enabled = 1 AND next_due <= ?1 ORDER BY next_due ASC",
+                     WHERE enabled = 1 AND every_seconds IS NOT NULL AND next_due <= ?1 ORDER BY next_due ASC",
                 )
                 .bind(now)
                 .fetch_all(&pool)
@@ -1757,6 +2258,687 @@ impl Store {
         })?
     }
 
+    // -----------------------------------------------------------------
+    // Phase 2 Batch 1 platform ops (v4): jobs read/cancel, principals,
+    // audit, usage, schedules CRUD, monitors/diffs, webhooks, datasets.
+    // All writes follow the S1 pattern (write lock + bounded busy-retry);
+    // times are explicit unix seconds / day strings from the caller.
+    // -----------------------------------------------------------------
+
+    /// Read one job row with frontier-derived counters.
+    pub async fn get_job(&self, job_id: &str) -> Result<Option<JobRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT j.id, j.op, j.state, j.spec, j.submitted_by, j.dataset, \
+                    j.created_at, j.updated_at, \
+                    (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'done') AS pages, \
+                    (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'queued') AS queued, \
+                    (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'failed') AS errors \
+             FROM jobs j WHERE j.id = ?1",
+        )
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| job_row(&r)))
+    }
+
+    /// List jobs newest-first, optionally filtered by state.
+    pub async fn list_jobs(
+        &self,
+        limit: usize,
+        state: Option<&str>,
+    ) -> Result<Vec<JobRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT j.id, j.op, j.state, j.spec, j.submitted_by, j.dataset, \
+                    j.created_at, j.updated_at, \
+                    (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'done') AS pages, \
+                    (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'queued') AS queued, \
+                    (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'failed') AS errors \
+             FROM jobs j WHERE (?1 IS NULL OR j.state = ?1) \
+             ORDER BY j.created_at DESC, j.id DESC LIMIT ?2",
+        )
+        .bind(state)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(job_row).collect())
+    }
+
+    /// Cancel a queued/running job (guarded transition; a running job's
+    /// worker completion is fencing-rejected afterwards). `Ok(false)`
+    /// when the job is missing or already terminal.
+    pub async fn cancel_job(&self, job_id: &str, now: i64) -> Result<bool, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let job_id = job_id.to_string();
+        let affected = self
+            .retry_busy(move || {
+                let pool = pool.clone();
+                let job_id = job_id.clone();
+                async move {
+                    let res = sqlx::query(
+                        "UPDATE jobs SET state = 'canceled', updated_at = ?1 \
+                         WHERE id = ?2 AND state IN ('queued', 'running')",
+                    )
+                    .bind(now)
+                    .bind(&job_id)
+                    .execute(&pool)
+                    .await?;
+                    Ok::<u64, sqlx::Error>(res.rows_affected())
+                }
+            })
+            .await?;
+        Ok(affected == 1)
+    }
+
+    /// Insert a principal row (caller supplies id + key hashes).
+    pub async fn create_principal(&self, rec: &PrincipalRecord) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let rec = rec.clone();
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let rec = rec.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO principals(id, name, kind, scopes_json, budget_json, \
+                     api_key_hash, api_key_lookup_hash, revoked, created_at) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .bind(&rec.id)
+                .bind(&rec.name)
+                .bind(&rec.kind)
+                .bind(serde_json::to_string(&rec.scopes).unwrap_or_else(|_| "[]".into()))
+                .bind(serde_json::to_string(&rec.budget).unwrap_or_else(|_| "{}".into()))
+                .bind(&rec.api_key_hash)
+                .bind(&rec.api_key_lookup_hash)
+                .bind(i64::from(rec.revoked))
+                .bind(rec.created_at)
+                .execute(&pool)
+                .await?;
+                Ok::<(), sqlx::Error>(())
+            }
+        })
+        .await
+    }
+
+    /// Fetch a principal by id (revoked rows included).
+    pub async fn get_principal(&self, id: &str) -> Result<Option<PrincipalRecord>, StoreError> {
+        let row = sqlx::query("SELECT * FROM principals WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| row_to_principal(&r)))
+    }
+
+    /// Fetch a principal by unique name.
+    pub async fn get_principal_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<PrincipalRecord>, StoreError> {
+        let row = sqlx::query("SELECT * FROM principals WHERE name = ?1")
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| row_to_principal(&r)))
+    }
+
+    /// List non-revoked principals, oldest first.
+    pub async fn list_principals(&self) -> Result<Vec<PrincipalRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT * FROM principals WHERE revoked = 0 ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(row_to_principal).collect())
+    }
+
+    /// Find a principal by API-key lookup hash (sha256 of the token).
+    pub async fn find_principal_by_key_lookup(
+        &self,
+        lookup_hash: &str,
+    ) -> Result<Option<PrincipalRecord>, StoreError> {
+        let row = sqlx::query("SELECT * FROM principals WHERE api_key_lookup_hash = ?1")
+            .bind(lookup_hash)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| row_to_principal(&r)))
+    }
+
+    /// Revoke a principal (idempotent flag set). `Ok(false)` if absent.
+    pub async fn revoke_principal(&self, id: &str, _now: i64) -> Result<bool, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let id = id.to_string();
+        let affected = self
+            .retry_busy(move || {
+                let pool = pool.clone();
+                let id = id.clone();
+                async move {
+                    let res = sqlx::query("UPDATE principals SET revoked = 1 WHERE id = ?1")
+                        .bind(&id)
+                        .execute(&pool)
+                        .await?;
+                    Ok::<u64, sqlx::Error>(res.rows_affected())
+                }
+            })
+            .await?;
+        Ok(affected == 1)
+    }
+
+    /// Append one audit row; returns its id.
+    pub async fn append_audit(
+        &self,
+        principal_id: &str,
+        action: &str,
+        target: &str,
+        decision: &str,
+        detail_json: &str,
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (principal_id, action, target, decision, detail_json) = (
+            principal_id.to_string(),
+            action.to_string(),
+            target.to_string(),
+            decision.to_string(),
+            detail_json.to_string(),
+        );
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let principal_id = principal_id.clone();
+            let action = action.clone();
+            let target = target.clone();
+            let decision = decision.clone();
+            let detail_json = detail_json.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO audit_log(principal_id, action, target, decision, detail_json, created_at) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .bind(&principal_id)
+                .bind(&action)
+                .bind(&target)
+                .bind(&decision)
+                .bind(&detail_json)
+                .bind(now)
+                .execute(&pool)
+                .await?;
+                let row: i64 = sqlx::query_scalar("SELECT last_insert_rowid()")
+                    .fetch_one(&pool)
+                    .await?;
+                Ok::<i64, sqlx::Error>(row)
+            }
+        })
+        .await
+    }
+
+    /// List audit rows newest-first (bounded).
+    pub async fn list_audit(&self, limit: usize) -> Result<Vec<AuditRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, principal_id, action, target, decision, detail_json, created_at \
+             FROM audit_log ORDER BY id DESC LIMIT ?1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| AuditRecord {
+                id: r.get("id"),
+                principal_id: r.get("principal_id"),
+                action: r.get("action"),
+                target: r.get("target"),
+                decision: r.get("decision"),
+                detail_json: r.get("detail_json"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    /// Add usage counters for (principal, day) — upsert.
+    pub async fn increment_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        pages: i64,
+        requests: i64,
+    ) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (principal_id, day) = (principal_id.to_string(), day.to_string());
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let principal_id = principal_id.clone();
+            let day = day.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO usage_daily(principal_id, day, pages, requests) VALUES(?1, ?2, ?3, ?4) \
+                     ON CONFLICT(principal_id, day) DO UPDATE SET \
+                       pages = pages + excluded.pages, requests = requests + excluded.requests",
+                )
+                .bind(&principal_id)
+                .bind(&day)
+                .bind(pages)
+                .bind(requests)
+                .execute(&pool)
+                .await?;
+                Ok::<(), sqlx::Error>(())
+            }
+        })
+        .await
+    }
+
+    /// Usage counters for (principal, day); zeros when absent.
+    pub async fn get_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+    ) -> Result<UsageRecord, StoreError> {
+        let row = sqlx::query(
+            "SELECT principal_id, day, pages, requests FROM usage_daily \
+             WHERE principal_id = ?1 AND day = ?2",
+        )
+        .bind(principal_id)
+        .bind(day)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some(r) => UsageRecord {
+                principal_id: r.get("principal_id"),
+                day: r.get("day"),
+                pages: r.get("pages"),
+                requests: r.get("requests"),
+            },
+            None => UsageRecord {
+                principal_id: principal_id.to_string(),
+                day: day.to_string(),
+                pages: 0,
+                requests: 0,
+            },
+        })
+    }
+
+    /// Insert a full v4 schedule row (cron and/or interval).
+    pub async fn create_schedule_full(&self, rec: &ScheduleRecord) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let rec = rec.clone();
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let rec = rec.clone();
+            async move {
+                sqlx::query(
+                    "INSERT OR REPLACE INTO schedules(id, op, spec, cron_expr, every_seconds, dataset, next_due, enabled, created_at) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .bind(&rec.id)
+                .bind(&rec.op)
+                .bind(&rec.spec)
+                .bind(&rec.cron_expr)
+                .bind(rec.every_seconds)
+                .bind(&rec.dataset)
+                .bind(rec.next_due)
+                .bind(i64::from(rec.enabled))
+                .bind(rec.created_at)
+                .execute(&pool)
+                .await?;
+                Ok::<(), sqlx::Error>(())
+            }
+        })
+        .await
+    }
+
+    /// Fetch one schedule by id.
+    pub async fn get_schedule(&self, id: &str) -> Result<Option<ScheduleRecord>, StoreError> {
+        let row = sqlx::query("SELECT * FROM schedules WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| schedule_row(&r)))
+    }
+
+    /// List all schedules, next-due ascending.
+    pub async fn list_schedules(&self) -> Result<Vec<ScheduleRecord>, StoreError> {
+        let rows = sqlx::query("SELECT * FROM schedules ORDER BY next_due ASC, id ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.iter().map(schedule_row).collect())
+    }
+
+    /// Enabled schedules due at or before `now` (either firing basis).
+    pub async fn list_due_schedules(&self, now: i64) -> Result<Vec<ScheduleRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT * FROM schedules WHERE enabled = 1 AND next_due <= ?1 \
+             ORDER BY next_due ASC, id ASC",
+        )
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(schedule_row).collect())
+    }
+
+    /// Advance a schedule's next due instant (scheduler-owned).
+    pub async fn update_schedule_next_due(
+        &self,
+        id: &str,
+        next_due: i64,
+    ) -> Result<bool, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let id = id.to_string();
+        let affected = self
+            .retry_busy(move || {
+                let pool = pool.clone();
+                let id = id.clone();
+                async move {
+                    let res = sqlx::query("UPDATE schedules SET next_due = ?1 WHERE id = ?2")
+                        .bind(next_due)
+                        .bind(&id)
+                        .execute(&pool)
+                        .await?;
+                    Ok::<u64, sqlx::Error>(res.rows_affected())
+                }
+            })
+            .await?;
+        Ok(affected == 1)
+    }
+
+    /// Delete a schedule row. `Ok(false)` when absent.
+    pub async fn delete_schedule(&self, id: &str) -> Result<bool, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let id = id.to_string();
+        let affected = self
+            .retry_busy(move || {
+                let pool = pool.clone();
+                let id = id.clone();
+                async move {
+                    let res = sqlx::query("DELETE FROM schedules WHERE id = ?1")
+                        .bind(&id)
+                        .execute(&pool)
+                        .await?;
+                    Ok::<u64, sqlx::Error>(res.rows_affected())
+                }
+            })
+            .await?;
+        Ok(affected == 1)
+    }
+
+    /// Insert a monitor row.
+    pub async fn create_monitor(&self, rec: &MonitorRecord) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let rec = rec.clone();
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let rec = rec.clone();
+            async move {
+                sqlx::query(
+                    "INSERT OR REPLACE INTO monitors(id, targets_json, threshold, webhook_id, enabled, created_at) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .bind(&rec.id)
+                .bind(serde_json::to_string(&rec.targets).unwrap_or_else(|_| "[]".into()))
+                .bind(rec.threshold as i64)
+                .bind(&rec.webhook_id)
+                .bind(i64::from(rec.enabled))
+                .bind(rec.created_at)
+                .execute(&pool)
+                .await?;
+                Ok::<(), sqlx::Error>(())
+            }
+        })
+        .await
+    }
+
+    /// List monitors, oldest first.
+    pub async fn list_monitors(&self) -> Result<Vec<MonitorRecord>, StoreError> {
+        let rows = sqlx::query("SELECT * FROM monitors ORDER BY created_at ASC, id ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.iter().map(monitor_row).collect())
+    }
+
+    /// Append one diff event for a monitor.
+    pub async fn append_diff(&self, rec: &DiffRecord) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let rec = rec.clone();
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let rec = rec.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO diffs(id, monitor_id, url, snapshot_before, snapshot_after, simhash_distance, created_at) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .bind(&rec.id)
+                .bind(&rec.monitor_id)
+                .bind(&rec.url)
+                .bind(&rec.snapshot_before)
+                .bind(&rec.snapshot_after)
+                .bind(rec.simhash_distance as i64)
+                .bind(rec.created_at)
+                .execute(&pool)
+                .await?;
+                Ok::<(), sqlx::Error>(())
+            }
+        })
+        .await
+    }
+
+    /// List diffs for one monitor, newest first (bounded).
+    pub async fn list_diffs(
+        &self,
+        monitor_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DiffRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT * FROM diffs WHERE monitor_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2",
+        )
+        .bind(monitor_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| DiffRecord {
+                id: r.get("id"),
+                monitor_id: r.get("monitor_id"),
+                url: r.get("url"),
+                snapshot_before: r.get("snapshot_before"),
+                snapshot_after: r.get("snapshot_after"),
+                simhash_distance: r.get::<i64, _>("simhash_distance") as u32,
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    /// Insert a webhook registration row (`secret_hash` is the stored
+    /// verifier — never plaintext; Batch 3 reconciles delivery signing).
+    pub async fn create_webhook(&self, rec: &WebhookRecord) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let rec = rec.clone();
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let rec = rec.clone();
+            async move {
+                sqlx::query(
+                    "INSERT OR REPLACE INTO webhooks(id, url, events_json, secret_hash, enabled, created_at) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .bind(&rec.id)
+                .bind(&rec.url)
+                .bind(serde_json::to_string(&rec.events).unwrap_or_else(|_| "[]".into()))
+                .bind(&rec.secret_hash)
+                .bind(i64::from(rec.enabled))
+                .bind(rec.created_at)
+                .execute(&pool)
+                .await?;
+                Ok::<(), sqlx::Error>(())
+            }
+        })
+        .await
+    }
+
+    /// List webhook registrations, oldest first.
+    pub async fn list_webhooks(&self) -> Result<Vec<WebhookRecord>, StoreError> {
+        let rows = sqlx::query("SELECT * FROM webhooks ORDER BY created_at ASC, id ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.iter().map(webhook_row).collect())
+    }
+
+    /// Delete a webhook registration. `Ok(false)` when absent.
+    pub async fn delete_webhook(&self, id: &str) -> Result<bool, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let id = id.to_string();
+        let affected = self
+            .retry_busy(move || {
+                let pool = pool.clone();
+                let id = id.clone();
+                async move {
+                    let res = sqlx::query("DELETE FROM webhooks WHERE id = ?1")
+                        .bind(&id)
+                        .execute(&pool)
+                        .await?;
+                    Ok::<u64, sqlx::Error>(res.rows_affected())
+                }
+            })
+            .await?;
+        Ok(affected == 1)
+    }
+
+    /// Create a dataset entity if absent (by unique name); returns its id.
+    pub async fn create_dataset(
+        &self,
+        id: &str,
+        name: &str,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (id, name) = (id.to_string(), name.to_string());
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let id = id.clone();
+            let name = name.clone();
+            async move {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO datasets(id, name, created_at, updated_at) VALUES(?1, ?2, ?3, ?3)",
+                )
+                .bind(&id)
+                .bind(&name)
+                .bind(now)
+                .execute(&pool)
+                .await?;
+                let row = sqlx::query("SELECT id FROM datasets WHERE name = ?1")
+                    .bind(&name)
+                    .fetch_one(&pool)
+                    .await?;
+                Ok::<String, sqlx::Error>(row.get("id"))
+            }
+        })
+        .await
+    }
+
+    /// Fetch a dataset entity by name (with live item count).
+    pub async fn get_dataset_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<DatasetRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT d.id, d.name, d.created_at, d.updated_at, \
+                    (SELECT COUNT(*) FROM dataset_items i WHERE i.dataset = d.name) AS item_count \
+             FROM datasets d WHERE d.name = ?1",
+        )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| dataset_row(&r)))
+    }
+
+    /// List dataset entities, name ascending (with live item counts).
+    pub async fn list_datasets(&self) -> Result<Vec<DatasetRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT d.id, d.name, d.created_at, d.updated_at, \
+                    (SELECT COUNT(*) FROM dataset_items i WHERE i.dataset = d.name) AS item_count \
+             FROM datasets d ORDER BY d.name ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(dataset_row).collect())
+    }
+
+    /// Append a dataset version row; `version_seq` is computed as
+    /// max+1 within the dataset in the same statement. Returns the row.
+    pub async fn create_dataset_version(
+        &self,
+        rec: &DatasetVersionRecord,
+    ) -> Result<DatasetVersionRecord, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let rec = rec.clone();
+        let created = self
+            .retry_busy(move || {
+                let pool = pool.clone();
+                let rec = rec.clone();
+                async move {
+                    let seq_row = sqlx::query(
+                        "INSERT INTO dataset_versions(id, dataset_id, version_seq, job_id, recipe_hash, pipeline_version, options_hash, coverage_json, created_at) \
+                         VALUES(?1, ?2, (SELECT COALESCE(MAX(version_seq), 0) + 1 FROM dataset_versions WHERE dataset_id = ?2), ?3, ?4, ?5, ?6, ?7, ?8) \
+                         RETURNING version_seq",
+                    )
+                    .bind(&rec.id)
+                    .bind(&rec.dataset_id)
+                    .bind(&rec.job_id)
+                    .bind(&rec.recipe_hash)
+                    .bind(&rec.pipeline_version)
+                    .bind(&rec.options_hash)
+                    .bind(&rec.coverage_json)
+                    .bind(rec.created_at)
+                    .fetch_one(&pool)
+                    .await?;
+                    Ok::<i64, sqlx::Error>(seq_row.get("version_seq"))
+                }
+            })
+            .await?;
+        Ok(DatasetVersionRecord {
+            version_seq: created,
+            ..rec
+        })
+    }
+
+    /// List a dataset's versions, sequence ascending.
+    pub async fn list_dataset_versions(
+        &self,
+        dataset_id: &str,
+    ) -> Result<Vec<DatasetVersionRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT * FROM dataset_versions WHERE dataset_id = ?1 ORDER BY version_seq ASC",
+        )
+        .bind(dataset_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| DatasetVersionRecord {
+                id: r.get("id"),
+                dataset_id: r.get("dataset_id"),
+                version_seq: r.get("version_seq"),
+                job_id: r.get("job_id"),
+                recipe_hash: r.get("recipe_hash"),
+                pipeline_version: r.get("pipeline_version"),
+                options_hash: r.get("options_hash"),
+                coverage_json: r.get("coverage_json"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
     /// Startup integrity sweep (R3d): counts snapshot rows whose blob
     /// file is missing — the observable residue of the power-loss
     /// window accepted when per-blob fsync was dropped. Process-crash
@@ -1795,4 +2977,423 @@ impl Store {
 enum FireOutcome {
     Fired(usize),
     LeaseLost,
+}
+
+/// Job/frontier/platform storage surface (Phase 2 Batch 1 trait split).
+///
+/// Scope note (honest Batch 1 boundary): this trait covers the job
+/// lifecycle + platform entities the platform services use. The crawl
+/// hot path (`complete_page`, frontier batch claims) stays on the
+/// concrete [`SqliteStore`] until the Postgres backend (Batch 5)
+/// completes the extraction — callers there need the single-transaction
+/// shapes the driver already has. [`AuthStore`] is the identity half.
+#[async_trait::async_trait]
+pub trait StateStore: Send + Sync {
+    /// Create/migrate schema to the current version.
+    async fn init_schema(&self) -> Result<(), StoreError>;
+    /// Insert a job or replay by idempotency key.
+    async fn enqueue_job(
+        &self,
+        job_id: &str,
+        op: &str,
+        spec: &str,
+        idempotency_key: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError>;
+    /// Insert a job with principal/dataset attribution.
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_job_for_principal(
+        &self,
+        job_id: &str,
+        op: &str,
+        spec: &str,
+        idempotency_key: Option<&str>,
+        submitted_by: Option<&str>,
+        dataset: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError>;
+    /// Read one job with counters.
+    async fn get_job(&self, job_id: &str) -> Result<Option<JobRecord>, StoreError>;
+    /// List jobs newest-first, optionally by state.
+    async fn list_jobs(
+        &self,
+        limit: usize,
+        state: Option<&str>,
+    ) -> Result<Vec<JobRecord>, StoreError>;
+    /// Cancel a queued/running job.
+    async fn cancel_job(&self, job_id: &str, now: i64) -> Result<bool, StoreError>;
+    /// Atomically claim the oldest claimable job.
+    async fn claim_next_job(
+        &self,
+        owner: &str,
+        lease_ttl_secs: i64,
+        now: i64,
+    ) -> Result<Option<JobClaim>, StoreError>;
+    /// Complete a claimed job (fencing-guarded).
+    async fn complete_job(
+        &self,
+        claim: &JobClaim,
+        owner: &str,
+        now: i64,
+    ) -> Result<bool, StoreError>;
+    /// Fail a claimed job (fencing-guarded).
+    async fn fail_job(&self, claim: &JobClaim, owner: &str, now: i64) -> Result<bool, StoreError>;
+    /// Append a durable job event.
+    async fn record_event(
+        &self,
+        job_id: &str,
+        kind: &str,
+        payload: &str,
+        now: i64,
+    ) -> Result<(), StoreError>;
+    /// Legacy interval schedule create-or-replace (S1 surface).
+    async fn create_schedule(
+        &self,
+        id: &str,
+        op: &str,
+        spec: &str,
+        every_seconds: i64,
+        next_due: i64,
+    ) -> Result<(), StoreError>;
+    /// Acquire/renew the scheduler lease.
+    async fn acquire_scheduler_lease(
+        &self,
+        owner: &str,
+        lease_ttl_secs: i64,
+        now: i64,
+    ) -> Result<Option<i64>, StoreError>;
+    /// Fire due interval schedules (legacy path; cron rows via nyx-jobs).
+    async fn fire_due_schedules(
+        &self,
+        owner: &str,
+        fencing_token: i64,
+        max_per_schedule: usize,
+        now: i64,
+    ) -> Result<usize, StoreError>;
+    /// Full v4 schedule insert.
+    async fn create_schedule_full(&self, rec: &ScheduleRecord) -> Result<(), StoreError>;
+    /// Fetch one schedule.
+    async fn get_schedule(&self, id: &str) -> Result<Option<ScheduleRecord>, StoreError>;
+    /// List all schedules.
+    async fn list_schedules(&self) -> Result<Vec<ScheduleRecord>, StoreError>;
+    /// Enabled schedules due by `now`.
+    async fn list_due_schedules(&self, now: i64) -> Result<Vec<ScheduleRecord>, StoreError>;
+    /// Advance a schedule's next due.
+    async fn update_schedule_next_due(&self, id: &str, next_due: i64) -> Result<bool, StoreError>;
+    /// Delete a schedule.
+    async fn delete_schedule(&self, id: &str) -> Result<bool, StoreError>;
+    /// Insert a monitor.
+    async fn create_monitor(&self, rec: &MonitorRecord) -> Result<(), StoreError>;
+    /// List monitors.
+    async fn list_monitors(&self) -> Result<Vec<MonitorRecord>, StoreError>;
+    /// Append a diff event.
+    async fn append_diff(&self, rec: &DiffRecord) -> Result<(), StoreError>;
+    /// List a monitor's diffs.
+    async fn list_diffs(
+        &self,
+        monitor_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DiffRecord>, StoreError>;
+    /// Insert a webhook registration.
+    async fn create_webhook(&self, rec: &WebhookRecord) -> Result<(), StoreError>;
+    /// List webhook registrations.
+    async fn list_webhooks(&self) -> Result<Vec<WebhookRecord>, StoreError>;
+    /// Delete a webhook registration.
+    async fn delete_webhook(&self, id: &str) -> Result<bool, StoreError>;
+    /// Create-if-absent dataset entity; returns its id.
+    async fn create_dataset(&self, id: &str, name: &str, now: i64) -> Result<String, StoreError>;
+    /// Fetch a dataset entity by name.
+    async fn get_dataset_by_name(&self, name: &str) -> Result<Option<DatasetRecord>, StoreError>;
+    /// List dataset entities.
+    async fn list_datasets(&self) -> Result<Vec<DatasetRecord>, StoreError>;
+    /// Append a dataset version (sequence computed in-statement).
+    async fn create_dataset_version(
+        &self,
+        rec: &DatasetVersionRecord,
+    ) -> Result<DatasetVersionRecord, StoreError>;
+    /// List a dataset's versions.
+    async fn list_dataset_versions(
+        &self,
+        dataset_id: &str,
+    ) -> Result<Vec<DatasetVersionRecord>, StoreError>;
+}
+
+/// Identity storage surface (principals/keys/audit/usage).
+#[async_trait::async_trait]
+pub trait AuthStore: Send + Sync {
+    /// Insert a principal row.
+    async fn create_principal(&self, rec: &PrincipalRecord) -> Result<(), StoreError>;
+    /// Fetch by id.
+    async fn get_principal(&self, id: &str) -> Result<Option<PrincipalRecord>, StoreError>;
+    /// Fetch by unique name.
+    async fn get_principal_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<PrincipalRecord>, StoreError>;
+    /// List non-revoked principals.
+    async fn list_principals(&self) -> Result<Vec<PrincipalRecord>, StoreError>;
+    /// Find by API-key lookup hash.
+    async fn find_principal_by_key_lookup(
+        &self,
+        lookup_hash: &str,
+    ) -> Result<Option<PrincipalRecord>, StoreError>;
+    /// Revoke a principal.
+    async fn revoke_principal(&self, id: &str, now: i64) -> Result<bool, StoreError>;
+    /// Append an audit row; returns its id.
+    async fn append_audit(
+        &self,
+        principal_id: &str,
+        action: &str,
+        target: &str,
+        decision: &str,
+        detail_json: &str,
+        now: i64,
+    ) -> Result<i64, StoreError>;
+    /// List audit rows newest-first.
+    async fn list_audit(&self, limit: usize) -> Result<Vec<AuditRecord>, StoreError>;
+    /// Add usage counters for (principal, day).
+    async fn increment_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        pages: i64,
+        requests: i64,
+    ) -> Result<(), StoreError>;
+    /// Usage counters for (principal, day).
+    async fn get_usage(&self, principal_id: &str, day: &str) -> Result<UsageRecord, StoreError>;
+}
+
+#[async_trait::async_trait]
+impl StateStore for SqliteStore {
+    async fn init_schema(&self) -> Result<(), StoreError> {
+        SqliteStore::init_schema(self).await
+    }
+    async fn enqueue_job(
+        &self,
+        job_id: &str,
+        op: &str,
+        spec: &str,
+        idempotency_key: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        SqliteStore::enqueue_job(self, job_id, op, spec, idempotency_key, now).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_job_for_principal(
+        &self,
+        job_id: &str,
+        op: &str,
+        spec: &str,
+        idempotency_key: Option<&str>,
+        submitted_by: Option<&str>,
+        dataset: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        SqliteStore::enqueue_job_for_principal(
+            self,
+            job_id,
+            op,
+            spec,
+            idempotency_key,
+            submitted_by,
+            dataset,
+            now,
+        )
+        .await
+    }
+    async fn get_job(&self, job_id: &str) -> Result<Option<JobRecord>, StoreError> {
+        SqliteStore::get_job(self, job_id).await
+    }
+    async fn list_jobs(
+        &self,
+        limit: usize,
+        state: Option<&str>,
+    ) -> Result<Vec<JobRecord>, StoreError> {
+        SqliteStore::list_jobs(self, limit, state).await
+    }
+    async fn cancel_job(&self, job_id: &str, now: i64) -> Result<bool, StoreError> {
+        SqliteStore::cancel_job(self, job_id, now).await
+    }
+    async fn claim_next_job(
+        &self,
+        owner: &str,
+        lease_ttl_secs: i64,
+        now: i64,
+    ) -> Result<Option<JobClaim>, StoreError> {
+        SqliteStore::claim_next_job(self, owner, lease_ttl_secs, now).await
+    }
+    async fn complete_job(
+        &self,
+        claim: &JobClaim,
+        owner: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        SqliteStore::complete_job(self, claim, owner, now).await
+    }
+    async fn fail_job(&self, claim: &JobClaim, owner: &str, now: i64) -> Result<bool, StoreError> {
+        SqliteStore::fail_job(self, claim, owner, now).await
+    }
+    async fn record_event(
+        &self,
+        job_id: &str,
+        kind: &str,
+        payload: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        SqliteStore::record_event(self, job_id, kind, payload, now).await
+    }
+    async fn create_schedule(
+        &self,
+        id: &str,
+        op: &str,
+        spec: &str,
+        every_seconds: i64,
+        next_due: i64,
+    ) -> Result<(), StoreError> {
+        SqliteStore::create_schedule(self, id, op, spec, every_seconds, next_due).await
+    }
+    async fn acquire_scheduler_lease(
+        &self,
+        owner: &str,
+        lease_ttl_secs: i64,
+        now: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        SqliteStore::acquire_scheduler_lease(self, owner, lease_ttl_secs, now).await
+    }
+    async fn fire_due_schedules(
+        &self,
+        owner: &str,
+        fencing_token: i64,
+        max_per_schedule: usize,
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        SqliteStore::fire_due_schedules(self, owner, fencing_token, max_per_schedule, now).await
+    }
+    async fn create_schedule_full(&self, rec: &ScheduleRecord) -> Result<(), StoreError> {
+        SqliteStore::create_schedule_full(self, rec).await
+    }
+    async fn get_schedule(&self, id: &str) -> Result<Option<ScheduleRecord>, StoreError> {
+        SqliteStore::get_schedule(self, id).await
+    }
+    async fn list_schedules(&self) -> Result<Vec<ScheduleRecord>, StoreError> {
+        SqliteStore::list_schedules(self).await
+    }
+    async fn list_due_schedules(&self, now: i64) -> Result<Vec<ScheduleRecord>, StoreError> {
+        SqliteStore::list_due_schedules(self, now).await
+    }
+    async fn update_schedule_next_due(&self, id: &str, next_due: i64) -> Result<bool, StoreError> {
+        SqliteStore::update_schedule_next_due(self, id, next_due).await
+    }
+    async fn delete_schedule(&self, id: &str) -> Result<bool, StoreError> {
+        SqliteStore::delete_schedule(self, id).await
+    }
+    async fn create_monitor(&self, rec: &MonitorRecord) -> Result<(), StoreError> {
+        SqliteStore::create_monitor(self, rec).await
+    }
+    async fn list_monitors(&self) -> Result<Vec<MonitorRecord>, StoreError> {
+        SqliteStore::list_monitors(self).await
+    }
+    async fn append_diff(&self, rec: &DiffRecord) -> Result<(), StoreError> {
+        SqliteStore::append_diff(self, rec).await
+    }
+    async fn list_diffs(
+        &self,
+        monitor_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DiffRecord>, StoreError> {
+        SqliteStore::list_diffs(self, monitor_id, limit).await
+    }
+    async fn create_webhook(&self, rec: &WebhookRecord) -> Result<(), StoreError> {
+        SqliteStore::create_webhook(self, rec).await
+    }
+    async fn list_webhooks(&self) -> Result<Vec<WebhookRecord>, StoreError> {
+        SqliteStore::list_webhooks(self).await
+    }
+    async fn delete_webhook(&self, id: &str) -> Result<bool, StoreError> {
+        SqliteStore::delete_webhook(self, id).await
+    }
+    async fn create_dataset(&self, id: &str, name: &str, now: i64) -> Result<String, StoreError> {
+        SqliteStore::create_dataset(self, id, name, now).await
+    }
+    async fn get_dataset_by_name(&self, name: &str) -> Result<Option<DatasetRecord>, StoreError> {
+        SqliteStore::get_dataset_by_name(self, name).await
+    }
+    async fn list_datasets(&self) -> Result<Vec<DatasetRecord>, StoreError> {
+        SqliteStore::list_datasets(self).await
+    }
+    async fn create_dataset_version(
+        &self,
+        rec: &DatasetVersionRecord,
+    ) -> Result<DatasetVersionRecord, StoreError> {
+        SqliteStore::create_dataset_version(self, rec).await
+    }
+    async fn list_dataset_versions(
+        &self,
+        dataset_id: &str,
+    ) -> Result<Vec<DatasetVersionRecord>, StoreError> {
+        SqliteStore::list_dataset_versions(self, dataset_id).await
+    }
+}
+
+#[async_trait::async_trait]
+impl AuthStore for SqliteStore {
+    async fn create_principal(&self, rec: &PrincipalRecord) -> Result<(), StoreError> {
+        SqliteStore::create_principal(self, rec).await
+    }
+    async fn get_principal(&self, id: &str) -> Result<Option<PrincipalRecord>, StoreError> {
+        SqliteStore::get_principal(self, id).await
+    }
+    async fn get_principal_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<PrincipalRecord>, StoreError> {
+        SqliteStore::get_principal_by_name(self, name).await
+    }
+    async fn list_principals(&self) -> Result<Vec<PrincipalRecord>, StoreError> {
+        SqliteStore::list_principals(self).await
+    }
+    async fn find_principal_by_key_lookup(
+        &self,
+        lookup_hash: &str,
+    ) -> Result<Option<PrincipalRecord>, StoreError> {
+        SqliteStore::find_principal_by_key_lookup(self, lookup_hash).await
+    }
+    async fn revoke_principal(&self, id: &str, now: i64) -> Result<bool, StoreError> {
+        SqliteStore::revoke_principal(self, id, now).await
+    }
+    async fn append_audit(
+        &self,
+        principal_id: &str,
+        action: &str,
+        target: &str,
+        decision: &str,
+        detail_json: &str,
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        SqliteStore::append_audit(
+            self,
+            principal_id,
+            action,
+            target,
+            decision,
+            detail_json,
+            now,
+        )
+        .await
+    }
+    async fn list_audit(&self, limit: usize) -> Result<Vec<AuditRecord>, StoreError> {
+        SqliteStore::list_audit(self, limit).await
+    }
+    async fn increment_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        pages: i64,
+        requests: i64,
+    ) -> Result<(), StoreError> {
+        SqliteStore::increment_usage(self, principal_id, day, pages, requests).await
+    }
+    async fn get_usage(&self, principal_id: &str, day: &str) -> Result<UsageRecord, StoreError> {
+        SqliteStore::get_usage(self, principal_id, day).await
+    }
 }

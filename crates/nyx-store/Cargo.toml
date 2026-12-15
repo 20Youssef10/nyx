@@ -12,6 +12,9 @@ description = "Nyx storage: SQLite default, Postgres/S3 backends, content-addres
 sqlx.workspace = true
 tokio.workspace = true
 sha2.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 sqlx.workspace = true
