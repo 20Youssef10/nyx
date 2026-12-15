@@ -250,7 +250,7 @@ async fn job_get(Path(id): Path<String>) -> Json<JobStatus> {
 )]
 async fn job_events(
     Path(id): Path<String>,
-) -> Sse<impl futures_core::Stream<Item = Result<Event, std::convert::Infallible>>> {
+) -> Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>> {
     let events = toy_job_events(&id).into_iter().map(|event| {
         let name = event.sse_name();
         let data = serde_json::to_string(&event).unwrap_or_default();
@@ -317,8 +317,7 @@ use axum::http::{HeaderMap, StatusCode};
 use nyx_auth::{require_scope, scopes, AuthError, PrincipalService};
 use nyx_fetch::{FetchOptions, PrivateHostGrant, RobotsOverride};
 use nyx_iface::{
-    ExtractRequest, ExtractResult, ExtractResultData, MapRequest, Principal,
-    Provenance as IfaceProvenance, ScrapeRequest,
+    ExtractRequest, ExtractResult, MapRequest, Principal, Provenance as IfaceProvenance,
 };
 use nyx_jobs::{host_of_url, JobError, JobService, WorkerConfig};
 use nyx_store::{now_unix, JobRecord, SqliteStore, StoreError};
@@ -1087,7 +1086,7 @@ async fn job_events_stream(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<EventsQuery>,
-) -> ApiResult<Sse<impl futures_core::Stream<Item = Result<Event, std::convert::Infallible>>>> {
+) -> ApiResult<Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>>> {
     authorize(&state, &headers, scopes::JOB)
         .await
         .map_err(|e| err("job.events", e))?;
@@ -1106,7 +1105,7 @@ async fn job_events_stream(
         after: i64,
         done: bool,
     }
-    let stream = futures_core::stream::unfold(
+    let stream = futures_util::stream::unfold(
         Tail {
             store: Arc::clone(&state.store),
             job_id: id,

@@ -14,10 +14,12 @@ nyx-store = { path = "../nyx-store" }
 nyx-jobs = { path = "../nyx-jobs" }
 nyx-auth = { path = "../nyx-auth" }
 nyx-fetch = { path = "../nyx-fetch" }
+nyx-extract = { path = "../nyx-extract" }
 axum.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 futures-core.workspace = true
+futures-util.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 utoipa.workspace = true

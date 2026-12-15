@@ -25,7 +25,7 @@ pub const CRATE_NAME: &str = "nyx-jobs";
 
 pub mod scrape;
 pub use scrape::{
-    execute_map, execute_scrape, execute_scrape_no_store, fetch_error_code, JobError,
+    execute_map, execute_scrape, execute_scrape_no_store, fetch_error_code, host_of_url, JobError,
     MapExecutionOptions, ScrapeExecutionOptions,
 };
 
