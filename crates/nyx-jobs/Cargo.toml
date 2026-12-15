@@ -9,6 +9,18 @@ publish.workspace = true
 description = "Nyx jobs: persistent queue, scheduler (serve-only leases), run lifecycle, webhooks (Phase 2)"
 
 [dependencies]
+nyx-store = { path = "../nyx-store" }
+nyx-iface = { path = "../nyx-iface" }
+nyx-auth = { path = "../nyx-auth" }
+nyx-crawl = { path = "../nyx-crawl" }
+nyx-fetch = { path = "../nyx-fetch" }
+serde_json.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+croner.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
 
 [lints]
 workspace = true

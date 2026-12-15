@@ -10,6 +10,7 @@ description = "Nyx crawl orchestration: frontier, politeness, canonicalization, 
 
 [dependencies]
 url.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 nyx-fetch = { path = "../nyx-fetch" }
 nyx-extract = { path = "../nyx-extract" }

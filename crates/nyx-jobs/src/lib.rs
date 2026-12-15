@@ -1,10 +1,593 @@
-//! `nyx-jobs` — queue, scheduler, run lifecycle (Phase 2).
+//! `nyx-jobs` — durable job lifecycle, executor, scheduler (Phase 2 Batch 1).
 //!
-//! Planned responsibilities (architecture §2): persistent job queue,
-//! cron scheduler (only `nyx serve` fires schedules — scheduler lease),
-//! retries, webhook dispatcher (HMAC, HTTPS-only via API), durable
-//! `job_events` log, atomic lease/fencing claims in every backend
-//! (Spike S1 model). Phase 0 ships only this skeleton.
+//! [`JobService`] submits jobs (scope + budget checked via `nyx-auth`,
+//! audited, idempotency-replayed by the store), `run_worker_once`
+//! claims and executes one job (`crawl` via `nyx-crawl`, `scrape.batch`
+//! / `extract.batch` via the shared batch page pipeline), and
+//! [`JobService::tick`] fires due schedules under the scheduler lease
+//! (only `serve` ticks in production — Spike S1 model). Unsupported ops
+//! fail the job with a recorded `configuration_required` error kind
+//! instead of panicking; Batch 3 lands `export` / `dataset.reprocess` /
+//! `monitor.run` executors.
+
+use std::str::FromStr;
+use std::sync::Arc;
+
+use nyx_auth::{require_scope, scopes, AuthError, PrincipalService};
+use nyx_crawl::driver::{run_batch, run_crawl, CrawlConfig};
+use nyx_fetch::FetchOptions;
+use nyx_iface::{JobState, JobStats, JobStatus, Principal};
+use nyx_store::{now_unix, JobRecord, ScheduleRecord, StateStore, Store, StoreError};
+use serde_json::Value;
 
 /// Crate name, for diagnostics wiring.
 pub const CRATE_NAME: &str = "nyx-jobs";
+
+/// Worker/scheduler configuration.
+#[derive(Debug, Clone)]
+pub struct WorkerConfig {
+    /// Job claim lease TTL (seconds).
+    pub lease_ttl_secs: i64,
+    /// Scheduler lease TTL (seconds) for `tick`.
+    pub scheduler_lease_ttl_secs: i64,
+    /// Concurrent crawl workers inside one job execution.
+    pub workers: usize,
+    /// Per-host politeness delay (seconds).
+    pub politeness_delay_secs: i64,
+    /// Fetch-layer options (SSRF grants etc.) passed to the driver.
+    pub fetch: FetchOptions,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        WorkerConfig {
+            lease_ttl_secs: 300,
+            scheduler_lease_ttl_secs: 60,
+            workers: 4,
+            politeness_delay_secs: 1,
+            fetch: FetchOptions::default(),
+        }
+    }
+}
+
+/// Outcome of one executed job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobOutcome {
+    /// Execution finished; job row completed under its fencing token.
+    Completed {
+        /// Pages completed by the driver.
+        pages_done: usize,
+        /// Pages terminally failed.
+        pages_failed: usize,
+        /// Dataset items appended.
+        dataset_items: usize,
+    },
+    /// Execution failed (unsupported op or driver error); error kind is
+    /// recorded on the job event + returned here.
+    Failed {
+        /// Machine-readable error kind (api-spec §8).
+        error_kind: String,
+    },
+    /// Completion was fencing-rejected (canceled or lease taken over).
+    StaleOrCanceled,
+}
+
+/// One executed job summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutedJob {
+    /// Job identifier.
+    pub job_id: String,
+    /// Operation id.
+    pub op: String,
+    /// Terminal-ish outcome.
+    pub outcome: JobOutcome,
+}
+
+/// Job service failures.
+#[derive(Debug)]
+pub enum JobsError {
+    /// Store failure.
+    Store(StoreError),
+    /// Auth failure (scope/budget/authn).
+    Auth(AuthError),
+    /// Crawl driver failure.
+    Crawl(nyx_crawl::driver::CrawlError),
+    /// Spec payload could not be interpreted for the op.
+    InvalidSpec(String),
+    /// Scheduler lease not held by this tick caller.
+    LeaseLost,
+}
+
+impl std::fmt::Display for JobsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JobsError::Store(e) => write!(f, "{e}"),
+            JobsError::Auth(e) => write!(f, "{e}"),
+            JobsError::Crawl(e) => write!(f, "{e}"),
+            JobsError::InvalidSpec(m) => write!(f, "invalid job spec: {m}"),
+            JobsError::LeaseLost => write!(f, "scheduler lease not held"),
+        }
+    }
+}
+
+impl std::error::Error for JobsError {}
+
+impl From<StoreError> for JobsError {
+    fn from(e: StoreError) -> Self {
+        JobsError::Store(e)
+    }
+}
+
+impl From<AuthError> for JobsError {
+    fn from(e: AuthError) -> Self {
+        JobsError::Auth(e)
+    }
+}
+
+impl From<nyx_crawl::driver::CrawlError> for JobsError {
+    fn from(e: nyx_crawl::driver::CrawlError) -> Self {
+        JobsError::Crawl(e)
+    }
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    rand::fill(&mut buf);
+    let mut out = String::with_capacity(bytes * 2);
+    for b in &buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn state_from_str(s: &str) -> JobState {
+    match s {
+        "running" => JobState::Running,
+        "paused" => JobState::Paused,
+        "completed" => JobState::Completed,
+        "failed" => JobState::Failed,
+        "canceled" => JobState::Canceled,
+        _ => JobState::Queued,
+    }
+}
+
+fn job_status(rec: &JobRecord) -> JobStatus {
+    JobStatus {
+        id: rec.id.clone(),
+        op: rec.op.clone(),
+        state: state_from_str(&rec.state),
+        spec: serde_json::from_str(&rec.spec).unwrap_or(Value::Null),
+        created_at: nyx_auth::rfc3339(rec.created_at),
+        stats: JobStats {
+            pages: rec.pages.max(0) as u64,
+            bytes: 0,
+            queued: rec.queued.max(0) as u64,
+            errors: rec.errors.max(0) as u64,
+        },
+    }
+}
+
+/// Job lifecycle + execution + scheduling over the SQLite store.
+pub struct JobService {
+    store: Arc<Store>,
+    auth: Arc<PrincipalService<Store>>,
+}
+
+impl JobService {
+    /// Build a service over a shared store + auth service.
+    pub fn new(store: Arc<Store>, auth: Arc<PrincipalService<Store>>) -> Self {
+        JobService { store, auth }
+    }
+
+    /// Submit a job. Checks the `job` base scope and the principal's
+    /// daily budget (estimated pages/requests from the spec), audits the
+    /// submission, and inserts under the idempotency key — a replay
+    /// returns the original job's status untouched.
+    pub async fn submit(
+        &self,
+        op: &str,
+        spec: Value,
+        idempotency_key: Option<&str>,
+        principal: &Principal,
+        dataset: Option<&str>,
+        now: i64,
+    ) -> Result<JobStatus, JobsError> {
+        require_scope(principal, scopes::JOB)?;
+        let pages_est: i64 = spec
+            .get("max_pages")
+            .and_then(Value::as_u64)
+            .map(|v| v as i64)
+            .unwrap_or(1);
+        self.auth.check_budget(principal, pages_est, 1, now).await?;
+        if let Some(name) = dataset {
+            self.store
+                .create_dataset(&format!("ds_{name}"), name, now)
+                .await?;
+        }
+        let job_id = format!("job_{}", random_hex(8));
+        let spec_text =
+            serde_json::to_string(&spec).map_err(|e| JobsError::InvalidSpec(e.to_string()))?;
+        let id = self
+            .store
+            .enqueue_job_for_principal(
+                &job_id,
+                op,
+                &spec_text,
+                idempotency_key,
+                Some(&principal.id),
+                dataset,
+                now,
+            )
+            .await?;
+        let replayed = id != job_id;
+        self.auth
+            .audit(
+                &principal.id,
+                "job.submit",
+                &id,
+                "allow",
+                &format!("{{\"op\":\"{op}\",\"replayed\":{replayed}}}"),
+                now,
+            )
+            .await?;
+        let rec = self
+            .store
+            .get_job(&id)
+            .await?
+            .ok_or_else(|| JobsError::InvalidSpec("job vanished after submit".into()))?;
+        Ok(job_status(&rec))
+    }
+
+    /// Fetch one job's status.
+    pub async fn get(&self, job_id: &str) -> Result<Option<JobStatus>, JobsError> {
+        Ok(self.store.get_job(job_id).await?.map(|r| job_status(&r)))
+    }
+
+    /// List jobs newest-first (bounded), optionally filtered by state name.
+    pub async fn list(
+        &self,
+        limit: usize,
+        state: Option<&str>,
+    ) -> Result<Vec<JobStatus>, JobsError> {
+        let rows = self.store.list_jobs(limit, state).await?;
+        Ok(rows.iter().map(job_status).collect())
+    }
+
+    /// Cancel a queued/running job (fencing-guarded transition).
+    pub async fn cancel(
+        &self,
+        job_id: &str,
+        principal: &Principal,
+        now: i64,
+    ) -> Result<bool, JobsError> {
+        require_scope(principal, scopes::JOB)?;
+        let canceled = self.store.cancel_job(job_id, now).await?;
+        self.auth
+            .audit(
+                &principal.id,
+                "job.cancel",
+                job_id,
+                "allow",
+                &format!("{{\"canceled\":{canceled}}}"),
+                now,
+            )
+            .await?;
+        Ok(canceled)
+    }
+
+    /// Claim and execute at most one job. `Ok(None)` when nothing is
+    /// claimable right now.
+    pub async fn run_worker_once(
+        &self,
+        owner: &str,
+        cfg: &WorkerConfig,
+        now: i64,
+    ) -> Result<Option<ExecutedJob>, JobsError> {
+        let claim = match self
+            .store
+            .claim_next_job(owner, cfg.lease_ttl_secs, now)
+            .await?
+        {
+            Some(c) => c,
+            None => return Ok(None),
+        };
+        let rec = match self.store.get_job(&claim.job_id).await? {
+            Some(r) => r,
+            None => {
+                let _ = self.store.fail_job(&claim, owner, now).await;
+                return Ok(Some(ExecutedJob {
+                    job_id: claim.job_id.clone(),
+                    op: String::new(),
+                    outcome: JobOutcome::Failed {
+                        error_kind: "internal".into(),
+                    },
+                }));
+            }
+        };
+        let op = rec.op.clone();
+        let spec: Value = serde_json::from_str(&rec.spec).unwrap_or(Value::Null);
+        let executed = self.execute(&rec, &spec, cfg, owner).await;
+        match executed {
+            Ok((pages_done, pages_failed, dataset_items)) => {
+                if let Some(pid) = rec.submitted_by.as_deref().filter(|p| !p.is_empty()) {
+                    let _ = self.auth.record_usage(pid, pages_done as i64, 1, now).await;
+                }
+                let outcome = if self.store.complete_job(&claim, owner, now).await? {
+                    JobOutcome::Completed {
+                        pages_done,
+                        pages_failed,
+                        dataset_items,
+                    }
+                } else {
+                    JobOutcome::StaleOrCanceled
+                };
+                Ok(Some(ExecutedJob {
+                    job_id: claim.job_id.clone(),
+                    op,
+                    outcome,
+                }))
+            }
+            Err(execution) => {
+                let error_kind = execution.error_kind.clone();
+                let _ = self
+                    .store
+                    .record_event(
+                        &claim.job_id,
+                        "failed",
+                        &format!(
+                            "{{\"error_kind\":\"{}\",\"op\":\"{}\",\"detail\":\"{}\"}}",
+                            escape(&error_kind),
+                            escape(&op),
+                            escape(&execution.detail)
+                        ),
+                        now,
+                    )
+                    .await;
+                let _ = self.store.fail_job(&claim, owner, now).await;
+                Ok(Some(ExecutedJob {
+                    job_id: claim.job_id.clone(),
+                    op,
+                    outcome: JobOutcome::Failed { error_kind },
+                }))
+            }
+        }
+    }
+
+    /// Dispatch one claimed job. Returns driver counters on success or a
+    /// recorded-failure description (never a panic on bad specs/ops).
+    async fn execute(
+        &self,
+        rec: &JobRecord,
+        spec: &Value,
+        cfg: &WorkerConfig,
+        owner: &str,
+    ) -> Result<(usize, usize, usize), ExecutionFailure> {
+        let dataset = rec.dataset.clone().or_else(|| {
+            spec.get("dataset")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+        match rec.op.as_str() {
+            "crawl" => {
+                let seeds: Vec<String> = str_array(spec, "seeds");
+                let mut ccfg = CrawlConfig {
+                    max_pages: spec.get("max_pages").and_then(Value::as_u64).unwrap_or(100)
+                        as usize,
+                    max_depth: spec.get("depth").and_then(Value::as_u64).unwrap_or(3) as usize,
+                    include: str_array(spec, "include"),
+                    exclude: str_array(spec, "exclude"),
+                    politeness_delay_secs: cfg.politeness_delay_secs,
+                    lease_ttl_secs: cfg.lease_ttl_secs,
+                    workers: cfg.workers,
+                    dataset: dataset.clone(),
+                    fetch: cfg.fetch.clone(),
+                    ..CrawlConfig::default()
+                };
+                if ccfg.max_pages == 0 {
+                    ccfg.max_pages = usize::MAX / 4;
+                }
+                let stats = run_crawl(&self.store, &rec.id, &seeds, &ccfg, owner)
+                    .await
+                    .map_err(|e| ExecutionFailure::driver(e))?;
+                Ok((stats.pages_done, stats.pages_failed, stats.dataset_items))
+            }
+            "scrape.batch" | "extract.batch" => {
+                let urls: Vec<String> = str_array(spec, "urls");
+                let mut ccfg = CrawlConfig {
+                    max_pages: urls.len().max(1),
+                    max_depth: 0,
+                    politeness_delay_secs: cfg.politeness_delay_secs,
+                    lease_ttl_secs: cfg.lease_ttl_secs,
+                    workers: cfg.workers,
+                    dataset: dataset.clone().or_else(|| Some(rec.id.clone())),
+                    fetch: cfg.fetch.clone(),
+                    ..CrawlConfig::default()
+                };
+                if rec.op == "extract.batch" {
+                    let schema = spec
+                        .get("schema")
+                        .cloned()
+                        .ok_or_else(|| ExecutionFailure {
+                            error_kind: "schema_invalid".into(),
+                            detail: "extract.batch requires spec.schema".into(),
+                        })?;
+                    ccfg.extract_schema = Some(schema);
+                    ccfg.extract_strategy = Some(
+                        spec.get("strategy")
+                            .and_then(Value::as_str)
+                            .unwrap_or("auto")
+                            .to_string(),
+                    );
+                }
+                let stats = run_batch(&self.store, &rec.id, &urls, &ccfg, owner)
+                    .await
+                    .map_err(|e| ExecutionFailure::driver(e))?;
+                Ok((stats.pages_done, stats.pages_failed, stats.dataset_items))
+            }
+            other => Err(ExecutionFailure {
+                error_kind: "configuration_required".into(),
+                detail: format!("op '{other}' is not executable yet (Batch 3)"),
+            }),
+        }
+    }
+
+    /// Fire due schedules once under the scheduler lease. Each due
+    /// schedule fires **exactly one** job per tick (missed instants are
+    /// skipped, a documented catch-up policy); the job carries the
+    /// deterministic idempotency key `schedule:{id}:{instant}` and the
+    /// next due is advanced (croner for cron rows, interval arithmetic
+    /// for legacy rows). Returns fired job ids.
+    pub async fn tick(
+        &self,
+        owner: &str,
+        cfg: &WorkerConfig,
+        now: i64,
+    ) -> Result<Vec<String>, JobsError> {
+        let _token = self
+            .store
+            .acquire_scheduler_lease(owner, cfg.scheduler_lease_ttl_secs, now)
+            .await?
+            .ok_or(JobsError::LeaseLost)?;
+        let due = self.store.list_due_schedules(now).await?;
+        let mut fired = Vec::new();
+        for sched in &due {
+            let instant = sched.next_due;
+            let job_id = format!("job_{}_{instant}", sched.id);
+            let key = format!("schedule:{}:{instant}", sched.id);
+            let id = self
+                .store
+                .enqueue_job_for_principal(
+                    &job_id,
+                    &sched.op,
+                    &sched.spec,
+                    Some(&key),
+                    Some("scheduler"),
+                    sched.dataset.as_deref(),
+                    now,
+                )
+                .await?;
+            let next = next_due_after(sched, now);
+            match next {
+                Some(next) => {
+                    self.store.update_schedule_next_due(&sched.id, next).await?;
+                }
+                None => {
+                    // Unparseable cron: audit loudly, leave the row due
+                    // (operator-visible) and continue with other schedules.
+                    let _ = self
+                        .auth
+                        .audit(
+                            "scheduler",
+                            "schedule.invalid_cron",
+                            &sched.id,
+                            "deny",
+                            &format!(
+                                "{{\"cron\":\"{}\"}}",
+                                escape(sched.cron_expr.as_deref().unwrap_or(""))
+                            ),
+                            now,
+                        )
+                        .await;
+                    continue;
+                }
+            }
+            let _ = self
+                .auth
+                .audit(
+                    "scheduler",
+                    "schedule.fire",
+                    &sched.id,
+                    "allow",
+                    &format!("{{\"job_id\":\"{id}\",\"instant\":{instant}}}"),
+                    now,
+                )
+                .await;
+            fired.push(id);
+        }
+        Ok(fired)
+    }
+
+    /// Worker loop: claim+execute until cancelled (`cancel` notified) or
+    /// `max_iterations` claims have run (`None` = unbounded; tests pass a
+    /// bound). Returns iterations performed.
+    pub async fn run_worker_loop(
+        &self,
+        owner: &str,
+        cfg: &WorkerConfig,
+        cancel: Arc<tokio::sync::Notify>,
+        max_iterations: Option<usize>,
+    ) -> Result<usize, JobsError> {
+        let mut iterations = 0usize;
+        loop {
+            if let Some(max) = max_iterations {
+                if iterations >= max {
+                    break;
+                }
+            }
+            // Non-blocking cancel check (a stored permit resolves once).
+            if tokio::time::timeout(std::time::Duration::ZERO, cancel.notified())
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            let now = now_unix();
+            let executed = self.run_worker_once(owner, cfg, now).await?;
+            iterations += 1;
+            if executed.is_none() {
+                tokio::select! {
+                    _ = cancel.notified() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                }
+            }
+        }
+        Ok(iterations)
+    }
+}
+
+struct ExecutionFailure {
+    error_kind: String,
+    detail: String,
+}
+
+impl ExecutionFailure {
+    fn driver(e: nyx_crawl::driver::CrawlError) -> Self {
+        ExecutionFailure {
+            error_kind: "internal".into(),
+            detail: e.to_string(),
+        }
+    }
+}
+
+fn escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn str_array(spec: &Value, key: &str) -> Vec<String> {
+    spec.get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Next due instant strictly after `now` for one schedule row.
+fn next_due_after(sched: &ScheduleRecord, now: i64) -> Option<i64> {
+    if let Some(expr) = sched.cron_expr.as_deref() {
+        let cron = croner::Cron::from_str(expr).ok()?;
+        let start = chrono::DateTime::from_timestamp(now, 0)?;
+        let next = cron.find_next_occurrence(&start, false).ok()?;
+        return next.timestamp().into();
+    }
+    if let Some(every) = sched.every_seconds.filter(|e| *e > 0) {
+        let mut next = sched.next_due + every;
+        while next <= now {
+            next += every;
+        }
+        return Some(next);
+    }
+    Some(now + 3600)
+}

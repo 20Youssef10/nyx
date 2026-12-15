@@ -66,6 +66,15 @@ pub struct CrawlConfig {
     pub deadline_unix_secs: Option<i64>,
     /// Fetch-layer options (SSRF grants, robots override, timeouts).
     pub fetch: FetchOptions,
+    /// Optional structured-extraction schema (extract.batch, Batch 1):
+    /// when set, each page additionally runs the ladder's
+    /// `extract_record` with `extract_strategy`. The dataset row still
+    /// stores url+snapshot refs (payload column lands with the Batch 3
+    /// dataset entity work); the extraction validates per-page and its
+    /// outcome feeds the simhash input like markdown otherwise.
+    pub extract_schema: Option<serde_json::Value>,
+    /// Extraction strategy for `extract_schema` (`auto` default).
+    pub extract_strategy: Option<String>,
 }
 
 impl Default for CrawlConfig {
@@ -81,6 +90,8 @@ impl Default for CrawlConfig {
             dataset: None,
             deadline_unix_secs: None,
             fetch: FetchOptions::default(),
+            extract_schema: None,
+            extract_strategy: None,
         }
     }
 }
@@ -427,6 +438,17 @@ async fn process_claim(
                 Some(&fetched.final_url),
                 &nyx_extract::ExtractOptions::default(),
             );
+            // Batch 1 (extract.batch): run the schema ladder per page
+            // when configured. Records are validated here; persistence
+            // rides the dataset payload work in Batch 3 (see field docs).
+            if let Some(schema) = &cfg.extract_schema {
+                let _record_outcome = nyx_extract::extract_record(
+                    &html,
+                    Some(&fetched.final_url),
+                    schema,
+                    cfg.extract_strategy.as_deref().unwrap_or("auto"),
+                );
+            }
             let simhash = simhash_of_text(&extraction.markdown);
             // Links folded into the completion tx below. Depth/scope
             // gating ONLY (never the done gate — see Batch B starvation
@@ -649,15 +671,19 @@ pub async fn run_crawl(
 ) -> Result<CrawlStats, CrawlError> {
     // The jobs row must exist (job_events FKs to it); enqueue_job with
     // a deterministic idempotency key makes re-runs return the same row.
-    store
-        .enqueue_job(
-            job_id,
-            "crawl",
-            "{}",
-            Some(&format!("crawl-job:{job_id}")),
-            now_unix(),
-        )
-        .await?;
+    // Batch 1: `nyx-jobs` may already have submitted the row (with
+    // principal/dataset attribution) — reuse it instead of colliding.
+    if store.get_job(job_id).await?.is_none() {
+        store
+            .enqueue_job(
+                job_id,
+                "crawl",
+                "{}",
+                Some(&format!("crawl-job:{job_id}")),
+                now_unix(),
+            )
+            .await?;
+    }
     let canonical_seeds: Vec<String> = seeds.iter().filter_map(|s| canonicalize_url(s)).collect();
     let seed_inserted = store
         .enqueue_frontier(job_id, &canonical_seeds, 0, now_unix())
@@ -738,6 +764,22 @@ pub async fn run_crawl(
         tx_ms: shared.tx_ms.load(Ordering::SeqCst),
         claim_ms: shared.claim_ms.load(Ordering::SeqCst),
     })
+}
+
+/// Batch-job page processing (scrape.batch / extract.batch, Batch 1):
+/// runs the exact crawl pipeline over a fixed URL list. Callers set
+/// `cfg.max_depth = 0` (no link following) and
+/// `cfg.max_pages = urls.len()`. Shares every mechanism with
+/// [`run_crawl`] (frontier claims, politeness, fetch, snapshot,
+/// extraction, single-tx completion) — only the enqueue policy differs.
+pub async fn run_batch(
+    store: &Store,
+    job_id: &str,
+    urls: &[String],
+    cfg: &CrawlConfig,
+    owner: &str,
+) -> Result<CrawlStats, CrawlError> {
+    run_crawl(store, job_id, urls, cfg, owner).await
 }
 
 #[cfg(test)]

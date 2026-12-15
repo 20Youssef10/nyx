@@ -34,7 +34,11 @@ ALLOWED: dict[str, set[str]] = {
     "nyx-extract": {"nyx-plugin-api"},
     "nyx-plugin-api": {"nyx-iface"},
     "nyx-crawl": {"nyx-fetch", "nyx-render", "nyx-extract", "nyx-store"},
-    "nyx-jobs": {"nyx-store", "nyx-iface"},
+    # Batch 1: nyx-jobs is a platform service cooperating with nyx-auth
+    # (budget/audit at submit) and nyx-crawl (execution) + nyx-fetch
+    # (worker fetch options) — same-layer platform edges, documented in
+    # PHASE2 WS1/WS2 (jobs <-> auth composition owned by JobService).
+    "nyx-jobs": {"nyx-store", "nyx-iface", "nyx-auth", "nyx-crawl", "nyx-fetch"},
     "nyx-auth": {"nyx-store", "nyx-iface"},
     "nyx-monitors": {"nyx-store", "nyx-extract", "nyx-jobs", "nyx-iface"},
     "nyx-server": {"nyx-iface"},
