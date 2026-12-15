@@ -460,6 +460,30 @@ async fn resources_and_recall_over_fixture_corpus() {
         .await;
     assert!(missing.is_err(), "unknown snapshot must error");
 
+    // Seed a dataset item pointing at the scraped snapshot (sync
+    // scrapes persist snapshots without dataset items).
+    services
+        .store
+        .enqueue_job("job_recall_seed", "crawl", "{}", None, T0)
+        .await
+        .unwrap();
+    services
+        .store
+        .create_dataset("ds_recall", "recall-ds", T0)
+        .await
+        .unwrap();
+    services
+        .store
+        .append_dataset_item_with_payload(
+            "job_recall_seed",
+            "recall-ds",
+            &format!("{base}/a"),
+            &snapshot_id,
+            None,
+            T0,
+        )
+        .await
+        .unwrap();
     let recall = call_tool(
         &client,
         "recall",
