@@ -2086,50 +2086,110 @@ impl NyxMcp {
         };
         let limit = req.limit.clamp(1, 100) as usize;
         let store = &self.services.store;
-        // Corpus = operator-local snapshots (sync scrapes persist
-        // snapshots without dataset items; older item payloads ride
-        // along via their snapshot blobs too). Cap scanned snapshots.
-        let snapshots = store.list_recent_snapshots(1000).await?;
-        let mut scored: Vec<(f64, String, RecallHit)> = Vec::new();
-        for snap in &snapshots {
+        // Corpus (v0): dataset items (url + payload + snapshot blob),
+        // then snapshots not covered by items (url via pages join,
+        // falling back to the snapshot id). Dedup by snapshot id
+        // keeping the higher score. Scanned caps keep this bounded.
+        let mut by_snapshot: std::collections::HashMap<String, (f64, RecallHit)> =
+            std::collections::HashMap::new();
+        let datasets = store.list_datasets().await?;
+        let mut scanned = 0usize;
+        for ds in &datasets {
+            if scanned > 2000 {
+                break;
+            }
+            let mut after: Option<(i64, i64, String)> = None;
+            loop {
+                let page = store
+                    .list_dataset_items_page(&ds.name, after.clone(), 200)
+                    .await?;
+                if page.is_empty() {
+                    break;
+                }
+                for item in &page {
+                    scanned += 1;
+                    if scanned > 2000 {
+                        break;
+                    }
+                    let blob_text = store
+                        .get_snapshot_body(&item.snapshot_id)
+                        .await?
+                        .map(|b| {
+                            let t = String::from_utf8_lossy(&b).into_owned();
+                            t.chars().take(32_768).collect::<String>()
+                        })
+                        .unwrap_or_default();
+                    let haystack = format!(
+                        "{} {} {}",
+                        item.url_key,
+                        item.payload.as_deref().unwrap_or(""),
+                        blob_text
+                    )
+                    .to_lowercase();
+                    let (matched, occurrences) = token_stats(&haystack, &tokens);
+                    if matched == 0 {
+                        continue;
+                    }
+                    let score = matched as f64 / tokens.len() as f64 + occurrences as f64 * 0.001;
+                    let snippet =
+                        make_snippet(&haystack, &tokens).unwrap_or_else(|| item.url_key.clone());
+                    let hit = RecallHit {
+                        snapshot_id: item.snapshot_id.clone(),
+                        url: item.url_key.clone(),
+                        score,
+                        snippet,
+                    };
+                    match by_snapshot.get(&item.snapshot_id) {
+                        Some((existing, _)) if *existing >= score => {}
+                        _ => {
+                            by_snapshot.insert(item.snapshot_id.clone(), (score, hit));
+                        }
+                    }
+                }
+                let last = page.last().expect("non-empty page");
+                after = Some((last.created_at, last.seq, last.url_key.clone()));
+            }
+        }
+        for snap in store.list_recent_snapshots(1000).await? {
+            if by_snapshot.contains_key(&snap.snapshot_id) {
+                continue;
+            }
             let blob_text = store
                 .get_snapshot_body(&snap.snapshot_id)
                 .await?
                 .map(|b| {
-                    let text = String::from_utf8_lossy(&b).into_owned();
-                    text.chars().take(32_768).collect::<String>()
+                    let t = String::from_utf8_lossy(&b).into_owned();
+                    t.chars().take(32_768).collect::<String>()
                 })
                 .unwrap_or_default();
             let url = store
                 .page_url_by_snapshot(&snap.snapshot_id)
                 .await?
-                .unwrap_or_default();
+                .unwrap_or_else(|| snap.snapshot_id.clone());
             let haystack = format!("{url} {blob_text}").to_lowercase();
-            let mut matched = 0usize;
-            let mut occurrences = 0usize;
-            for tok in &tokens {
-                let hits = haystack.matches(tok.as_str()).count();
-                if hits > 0 {
-                    matched += 1;
-                    occurrences += hits.min(20);
-                }
-            }
+            let (matched, occurrences) = token_stats(&haystack, &tokens);
             if matched == 0 {
                 continue;
             }
             let score = matched as f64 / tokens.len() as f64 + occurrences as f64 * 0.001;
             let snippet = make_snippet(&haystack, &tokens).unwrap_or_else(|| url.clone());
-            scored.push((
-                score,
-                url.clone(),
-                RecallHit {
-                    snapshot_id: snap.snapshot_id.clone(),
-                    url,
+            by_snapshot.insert(
+                snap.snapshot_id.clone(),
+                (
                     score,
-                    snippet,
-                },
-            ));
+                    RecallHit {
+                        snapshot_id: snap.snapshot_id.clone(),
+                        url,
+                        score,
+                        snippet,
+                    },
+                ),
+            );
         }
+        let mut scored: Vec<(f64, String, RecallHit)> = by_snapshot
+            .into_iter()
+            .map(|(_, (score, hit))| (score, hit.url.clone(), hit))
+            .collect();
         scored.sort_by(|a, b| {
             b.0.partial_cmp(&a.0)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -2150,6 +2210,19 @@ impl NyxMcp {
         };
         Ok(RecallResult { hits, next_cursor })
     }
+}
+
+fn token_stats(haystack_lower: &str, tokens: &[String]) -> (usize, usize) {
+    let mut matched = 0usize;
+    let mut occurrences = 0usize;
+    for tok in tokens {
+        let hits = haystack_lower.matches(tok.as_str()).count();
+        if hits > 0 {
+            matched += 1;
+            occurrences += hits.min(20);
+        }
+    }
+    (matched, occurrences)
 }
 
 fn make_snippet(haystack_lower: &str, tokens: &[String]) -> Option<String> {
