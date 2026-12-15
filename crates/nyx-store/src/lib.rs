@@ -28,9 +28,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod blob;
+pub mod config;
 pub mod pg;
 
 pub use blob::{AnyBlobStore, BlobStore, LocalBlobStore, S3BlobStore, S3Config};
+pub use config::{
+    blob_backend_kind_from_value, connect_backend, database_kind_for_url, sqlite_path_from_url,
+    BackendConfig, BlobBackendKind, DatabaseKind,
+};
 pub use pg::PgStore;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -912,6 +917,29 @@ impl SqliteStore {
         busy_timeout_ms: u64,
         max_retries: u32,
     ) -> Result<Self, StoreError> {
+        // Blob store lives beside the database file: <db_dir>/blobs/…
+        let blobs_dir = path
+            .parent()
+            .map(|p| p.join("blobs"))
+            .unwrap_or_else(|| PathBuf::from("blobs"));
+        Self::connect_with_blobs(
+            path,
+            busy_timeout_ms,
+            max_retries,
+            LocalBlobStore::new(blobs_dir),
+        )
+        .await
+    }
+
+    /// Open with an explicit paired local blob store (Batch 5
+    /// `connect_backend` pairing; used when `NYX_BLOB_DIR` overrides
+    /// the default beside-the-database root).
+    pub async fn connect_with_blobs(
+        path: &Path,
+        busy_timeout_ms: u64,
+        max_retries: u32,
+        blobs: LocalBlobStore,
+    ) -> Result<Self, StoreError> {
         // WAL + synchronous=NORMAL (Batch C2-fix): commits remain atomic
         // and process-crash/kill-9 safe (WAL recovery replays committed
         // frames); NORMAL only widens the durability window to OS
@@ -932,16 +960,11 @@ impl SqliteStore {
             .max_connections(4)
             .connect_with(opts)
             .await?;
-        // Blob store lives beside the database file: <db_dir>/blobs/…
-        let blobs_dir = path
-            .parent()
-            .map(|p| p.join("blobs"))
-            .unwrap_or_else(|| PathBuf::from("blobs"));
         Ok(SqliteStore {
             pool,
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
             max_retries,
-            blobs: LocalBlobStore::new(blobs_dir),
+            blobs,
         })
     }
 

@@ -234,6 +234,19 @@ impl S3BlobStore {
     pub fn client(&self) -> &Arc<object_store::aws::AmazonS3> {
         &self.client
     }
+
+    /// Bucket reachability probe for `doctor`: a head on a
+    /// never-written probe key. `Ok` or `NotFound` both prove the
+    /// bucket answered; anything else is a connectivity/config error.
+    pub async fn ping(&self) -> Result<(), StoreError> {
+        use object_store::ObjectStoreExt as _;
+        let probe = object_store::path::Path::from("blobs/__nyx_doctor_probe__");
+        match self.client.head(&probe).await {
+            Ok(_) => Ok(()),
+            Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(StoreError::Blob(format!("s3 ping: {e}"))),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -306,6 +319,22 @@ impl BlobStore for AnyBlobStore {
         match self {
             AnyBlobStore::Local(b) => b.exists(snapshot_id).await,
             AnyBlobStore::S3(b) => b.exists(snapshot_id).await,
+        }
+    }
+}
+
+impl AnyBlobStore {
+    /// Reachability probe for `doctor` (local: ensure root exists;
+    /// s3: bucket head probe).
+    pub async fn ping(&self) -> Result<(), StoreError> {
+        match self {
+            AnyBlobStore::Local(b) => {
+                tokio::fs::create_dir_all(b.root())
+                    .await
+                    .map_err(StoreError::Io)?;
+                Ok(())
+            }
+            AnyBlobStore::S3(b) => b.ping().await,
         }
     }
 }
