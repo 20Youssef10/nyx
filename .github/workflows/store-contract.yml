@@ -17,8 +17,10 @@ name: Store contract (Postgres + S3)
 # those companions (fetched 15 Dec 2026) and re-verified with
 # `sha256sum -c` after download. The current (2026-09) server binary
 # is licence-gated — it denies all S3 operations without a paid
-# licence (observed in run 49628997022) — so the pin is the last
-# pre-AIStor community release, RELEASE.2025-08-29T21-27-49Z.
+# licence (observed in run 49628997022; the 2025-08-29 build aborts
+# at startup with the same check, run 49629405461) — so the pins are
+# the last pre-licence-gating community builds (server 2024-12-31,
+# mc 2025-01-29, era-matched).
 #
 # Bucket creation note: object_store 0.14.2's AmazonS3 exposes no
 # create-bucket API (docs.rs verified 15 Dec 2026), so the bucket is
@@ -34,10 +36,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  MINIO_VERSION: RELEASE.2025-08-29T21-27-49Z
-  MINIO_SHA256: 0221893004b0e50fb12e9d13fa469e6f38c88c0a0779e09e9bb4967d9f55ae06
-  MC_VERSION: RELEASE.2026-09-19T15-24-59Z
-  MC_SHA256: 83938eded435e7c28c397ece1dc590b2a79626dd9354aae2107060fec559ae2b
+  MINIO_VERSION: RELEASE.2024-12-31T04-11-53Z
+  MINIO_SHA256: ffebae5212dd373d2f4931ba23f5a07a19369d02cbf6d1559c4baca870b05322
+  MC_VERSION: RELEASE.2025-01-29T20-10-44Z
+  MC_SHA256: adfec441ab5202eb4b002a80f5a00ac1c71ece1628bdeec4a62b6bd9831a257c
 
 jobs:
   contract:
@@ -99,7 +101,7 @@ jobs:
         run: |
           bindir="$RUNNER_TEMP/miniobin"
           curl -fsSL --retry 3 -o "$bindir/mc" \
-            "https://dl.min.io/products/mc/release/linux-amd64/mc.${MC_VERSION}"
+            "https://dl.min.io/products/mc/release/linux-amd64/archive/mc.${MC_VERSION}"
           echo "${MC_SHA256}  $bindir/mc" | sha256sum -c -
           chmod +x "$bindir/mc"
           "$bindir/mc" --version
