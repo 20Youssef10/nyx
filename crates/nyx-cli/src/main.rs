@@ -10,7 +10,6 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use nyx_fetch::{PrivateHostGrant, RobotsOverride};
 use nyx_iface::{OutputFormat, RenderMode};
-use serde::Serialize;
 use serde_json::Value;
 use std::io::IsTerminal as _;
 
@@ -280,7 +279,7 @@ enum Command {
     /// Principal keys: auth key create|list|revoke (owner-local).
     Auth {
         #[command(subcommand)]
-        key: AuthKeyCommand,
+        auth: AuthCommand,
     },
     /// Store maintenance: gc [--dry-run] | purge --url-set <file>.
     Store {
@@ -461,6 +460,15 @@ enum ScheduleCommand {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthCommand {
+    /// Key management subgroup (`auth key …`).
+    Key {
+        #[command(subcommand)]
+        key: AuthKeyCommand,
     },
 }
 
@@ -1864,7 +1872,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Some(Command::Auth { key }) => {
+        Some(Command::Auth {
+            auth: AuthCommand::Key { key },
+        }) => {
             let db_path = nyx_cli::default_db_path();
             match key {
                 AuthKeyCommand::Create {
