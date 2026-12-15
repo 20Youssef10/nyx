@@ -28,5 +28,13 @@ serde.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+# Cross-surface test (Phase 2 Batch 9): REST oneshot via axum router,
+# MCP duplex client, snapshot hashing.
+axum.workspace = true
+tower = { version = "0.5", features = ["util"] }
+sha2.workspace = true
+rmcp = { workspace = true, features = ["client", "transport-async-rw"] }
+
 [lints]
 workspace = true
