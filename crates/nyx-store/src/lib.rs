@@ -2467,9 +2467,9 @@ impl SqliteStore {
             let decision = decision.clone();
             let detail_json = detail_json.clone();
             async move {
-                sqlx::query(
+                let row = sqlx::query(
                     "INSERT INTO audit_log(principal_id, action, target, decision, detail_json, created_at) \
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
                 )
                 .bind(&principal_id)
                 .bind(&action)
@@ -2477,12 +2477,11 @@ impl SqliteStore {
                 .bind(&decision)
                 .bind(&detail_json)
                 .bind(now)
-                .execute(&pool)
+                .fetch_one(&pool)
                 .await?;
-                let row: i64 = sqlx::query_scalar("SELECT last_insert_rowid()")
-                    .fetch_one(&pool)
-                    .await?;
-                Ok::<i64, sqlx::Error>(row)
+                // RETURNING (not last_insert_rowid()): the pool may run
+                // the scalar on a different connection than the insert.
+                Ok::<i64, sqlx::Error>(row.get("id"))
             }
         })
         .await
