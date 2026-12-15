@@ -295,36 +295,42 @@ async fn render_scrape(
         )
     })?;
     let state_dir = render_state_dir();
-    let (audit_sink, audit) =
+    // Audit sink: file-backed preferred. On open failure we degrade
+    // to a bounded in-memory ring whose handle is RETAINED for the
+    // whole scrape (dropped counter truthful via stats) and the
+    // degradation is surfaced on stderr + in render_reason — never
+    // a silently discarding sink (Gate B closeout F-B3).
+    let (audit_keepalive_file, audit_keepalive_log, audit, audit_dropped_counter, audit_degraded) =
         match nyx_render::file_audit_sink(state_dir.join("render-audit.jsonl")) {
-            Ok(pair) => (Some(pair.0), pair.1),
-            Err(_) => {
-                let (_log, audit) = nyx_render::bounded_recording_audit(1024);
-                (None, audit)
+            Ok((sink, audit)) => {
+                let counter = sink.dropped_counter();
+                (Some(sink), None, audit, Some(counter), false)
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: render audit file unavailable ({e}); using bounded in-memory audit sink (degraded)"
+                );
+                let (log, audit) = nyx_render::bounded_recording_audit(1024);
+                let counter = log.lock().unwrap().dropped_counter();
+                (None, Some(log), audit, Some(counter), true)
             }
         };
+    let _keepalive = (audit_keepalive_file, audit_keepalive_log);
     let effective_timeout_ms = config_timeout_ms()
         .unwrap_or(timeout_ms)
         .clamp(1, MAX_SCRAPE_TIMEOUT_MS);
-    let mut grants = Vec::new();
-    for grant in &private_grants {
-        for host in &grant.hosts {
-            for scheme in ["http", "https"] {
-                grants.push(nyx_render::RenderGrant {
-                    scheme: scheme.to_string(),
-                    host: host.clone(),
-                    port: None,
-                    reason: grant.reason.clone(),
-                });
-            }
-        }
-    }
+    // Render grants narrow the fetch-path host grants to the exact
+    // (scheme, host, port) tuple of this scrape target (Gate B
+    // closeout): a granted host that is not the target host gets no
+    // render grant (its subresources are proxy-denied); the fetch
+    // path keeps the broader host-grant semantics unchanged.
+    let grants = render_grants_for_target(&private_grants, url);
     let policy = nyx_render::RenderPolicy {
         grants,
         robots_override,
         navigation_timeout: Duration::from_millis(u64::from(effective_timeout_ms)),
         max_pages: 1,
-        audit_dropped_counter: audit_sink.as_ref().map(|sink| sink.dropped_counter()),
+        audit_dropped_counter: audit_dropped_counter.clone(),
         ..nyx_render::RenderPolicy::default()
     };
     let cfg = nyx_render::LaunchConfig {
@@ -335,9 +341,28 @@ async fn render_scrape(
     };
     let mut runtime = nyx_render::ChromiumCdpRuntime::launch_config(cfg, audit).await?;
     runtime.navigate(url).await?;
-    let html = runtime.wait_for_settled_content().await?;
+    // Settle draws from the same overall navigation budget (remaining
+    // time to the navigate deadline), not a fresh independent window.
+    let settle_budget = runtime
+        .navigation_deadline()
+        .map(|d| d.saturating_duration_since(std::time::Instant::now()))
+        .unwrap_or(Duration::from_millis(nyx_render::SETTLE_TIMEOUT_MS));
+    let html = runtime
+        .wait_for_settled_content_within(settle_budget)
+        .await?;
     let final_url = runtime.page_url().await.unwrap_or_else(|| url.to_string());
     let stats = runtime.stats();
+    // Explicit synchronous cleanup before exit (Gate B closeout):
+    // close the browser, then remove the ephemeral profile dir now —
+    // not Drop-dependent (Drop remains the documented backstop).
+    let ephemeral_profile = runtime.is_ephemeral_profile();
+    let profile_dir = runtime.profile_dir().map(Path::to_path_buf);
+    runtime.close().await?;
+    if ephemeral_profile {
+        if let Some(dir) = &profile_dir {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
+    }
     let extract_opts = nyx_extract::ExtractOptions {
         only_main_content,
         ..nyx_extract::ExtractOptions::default()
@@ -351,8 +376,8 @@ async fn render_scrape(
         .count() as u64;
     let total = extraction.links.len() as u64;
     let markdown_chars = extraction.markdown.chars().count() as u64;
-    let reason = if audit_sink.is_none() {
-        format!("{render_reason}; audit file unavailable, bounded in-memory audit used")
+    let reason = if audit_degraded {
+        format!("{render_reason}; audit degraded: in-memory bounded sink, file unavailable")
     } else {
         render_reason
     };
@@ -390,6 +415,83 @@ async fn render_scrape(
             token_estimate: markdown_chars / 4,
         },
     })
+}
+
+/// Normalise a host for grant comparison (lowercase, strip IPv6
+/// brackets and a trailing dot).
+fn normalise_grant_host(host: &str) -> String {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let lowered = trimmed.to_lowercase();
+    lowered.strip_suffix('.').unwrap_or(&lowered).to_string()
+}
+
+/// Parse `(scheme, host, effective_port)` from an absolute URL without
+/// a URL-crate dependency in this layer (authority parsing only).
+fn target_scheme_host_port(url: &str) -> Option<(String, String, u16)> {
+    let (scheme_raw, rest) = url.trim().split_once("://")?;
+    let scheme = scheme_raw.to_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .rsplit('@')
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() {
+        return None;
+    }
+    let default_port: u16 = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let (host, tail) = stripped.split_once(']')?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        (host.to_string(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => match p.parse::<u16>() {
+                Ok(port) => (h.to_string(), port),
+                Err(_) => (authority.to_string(), default_port),
+            },
+            None => (authority.to_string(), default_port),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, port))
+}
+
+/// Narrow fetch-path host grants to exact render tuples for the
+/// scrape target: only a granted host equal to the target host
+/// (normalised) yields a grant, pinned to the target's scheme and
+/// effective port. Other granted hosts deliberately get none.
+pub fn render_grants_for_target(
+    private_grants: &[PrivateHostGrant],
+    target_url: &str,
+) -> Vec<nyx_render::RenderGrant> {
+    let Some((scheme, target_host, target_port)) = target_scheme_host_port(target_url) else {
+        return Vec::new();
+    };
+    let target_norm = normalise_grant_host(&target_host);
+    let mut out = Vec::new();
+    for grant in private_grants {
+        for host in &grant.hosts {
+            if normalise_grant_host(host) == target_norm {
+                out.push(nyx_render::RenderGrant {
+                    scheme: scheme.clone(),
+                    host: host.clone(),
+                    port: Some(target_port),
+                    reason: grant.reason.clone(),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Browser discovery for render scrapes (doctor-consistent):
@@ -1072,5 +1174,49 @@ mod tests {
             links.iter().any(|l| l.ends_with("/next")),
             "links: {links:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod render_grant_narrowing_tests {
+    use super::*;
+
+    fn grant(host: &str) -> PrivateHostGrant {
+        PrivateHostGrant {
+            hosts: vec![host.to_string()],
+            reason: "loopback test".to_string(),
+        }
+    }
+
+    #[test]
+    fn render_grants_narrow_to_exact_target_tuple() {
+        let grants = vec![grant("127.0.0.1"), grant("10.0.0.5")];
+        let out = render_grants_for_target(&grants, "http://127.0.0.1:8080/page");
+        assert_eq!(
+            out.len(),
+            1,
+            "non-target granted host must not widen into render grants"
+        );
+        assert_eq!(out[0].scheme, "http");
+        assert_eq!(out[0].host, "127.0.0.1");
+        assert_eq!(out[0].port, Some(8080));
+        assert_eq!(out[0].reason, "loopback test");
+    }
+
+    #[test]
+    fn render_grants_default_ports_and_normalisation() {
+        let one = render_grants_for_target(&[grant("example.com.")], "https://Example.COM/docs");
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].scheme, "https");
+        assert_eq!(one[0].port, Some(443));
+
+        let v6 = render_grants_for_target(&[grant("::1")], "http://[::1]:9000/x");
+        assert_eq!(v6.len(), 1);
+        assert_eq!(v6[0].port, Some(9000));
+
+        let none = render_grants_for_target(&[grant("10.0.0.5")], "http://127.0.0.1:8080/");
+        assert!(none.is_empty());
+        let bad = render_grants_for_target(&[grant("127.0.0.1")], "file:///etc/passwd");
+        assert!(bad.is_empty(), "non-http(s) targets mint no render grants");
     }
 }

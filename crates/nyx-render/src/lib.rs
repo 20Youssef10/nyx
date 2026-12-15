@@ -176,8 +176,21 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// classified here; non-TCP egress is outside this verdict's scope).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyDecision {
-    /// Request may proceed (to a pinned resolved IP).
-    Allow,
+    /// Request may proceed (to a pinned resolved IP). Carries the
+    /// classified authority and grant attribution (`grant` is the
+    /// matched grant's recorded reason, or `"public"` when no grant
+    /// was needed) so audit lines reconstruct what was allowed and
+    /// under which authority (Gate B closeout F-B4).
+    Allow {
+        /// Classified scheme (`http`/`https`; CONNECT counts https).
+        scheme: String,
+        /// Classified host (as resolved/classified).
+        host: String,
+        /// Classified port.
+        port: u16,
+        /// Matched grant reason, or `"public"`.
+        grant: String,
+    },
     /// Request was failed closed; carries the deny reason.
     Deny(String),
     /// Audit-only event (never a proxy verdict): Chromium sandbox was
@@ -230,7 +243,7 @@ pub fn discarding_audit() -> PolicyAudit {
 #[derive(Debug, Clone)]
 pub struct AuditLog {
     entries: VecDeque<PolicyDecision>,
-    dropped: u64,
+    dropped_counter: Arc<AtomicU64>,
     capacity: usize,
 }
 
@@ -241,7 +254,12 @@ impl AuditLog {
     }
     /// Decisions evicted (or rejected) because the ring was full.
     pub fn dropped(&self) -> u64 {
-        self.dropped
+        self.dropped_counter.load(Ordering::Relaxed)
+    }
+    /// Shared dropped counter (wire into `RenderPolicy::audit_dropped_counter`
+    /// so `stats().audit_dropped` is truthful for bounded sinks too).
+    pub fn dropped_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.dropped_counter)
     }
     /// Retained decision count.
     pub fn len(&self) -> usize {
@@ -261,7 +279,7 @@ impl AuditLog {
 pub fn bounded_recording_audit(capacity: usize) -> (Arc<std::sync::Mutex<AuditLog>>, PolicyAudit) {
     let log = Arc::new(std::sync::Mutex::new(AuditLog {
         entries: VecDeque::new(),
-        dropped: 0,
+        dropped_counter: Arc::new(AtomicU64::new(0)),
         capacity,
     }));
     let sink = Arc::clone(&log);
@@ -272,7 +290,7 @@ pub fn bounded_recording_audit(capacity: usize) -> (Arc<std::sync::Mutex<AuditLo
             guard.entries.push_back(d);
             while guard.entries.len() > guard.capacity {
                 guard.entries.pop_front();
-                guard.dropped += 1;
+                guard.dropped_counter.fetch_add(1, Ordering::Relaxed);
             }
         }),
     )
@@ -363,22 +381,33 @@ impl FileAuditSink {
         Arc::new(move |d: PolicyDecision| sink.record(&d))
     }
 
-    fn rotate_locked(&self, state: &mut FileSinkState) {
-        state.file = None;
+    /// Attempt rotation. `true` when the caller should proceed to
+    /// write (either rotated, or rename failed and the old file/size
+    /// are kept for a later retry); `false` when the fresh-file open
+    /// failed after a successful rename — the caller counts the
+    /// current record dropped exactly once and skips the write.
+    fn rotate_locked(&self, state: &mut FileSinkState) -> bool {
+        let old_file = state.file.take();
         let backup = PathBuf::from(format!("{}.1", self.path.display()));
-        let _ = std::fs::rename(&self.path, &backup);
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-        {
-            Ok(f) => {
-                state.file = Some(f);
-                state.size = 0;
-            }
+        match std::fs::rename(&self.path, &backup) {
             Err(_) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
+                // Rename failed: keep the old handle and tracked size
+                // (resetting size here would silently unbound disk use).
+                state.file = old_file;
+                true
             }
+            Ok(()) => match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+            {
+                Ok(f) => {
+                    state.file = Some(f);
+                    state.size = 0;
+                    true
+                }
+                Err(_) => false,
+            },
         }
     }
 
@@ -388,7 +417,17 @@ impl FileAuditSink {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let line = match decision {
-            PolicyDecision::Allow => format!("{{\"ts\":{ts},\"decision\":\"allow\"}}"),
+            PolicyDecision::Allow {
+                scheme,
+                host,
+                port,
+                grant,
+            } => format!(
+                "{{\"ts\":{ts},\"decision\":\"allow\",\"scheme\":\"{}\",\"host\":\"{}\",\"port\":{port},\"grant\":\"{}\"}}",
+                json_escape_str(scheme),
+                json_escape_str(host),
+                json_escape_str(grant)
+            ),
             PolicyDecision::Deny(r) => format!(
                 "{{\"ts\":{ts},\"decision\":\"deny\",\"reason\":\"{}\"}}",
                 json_escape_str(r)
@@ -403,12 +442,21 @@ impl FileAuditSink {
         };
         let mut state = self.state.lock().unwrap();
         if state.size >= FILE_AUDIT_CAP_BYTES && state.file.is_some() {
-            self.rotate_locked(&mut state);
+            if !self.rotate_locked(&mut state) {
+                // Fresh-file open failed after a successful rename:
+                // count this record dropped exactly once (no
+                // double-count from the write path below).
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
         }
+        // Single write_all of line+newline: no partial-line splits.
+        let mut buf = line.into_bytes();
+        buf.push(b'\n');
         match state.file.as_mut() {
             Some(file) => {
-                if file.write_all(line.as_bytes()).is_ok() && file.write_all(b"\n").is_ok() {
-                    state.size += line.len() as u64 + 1;
+                if file.write_all(&buf).is_ok() {
+                    state.size += buf.len() as u64;
                 } else {
                     self.dropped.fetch_add(1, Ordering::Relaxed);
                 }
@@ -474,7 +522,11 @@ pub struct RenderPolicy {
     /// browser's: the proxy classifies subresources by SSRF policy
     /// only, exactly as it does for worker/fetch egress.
     pub respect_robots: bool,
-    /// Per-navigation deadline (navigate + page creation; default 30s).
+    /// Overall per-navigation budget (default 30s) covering the
+    /// SSRF/robots pre-checks and the load as one deadline with
+    /// remaining-time propagation; settle after navigate should be
+    /// budgeted from `navigation_deadline()` via
+    /// `wait_for_settled_content_within`.
     pub navigation_timeout: Duration,
     /// Maximum pages loaded by this runtime (default 100).
     pub max_pages: usize,
@@ -556,7 +608,16 @@ pub fn proxy_policy_decision(
         })
         .collect();
     match nyx_fetch::check_resolved_ips(host, resolved_ips, &fetch_grants) {
-        Ok(()) => PolicyDecision::Allow,
+        Ok(()) => PolicyDecision::Allow {
+            scheme: scheme.to_string(),
+            host: host.to_string(),
+            port,
+            grant: grants
+                .iter()
+                .find(|g| g.allows(scheme, host, port))
+                .map(|g| g.reason.clone())
+                .unwrap_or_else(|| "public".to_string()),
+        },
         Err(e) => PolicyDecision::Deny(e.to_string()),
     }
 }
@@ -565,9 +626,10 @@ fn emit_audit(audit: &PolicyAudit, decision: PolicyDecision) {
     audit(decision);
 }
 
-/// Resolve a proxy target host once (typed IPs pass through). Returns
-/// the bare host and its addresses, or a deny-reason string.
-async fn resolve_proxy_host(host: &str) -> Result<Vec<IpAddr>, String> {
+/// Resolve a proxy target host once (typed IPs pass through), bounded
+/// by `budget` (the navigate overall deadline in the pre-check path;
+/// the proxy path passes its own 5s per-connection budget).
+async fn resolve_proxy_host_within(host: &str, budget: Duration) -> Result<Vec<IpAddr>, String> {
     if host.contains('%') {
         return Err(format!("zone identifiers are not supported: {host}"));
     }
@@ -576,7 +638,7 @@ async fn resolve_proxy_host(host: &str) -> Result<Vec<IpAddr>, String> {
         return Ok(vec![ip]);
     }
     let addrs = tokio::time::timeout(
-        Duration::from_secs(5),
+        budget.max(Duration::from_millis(1)),
         tokio::net::lookup_host((bare, 0u16)),
     )
     .await
@@ -587,6 +649,14 @@ async fn resolve_proxy_host(host: &str) -> Result<Vec<IpAddr>, String> {
         return Err(format!("no addresses resolved for {bare}"));
     }
     Ok(ips)
+}
+
+async fn resolve_proxy_host(host: &str) -> Result<Vec<IpAddr>, String> {
+    resolve_proxy_host_within(host, Duration::from_secs(5)).await
+}
+
+fn remaining_of(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -672,6 +742,13 @@ async fn handle_proxy_conn(
             }
         }
     };
+    // Count the request head itself (browser->upstream) from byte
+    // zero; leftover bytes beyond the head are counted again at
+    // forward time in forward_and_tunnel (no overlap: head segment
+    // ends exactly where leftover begins).
+    counters
+        .bytes_out
+        .fetch_add(header_end as u64, Ordering::Relaxed);
     let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
     let leftover = buf[header_end..].to_vec();
     let mut lines = head.lines();
@@ -790,11 +867,11 @@ async fn handle_proxy_conn(
     let decision = match resolve_proxy_host(&host).await {
         Ok(ips) => {
             let decision = proxy_policy_decision(&scheme, &host, port, &ips, &grants);
-            if decision == PolicyDecision::Allow {
+            if matches!(decision, PolicyDecision::Allow { .. }) {
                 // Connect to a pinned validated IP (never re-resolve).
                 match connect_pinned(&ips, port).await {
                     Ok(upstream) => {
-                        emit_audit(&audit, PolicyDecision::Allow);
+                        emit_audit(&audit, decision.clone());
                         forward_and_tunnel(
                             client,
                             upstream,
@@ -1048,6 +1125,7 @@ pub struct ChromiumCdpRuntime {
     counters: Arc<ProxyCounters>,
     robots_cache: Arc<nyx_fetch::RobotsCache>,
     pages_done: AtomicU64,
+    active_deadline: Option<Instant>,
     profile_dir: Option<PathBuf>,
     profile_ephemeral: bool,
     // Grants/audit are cloned into the proxy task at launch; the
@@ -1088,6 +1166,7 @@ impl ChromiumCdpRuntime {
             counters: Arc::new(ProxyCounters::default()),
             robots_cache: Arc::new(nyx_fetch::RobotsCache::new()),
             pages_done: AtomicU64::new(0),
+            active_deadline: None,
             profile_dir: None,
             profile_ephemeral: false,
             audit: discarding_audit(),
@@ -1301,6 +1380,7 @@ impl ChromiumCdpRuntime {
             counters,
             robots_cache: Arc::new(nyx_fetch::RobotsCache::new()),
             pages_done: AtomicU64::new(0),
+            active_deadline: None,
             profile_dir,
             profile_ephemeral,
             audit,
@@ -1325,6 +1405,24 @@ impl ChromiumCdpRuntime {
         }
     }
 
+    /// Deadline of the most recent navigation attempt (overall
+    /// budget incl. pre-checks + load), for callers budgeting a
+    /// post-navigation settle phase against the same deadline.
+    pub fn navigation_deadline(&self) -> Option<Instant> {
+        self.active_deadline
+    }
+
+    /// Profile directory in use (ephemeral temp dir or configured
+    /// persistent `user_data_dir`).
+    pub fn profile_dir(&self) -> Option<&Path> {
+        self.profile_dir.as_deref()
+    }
+
+    /// Whether the profile directory is ephemeral (removed on close).
+    pub fn is_ephemeral_profile(&self) -> bool {
+        self.profile_ephemeral
+    }
+
     /// Current page URL after redirects, when known.
     pub async fn page_url(&self) -> Option<String> {
         let page = self.page.as_ref()?;
@@ -1335,6 +1433,9 @@ impl ChromiumCdpRuntime {
     /// cleanly (profile-dir persistence legs rely on a real shutdown
     /// so locks flush before a same-dir relaunch).
     pub async fn close(&mut self) -> Result<(), RenderError> {
+        if let Some(task) = self.proxy_task.take() {
+            task.abort();
+        }
         if let Some(page) = self.page.take() {
             let _ = page.close().await;
         }
@@ -1353,7 +1454,21 @@ impl ChromiumCdpRuntime {
     /// is returned (best effort) — extraction quality gates upstream
     /// decide whether thin content is acceptable.
     pub async fn wait_for_settled_content(&self) -> Result<String, RenderError> {
-        let deadline = Instant::now() + Duration::from_millis(SETTLE_TIMEOUT_MS);
+        self.settle_with_timeout_ms(SETTLE_TIMEOUT_MS).await
+    }
+
+    /// Settle bounded by an overall-budget remainder (e.g. from
+    /// `navigation_deadline()`), so pre-check + load + settle share
+    /// one navigation budget instead of stacking independent ones.
+    pub async fn wait_for_settled_content_within(
+        &self,
+        budget: Duration,
+    ) -> Result<String, RenderError> {
+        self.settle_with_timeout_ms(budget.as_millis() as u64).await
+    }
+
+    async fn settle_with_timeout_ms(&self, timeout_ms: u64) -> Result<String, RenderError> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut prev: Option<String> = None;
         let mut stable = 0u32;
         let mut last = String::new();
@@ -1426,6 +1541,11 @@ impl BrowserRuntime for ChromiumCdpRuntime {
             // health -> browser existence -> page budget -> SSRF
             // pre-check -> robots pre-check -> deadline-bounded load.
             // Every refusal emits exactly one audit decision.
+            // One overall navigation budget (Gate B closeout): pre-checks,
+            // load, and (via navigation_deadline()) the caller's settle
+            // all draw from this single deadline.
+            let nav_deadline = Instant::now() + self.policy.navigation_timeout;
+            self.active_deadline = Some(nav_deadline);
             if !is_navigation_scheme_allowed(&url) {
                 let reason = format!("navigation scheme not allowed (http/https only): {url}");
                 emit_audit(&self.audit, PolicyDecision::Deny(reason.clone()));
@@ -1481,21 +1601,32 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                     .trim_end_matches(']')
                     .to_string();
                 let port = parsed.port_or_known_default().unwrap_or(80);
-                let precheck = match resolve_proxy_host(&host).await {
-                    Ok(ips) => proxy_policy_decision(
-                        parsed.scheme(),
-                        &host,
-                        port,
-                        &ips,
-                        &self.policy.grants,
-                    ),
-                    Err(reason) => PolicyDecision::Deny(reason),
-                };
+                if remaining_of(nav_deadline).is_zero() {
+                    let reason = format!("navigation deadline exceeded before pre-check: {url}");
+                    emit_audit(&self.audit, PolicyDecision::Deny(reason.clone()));
+                    return Err(RenderError::NavigationTimeout(reason));
+                }
+                let precheck =
+                    match resolve_proxy_host_within(&host, remaining_of(nav_deadline)).await {
+                        Ok(ips) => proxy_policy_decision(
+                            parsed.scheme(),
+                            &host,
+                            port,
+                            &ips,
+                            &self.policy.grants,
+                        ),
+                        Err(reason) => PolicyDecision::Deny(reason),
+                    };
                 if let PolicyDecision::Deny(reason) = precheck {
                     emit_audit(&self.audit, PolicyDecision::Deny(reason.clone()));
                     return Err(RenderError::NavigationFailed(format!(
                         "blocked by render policy: {reason}"
                     )));
+                }
+                if remaining_of(nav_deadline).is_zero() {
+                    let reason = format!("navigation deadline exceeded before robots check: {url}");
+                    emit_audit(&self.audit, PolicyDecision::Deny(reason.clone()));
+                    return Err(RenderError::NavigationTimeout(reason));
                 }
                 // Robots pre-check for the MAIN navigation only (Gate B
                 // M-H; subresource robots is the crawler's job — the
@@ -1512,7 +1643,13 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                             .policy
                             .robots_override
                             .as_ref()
-                            .map(|o| o.reason.clone())
+                            .map(|o| {
+                                if o.attestation.trim().is_empty() {
+                                    o.reason.clone()
+                                } else {
+                                    format!("{} (attestation: {})", o.reason, o.attestation)
+                                }
+                            })
                             .unwrap_or_default();
                         emit_audit(&self.audit, PolicyDecision::RobotsBypass(reason));
                     } else {
@@ -1527,7 +1664,7 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                                 })
                                 .collect(),
                             robots_override: self.policy.robots_override.clone(),
-                            timeout: self.policy.navigation_timeout,
+                            timeout: remaining_of(nav_deadline),
                             ..nyx_fetch::FetchOptions::default()
                         };
                         match nyx_fetch::check_robots(&url, &fetch_opts, &self.robots_cache).await {
@@ -1555,7 +1692,7 @@ impl BrowserRuntime for ChromiumCdpRuntime {
             // Deadline-bounded load: close the superseded page
             // explicitly (no leaked pages), then goto. All egress
             // from `goto` traverses the filtering proxy.
-            let timeout_dur = self.policy.navigation_timeout;
+            let timeout_dur = remaining_of(nav_deadline);
             let mut old_page = self.page.take();
             let load = async {
                 if let Some(old) = old_page.take() {
@@ -1575,11 +1712,34 @@ impl BrowserRuntime for ChromiumCdpRuntime {
             };
             match tokio::time::timeout(timeout_dur, load).await {
                 Err(_elapsed) => {
-                    let reason = format!("navigation deadline exceeded ({timeout_dur:?}): {url}");
+                    // Budget trip during the load surfaces as the distinct
+                    // BudgetExceeded kind, not a generic failure/timeout.
+                    if self.counters.budget_exceeded.load(Ordering::Relaxed) {
+                        let reason = format!(
+                            "byte budget exceeded during navigation to {url} ({} bytes)",
+                            self.counters.total_bytes()
+                        );
+                        emit_audit(&self.audit, PolicyDecision::Deny(reason.clone()));
+                        return Err(RenderError::BudgetExceeded(reason));
+                    }
+                    let reason = format!(
+                        "navigation deadline exceeded ({:?}): {url}",
+                        self.policy.navigation_timeout
+                    );
                     emit_audit(&self.audit, PolicyDecision::Deny(reason.clone()));
                     Err(RenderError::NavigationTimeout(reason))
                 }
-                Ok(Err(e)) => Err(e),
+                Ok(Err(e)) => {
+                    if self.counters.budget_exceeded.load(Ordering::Relaxed) {
+                        let reason = format!(
+                            "byte budget exceeded during navigation to {url} ({} bytes)",
+                            self.counters.total_bytes()
+                        );
+                        emit_audit(&self.audit, PolicyDecision::Deny(reason.clone()));
+                        return Err(RenderError::BudgetExceeded(reason));
+                    }
+                    Err(e)
+                }
                 Ok(Ok(page)) => {
                     self.page = Some(page);
                     self.pages_done.fetch_add(1, Ordering::Relaxed);
@@ -1726,6 +1886,7 @@ mod tests {
             counters: Arc::new(ProxyCounters::default()),
             robots_cache: Arc::new(nyx_fetch::RobotsCache::new()),
             pages_done: AtomicU64::new(0),
+            active_deadline: None,
             profile_dir: None,
             profile_ephemeral: false,
             audit,
@@ -1813,10 +1974,10 @@ mod tests {
         // never a cached earlier verdict.
         let public: IpAddr = "8.8.8.8".parse().unwrap();
         let private: IpAddr = "127.0.0.1".parse().unwrap();
-        assert_eq!(
+        assert!(matches!(
             proxy_policy_decision("https", "rebind.example", 443, &[public], &[]),
-            PolicyDecision::Allow
-        );
+            PolicyDecision::Allow { .. }
+        ));
         assert!(matches!(
             proxy_policy_decision("https", "rebind.example", 443, &[private], &[]),
             PolicyDecision::Deny(_)
@@ -1833,16 +1994,16 @@ mod tests {
         let public: IpAddr = "8.8.8.8".parse().unwrap();
         let private: IpAddr = "10.0.0.1".parse().unwrap();
         // Public without grant.
-        assert_eq!(
+        assert!(matches!(
             proxy_policy_decision("https", "example.com", 443, &[public], &[]),
-            PolicyDecision::Allow
-        );
+            PolicyDecision::Allow { .. }
+        ));
         // Private needs exact scheme+host+port grant.
         let g = vec![rgrant("http", "10.0.0.1", Some(8080), "internal fixture")];
-        assert_eq!(
+        assert!(matches!(
             proxy_policy_decision("http", "10.0.0.1", 8080, &[private], &g),
-            PolicyDecision::Allow
-        );
+            PolicyDecision::Allow { .. }
+        ));
         // Port mismatch denies.
         assert!(matches!(
             proxy_policy_decision("http", "10.0.0.1", 9090, &[private], &g),
@@ -2053,7 +2214,10 @@ mod tests {
         );
         let seen = decisions.lock().unwrap();
         assert!(
-            seen.iter().filter(|d| **d == PolicyDecision::Allow).count() >= 2,
+            seen.iter()
+                .filter(|d| matches!(**d, PolicyDecision::Allow { .. }))
+                .count()
+                >= 2,
             "audit should record allows: {seen:?}"
         );
     }
@@ -2348,7 +2512,8 @@ mod tests {
             control_decisions
                 .lock()
                 .unwrap()
-                .contains(&PolicyDecision::Allow),
+                .iter()
+                .any(|d| matches!(d, PolicyDecision::Allow { .. })),
             "pass path must record Allow audit decisions: {:?}",
             control_decisions.lock().unwrap()
         );
