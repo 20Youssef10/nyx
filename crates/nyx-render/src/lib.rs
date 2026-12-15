@@ -1454,14 +1454,10 @@ impl ChromiumCdpRuntime {
             v.extend(inner.iter().map(|s| s.to_string()));
             v
         };
-        let mut owned_steps: Vec<Vec<String>> = Vec::new();
         let mut setup_err: Option<RenderError> = None;
         'setup: {
-            if let Err(_e) = ip_mutation(&["netns", "add", netns_name.as_str()]).await {
-                // fallthrough to error handling below via owned steps
-            }
-            // Re-run as owned-arg steps so sudo success is tracked uniformly.
-            owned_steps = vec![
+            let owned_steps: Vec<Vec<String>> = vec![
+                vec!["netns".into(), "add".into(), netns_name.clone()],
                 vec![
                     "link".into(),
                     "add".into(),
