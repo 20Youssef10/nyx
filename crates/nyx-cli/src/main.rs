@@ -800,10 +800,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some(Command::Serve { addr }) => {
+            let db_path = nyx_cli::default_db_path();
             eprintln!(
-                "nyx serve (Phase 0 spike): REST + OpenAPI on {addr} (MCP/Studio land in Phase 2)"
+                "nyx serve: REST + executor/scheduler on {addr} (db: {})",
+                db_path.display()
             );
-            nyx_server::serve(&addr).await?;
+            nyx_server::serve_with_db(&addr, &db_path).await?;
             Ok(())
         }
         Some(Command::Mcp { agent }) => {

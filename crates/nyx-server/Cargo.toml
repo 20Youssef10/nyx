@@ -10,17 +10,29 @@ description = "Nyx REST server: axum API, SSE, generated OpenAPI 3.1, metrics, s
 
 [dependencies]
 nyx-iface = { path = "../nyx-iface", features = ["utoipa"] }
+nyx-store = { path = "../nyx-store" }
+nyx-jobs = { path = "../nyx-jobs" }
+nyx-auth = { path = "../nyx-auth" }
+nyx-fetch = { path = "../nyx-fetch" }
 axum.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 futures-core.workspace = true
 serde_json.workspace = true
+serde.workspace = true
 utoipa.workspace = true
 
 [dev-dependencies]
 nyx-iface = { path = "../nyx-iface", features = ["utoipa"] }
 serde_json.workspace = true
 schemars.workspace = true
+tokio.workspace = true
+tower = { version = "0.5", features = ["util"] }
+nyx-store = { path = "../nyx-store" }
+nyx-jobs = { path = "../nyx-jobs" }
+nyx-auth = { path = "../nyx-auth" }
+nyx-fetch = { path = "../nyx-fetch" }
+serde.workspace = true
 
 [lints]
 workspace = true

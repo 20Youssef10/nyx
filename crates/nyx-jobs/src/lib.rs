@@ -157,7 +157,8 @@ fn state_from_str(s: &str) -> JobState {
     }
 }
 
-fn job_status(rec: &JobRecord) -> JobStatus {
+/// Map a store job row to the surface `JobStatus` (shared with REST).
+pub fn job_status_from_record(rec: &JobRecord) -> JobStatus {
     JobStatus {
         id: rec.id.clone(),
         op: rec.op.clone(),
@@ -241,12 +242,16 @@ impl JobService {
             .get_job(&id)
             .await?
             .ok_or_else(|| JobsError::InvalidSpec("job vanished after submit".into()))?;
-        Ok(job_status(&rec))
+        Ok(job_status_from_record(&rec))
     }
 
     /// Fetch one job's status.
     pub async fn get(&self, job_id: &str) -> Result<Option<JobStatus>, JobsError> {
-        Ok(self.store.get_job(job_id).await?.map(|r| job_status(&r)))
+        Ok(self
+            .store
+            .get_job(job_id)
+            .await?
+            .map(job_status_from_record))
     }
 
     /// List jobs newest-first (bounded), optionally filtered by state name.
@@ -256,7 +261,7 @@ impl JobService {
         state: Option<&str>,
     ) -> Result<Vec<JobStatus>, JobsError> {
         let rows = self.store.list_jobs(limit, state).await?;
-        Ok(rows.iter().map(job_status).collect())
+        Ok(rows.iter().map(job_status_from_record).collect())
     }
 
     /// Cancel a queued/running job (fencing-guarded transition).
