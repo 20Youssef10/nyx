@@ -2067,7 +2067,7 @@ impl NyxMcp {
     /// v0 lexical recall — delegated to `nyx_jobs::recall_text`
     /// (factored out in Batch 7 so REST shares the implementation).
     async fn recall_search(&self, req: &RecallRequest) -> Result<RecallResult, JobError> {
-        nyx_jobs::recall_text(&*self.services.store, req).await
+        nyx_jobs::recall_text(&*self.services.store, req, None).await
     }
 }
 

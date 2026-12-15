@@ -2354,7 +2354,7 @@ async fn recall_handler(
         limit: q.limit.unwrap_or(20),
         cursor: q.cursor,
     };
-    let result = nyx_jobs::recall_text(&*state.store, &req)
+    let result = nyx_jobs::recall_text(&*state.store, &req, None)
         .await
         .map_err(|e| err("recall", e))?;
     state.metrics.requests.fetch_add(1, Ordering::Relaxed);

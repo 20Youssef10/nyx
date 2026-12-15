@@ -9,15 +9,21 @@
 
 use clap::{CommandFactory, Parser, Subcommand};
 use nyx_fetch::{PrivateHostGrant, RobotsOverride};
-use nyx_iface::{CreateSessionRequest, JobGetRequest, OutputFormat, RenderMode};
+use nyx_iface::{OutputFormat, RenderMode};
 use serde::Serialize;
 use serde_json::Value;
+use std::io::IsTerminal as _;
 
 const STUB_NOTE: &str = "note: Phase 0 spike binary — projection only, engine lands in Phase 1";
 
 /// Nyx — The night crawler. Local-first, agent-native web data engine.
 #[derive(Parser)]
-#[command(name = "nyx", version, about, long_about = None)]
+#[command(
+    name = "nyx",
+    version,
+    about,
+    long_about = "Nyx — The night crawler. Local-first, agent-native web data engine.\n\nExit codes: 0 ok · 2 usage · 3 target error (incl. configuration_required) · 4 policy/robots block · 5 storage · 6 internal."
+)]
 struct Cli {
     /// Subcommand to run; with none, Nyx prints a quickstart guide.
     #[command(subcommand)]
@@ -266,6 +272,77 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Schedule operations: ls | add [--op O --cron C --dataset D
+    /// --spec-json J|--spec-file F] | rm <id>. `add` without required
+    /// flags falls back to an interactive wizard on a TTY.
+    Schedule {
+        #[command(subcommand)]
+        schedule: ScheduleCommand,
+    },
+    /// Principal keys: auth key create|list|revoke (owner-local).
+    Auth {
+        #[command(subcommand)]
+        key: AuthKeyCommand,
+    },
+    /// Store maintenance: gc [--dry-run] | purge --url-set <file>.
+    Store {
+        #[command(subcommand)]
+        store: StoreCommand,
+    },
+    /// Export everything (datasets+jobs+audit+snapshots) to a directory.
+    Export {
+        /// Target directory.
+        #[arg(long = "everything")]
+        everything: Option<String>,
+        /// Allow writing into a non-empty directory.
+        #[arg(long)]
+        force: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Extraction plugin registry (v1: strategy slots; enable/disable
+    /// persist config toggles consulted by `extract`).
+    Plugin {
+        #[command(subcommand)]
+        plugin: PluginCommand,
+    },
+    /// Recall over your own snapshot/dataset corpus (never web search).
+    Recall {
+        /// Search query.
+        query: String,
+        /// Restrict to one dataset (name or id).
+        #[arg(long)]
+        dataset: Option<String>,
+        /// Page size (default 20).
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Benchmark harness shim (execs the nyx-bench binary).
+    Bench {
+        #[command(subcommand)]
+        bench: BenchCommand,
+    },
+    /// Open the Studio (spawns a local serve unless one is implied
+    /// by --port pointing at a running instance's port is not used;
+    /// always spawns this binary's serve on a free loopback port).
+    Studio {
+        /// Do not open a browser.
+        #[arg(long = "no-open")]
+        no_open: bool,
+        /// Loopback port (default: free port).
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Cluster worker personality (Phase 4; honest stub in Phase 2).
+    Worker {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Start the REST API + Studio server (default `127.0.0.1:7410`).
     Serve {
         /// Listen address.
@@ -286,20 +363,199 @@ enum Command {
 
 #[derive(Subcommand)]
 enum JobCommand {
+    /// List jobs (newest first).
+    Ls {
+        /// Page size (default 50).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Filter by state (queued|running|completed|failed|canceled).
+        #[arg(long)]
+        status: Option<String>,
+        /// Filter by op (crawl|scrape.batch|…).
+        #[arg(long)]
+        op: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show one job's state and stats.
     Get {
         /// Job identifier.
         id: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a queued/running job (idempotent for terminal jobs).
+    Cancel {
+        /// Job identifier.
+        id: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a job's durable events (seq, kind, payload).
+    Logs {
+        /// Job identifier.
+        id: String,
+        /// Max rows (default 200).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
 #[derive(Subcommand)]
 enum SessionCommand {
-    /// Create a browser session (Phase 0: prints the request).
+    /// Create a browser session (Phase 3; honest stub today).
     Create {
         /// Persistent profile name.
         #[arg(long)]
         profile: Option<String>,
+    },
+    /// Run a declarative session script (Phase 3; honest stub today).
+    Run {
+        /// Path to the session script YAML.
+        script: String,
+    },
+    /// Attach to a running session view (v1.1; honest stub today).
+    Watch {
+        /// Session identifier.
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ScheduleCommand {
+    /// List schedules.
+    Ls {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a schedule (flags, or TTY wizard when flags are absent).
+    Add {
+        /// Operation to submit when due (crawl|scrape.batch|extract.batch|dataset.reprocess).
+        #[arg(long)]
+        op: Option<String>,
+        /// Five-field cron expression.
+        #[arg(long)]
+        cron: Option<String>,
+        /// Bound dataset name (optional).
+        #[arg(long)]
+        dataset: Option<String>,
+        /// Operation spec as inline JSON.
+        #[arg(long = "spec-json")]
+        spec_json: Option<String>,
+        /// Path to a JSON file holding the operation spec.
+        #[arg(long = "spec-file")]
+        spec_file: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a schedule.
+    Rm {
+        /// Schedule identifier.
+        id: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthKeyCommand {
+    /// Create a principal and print its API key ONCE.
+    Create {
+        /// Unique principal name.
+        name: String,
+        /// Scopes, comma-separated (e.g. scrape,job).
+        #[arg(long)]
+        scopes: Option<String>,
+        /// Daily page budget cap.
+        #[arg(long = "budget-pages")]
+        budget_pages: Option<u64>,
+        /// Daily request budget cap.
+        #[arg(long = "budget-requests")]
+        budget_requests: Option<u64>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List principals (never keys or hashes).
+    List {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a principal by id or name.
+    Revoke {
+        /// Principal id or unique name.
+        name_or_id: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum StoreCommand {
+    /// Two-phase blob GC: orphans → .trash/<ts>/, trash >7d deleted.
+    Gc {
+        /// Report only; move/delete nothing.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Subject erasure for URLs listed in a file (one per line).
+    Purge {
+        /// URL-set file (canonical URL per line, # comments allowed).
+        #[arg(long = "url-set")]
+        url_set: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginCommand {
+    /// List extraction strategy slots and their toggles.
+    Ls {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable a builtin strategy plugin (persisted in config).
+    Enable {
+        /// Plugin id (auto|css|xpath|jsonld).
+        id: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable a builtin strategy plugin (persisted in config).
+    Disable {
+        /// Plugin id (auto|css|xpath|jsonld).
+        id: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BenchCommand {
+    /// Run the NyxBench harness with passthrough args.
+    Run {
+        /// Args forwarded to nyx-bench verbatim.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 }
 
@@ -430,8 +686,116 @@ fn platform_exit(e: &nyx_cli::PlatformCliError) -> i32 {
     match e {
         nyx_cli::PlatformCliError::Store(_) => 5,
         nyx_cli::PlatformCliError::Message(_) => 2,
-        nyx_cli::PlatformCliError::Jobs(_) | nyx_cli::PlatformCliError::Auth(_) => 3,
+        nyx_cli::PlatformCliError::Jobs(_)
+        | nyx_cli::PlatformCliError::Auth(_)
+        | nyx_cli::PlatformCliError::Target(_)
+        | nyx_cli::PlatformCliError::ConfigRequired(_) => 3,
     }
+}
+
+/// Print a §8 `configuration_required` JSON body and exit 3 (target).
+fn config_required_exit(message: &str) -> ! {
+    println!(
+        "{}",
+        serde_json::json!({
+            "error": {
+                "code": "configuration_required",
+                "message": message,
+                "status": 503,
+                "retryable": false,
+            }
+        })
+    );
+    std::process::exit(3);
+}
+
+/// Interactive schedule wizard (prompts on stderr, answers on stdin).
+/// EOF at any prompt is a usage exit (2). Defaults come from flags
+/// already supplied where present.
+fn wizard_schedule(
+    op_flag: &Option<String>,
+    cron_flag: &Option<String>,
+    dataset_flag: &Option<String>,
+    spec_flag: Option<Value>,
+) -> (String, String, Option<String>, Value) {
+    use std::io::BufRead as _;
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    let mut read_line = |prompt: &str| -> String {
+        eprint!("{prompt}");
+        match lines.next() {
+            Some(Ok(line)) => line.trim().to_string(),
+            _ => {
+                eprintln!("\nnyx schedule add: wizard aborted (EOF)");
+                std::process::exit(2);
+            }
+        }
+    };
+    // Op menu.
+    let op = loop {
+        eprintln!("Operation: 1) crawl  2) scrape.batch  3) extract.batch  4) dataset.reprocess");
+        let answer = read_line("op [1]: ");
+        let chosen = match answer.as_str() {
+            "" => op_flag.clone(),
+            "1" => Some("crawl".to_string()),
+            "2" => Some("scrape.batch".to_string()),
+            "3" => Some("extract.batch".to_string()),
+            "4" => Some("dataset.reprocess".to_string()),
+            _ => None,
+        };
+        match chosen {
+            Some(o) => break o,
+            None => eprintln!("please enter 1-4"),
+        }
+    };
+    // Cron presets / custom.
+    let cron = loop {
+        eprintln!("Cron: 1) every minute  2) hourly  3) daily  4) custom");
+        let answer = read_line("cron [1]: ");
+        let chosen = match answer.as_str() {
+            "" => cron_flag.clone(),
+            "1" => Some("* * * * *".to_string()),
+            "2" => Some("0 * * * *".to_string()),
+            "3" => Some("0 0 * * *".to_string()),
+            "4" => {
+                let custom = read_line("cron expression: ");
+                if custom.is_empty() {
+                    None
+                } else {
+                    Some(custom)
+                }
+            }
+            _ => None,
+        };
+        match chosen {
+            Some(c) => break c,
+            None => eprintln!("please enter 1-4 (or a cron expression via 4)"),
+        }
+    };
+    let dataset_answer = read_line("dataset (blank for none): ");
+    let dataset = if dataset_answer.is_empty() {
+        dataset_flag.clone()
+    } else {
+        Some(dataset_answer)
+    };
+    let spec = match spec_flag {
+        Some(v) => v,
+        None => {
+            let answer = read_line("spec JSON [{\"seeds\":[\"https://example.com/\"]}]: ");
+            if answer.is_empty() {
+                serde_json::json!({"seeds": ["https://example.com/"]})
+            } else {
+                match serde_json::from_str::<Value>(&answer) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("nyx schedule add: invalid spec JSON: {e}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+        }
+    };
+    (op, cron, dataset, spec)
 }
 
 #[tokio::main]
@@ -683,6 +1047,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             let strategy = strategy.clone().unwrap_or_else(|| "auto".to_string());
+            if let Some(provider) = strategy.strip_prefix("llm:") {
+                config_required_exit(&format!(
+                    "LLM strategy 'llm:{provider}' is not configured (Phase 3)"
+                ));
+            }
+            if !nyx_cli::plugin_enabled(&strategy) {
+                eprintln!(
+                    "nyx: strategy '{strategy}' is disabled via config (plugin.{strategy}.enabled=false); re-enable with `nyx plugin enable {strategy}`"
+                );
+                std::process::exit(3);
+            }
             let (private_grants, robots_override) = build_grants(
                 &allow_private_host,
                 &allow_private_reason,
@@ -753,22 +1128,142 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
-        Some(Command::Job {
-            job: JobCommand::Get { id },
-        }) => {
-            print_request(&JobGetRequest { id }, false);
-            Ok(())
-        }
-        Some(Command::Session {
-            session: SessionCommand::Create { profile },
-        }) => {
-            let request = CreateSessionRequest {
-                profile,
-                budget_pages: None,
+        Some(Command::Job { job }) => {
+            let db_path = nyx_cli::default_db_path();
+            let job_usage = |msg: &str| -> ! {
+                eprintln!("nyx job: {msg}");
+                std::process::exit(2);
             };
-            print_request(&request, false);
-            Ok(())
+            match job {
+                JobCommand::Ls {
+                    limit,
+                    status,
+                    op,
+                    json,
+                } => match nyx_cli::job_ls(
+                    &db_path,
+                    limit.unwrap_or(50),
+                    status.as_deref(),
+                    op.as_deref(),
+                )
+                .await
+                {
+                    Ok(rows) => {
+                        if json {
+                            println!("{}", serde_json::to_value(&rows).unwrap_or_default());
+                        } else {
+                            for j in &rows {
+                                println!(
+                                    "{}\t{}\t{}\tpages={}\t{}",
+                                    j.id, j.op, j.state, j.stats.pages, j.created_at
+                                );
+                            }
+                            if rows.is_empty() {
+                                println!("(no jobs)");
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx job ls failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                },
+                JobCommand::Get { id, json } => match nyx_cli::job_get(&db_path, &id).await {
+                    Ok(status) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&status).unwrap_or_default()
+                            );
+                        } else {
+                            println!("{} {} {}", status.id, status.op, status.state);
+                            println!(
+                                "pages={} queued={} errors={}",
+                                status.stats.pages, status.stats.queued, status.stats.errors
+                            );
+                            println!("created: {}", status.created_at);
+                            println!(
+                                "spec: {}",
+                                serde_json::to_string_pretty(&status.spec).unwrap_or_default()
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx job get failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                },
+                JobCommand::Cancel { id, json } => match nyx_cli::job_cancel(&db_path, &id).await {
+                    Ok(status) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&status).unwrap_or_default()
+                            );
+                        } else {
+                            println!("job {} state {}", status.id, status.state);
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx job cancel failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                },
+                JobCommand::Logs { id, limit, json } => {
+                    match nyx_cli::job_logs(&db_path, &id, limit.unwrap_or(200)).await {
+                        Ok(rows) => {
+                            if json {
+                                let items: Vec<_> = rows
+                                    .iter()
+                                    .map(|r| {
+                                        serde_json::json!({
+                                            "seq": r.seq, "kind": r.kind, "payload": r.payload,
+                                            "created_at": nyx_auth::rfc3339(r.created_at),
+                                        })
+                                    })
+                                    .collect();
+                                println!("{}", serde_json::json!(items));
+                            } else {
+                                for r in &rows {
+                                    println!("{}\t{}\t{}", r.seq, r.kind, r.payload);
+                                }
+                                if rows.is_empty() {
+                                    println!("(no events)");
+                                }
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            eprintln!("nyx job logs failed: {e}");
+                            std::process::exit(platform_exit(&e));
+                        }
+                    }
+                }
+            }
         }
+        Some(Command::Session { session }) => match session {
+            SessionCommand::Create { profile } => {
+                let _ = profile;
+                config_required_exit(
+                    "browser sessions land in Phase 3 (FR-21..27); session routes are advertised but inert",
+                )
+            }
+            SessionCommand::Run { script } => {
+                let _ = script;
+                config_required_exit(
+                    "browser sessions land in Phase 3 (FR-21..27); session routes are advertised but inert",
+                )
+            }
+            SessionCommand::Watch { id } => {
+                let _ = id;
+                config_required_exit(
+                    "session watch is v1.1 (api-spec §5); live view lands with Phase 3 sessions",
+                )
+            }
+        },
         Some(Command::Doctor { json }) => match nyx_cli::doctor().await {
             Ok(report) => {
                 if json {
@@ -835,7 +1330,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             Some(k) => {
-                                if !nyx_cli::CONFIG_KNOWN_KEYS.contains(&k.as_str()) {
+                                if !nyx_cli::config_key_allowed(k) {
                                     eprintln!(
                                         "nyx config: unknown key {k:?} (known: {})",
                                         nyx_cli::CONFIG_KNOWN_KEYS.join(", ")
@@ -1241,6 +1736,441 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 other => usage(&format!("unknown webhook action '{other}' (ls|add|rm)")),
             }
         }
+        Some(Command::Schedule { schedule }) => {
+            let db_path = nyx_cli::default_db_path();
+            let usage = |msg: &str| -> ! {
+                eprintln!("nyx schedule: {msg}");
+                std::process::exit(2);
+            };
+            match schedule {
+                ScheduleCommand::Ls { json } => match nyx_cli::schedule_ls(&db_path).await {
+                    Ok(rows) => {
+                        if json {
+                            let items: Vec<_> = rows
+                                .iter()
+                                .map(|r| {
+                                    serde_json::json!({
+                                        "id": r.id, "op": r.op, "spec": r.spec,
+                                        "cron": r.cron_expr, "dataset": r.dataset,
+                                        "enabled": r.enabled,
+                                        "next_due": nyx_auth::rfc3339(r.next_due),
+                                        "created_at": nyx_auth::rfc3339(r.created_at),
+                                        "created_by": r.created_by,
+                                    })
+                                })
+                                .collect();
+                            println!("{}", serde_json::json!(items));
+                        } else {
+                            for r in &rows {
+                                println!(
+                                    "{}\t{}\t{}\tdataset={}\tnext={}",
+                                    r.id,
+                                    r.op,
+                                    r.cron_expr.as_deref().unwrap_or(""),
+                                    r.dataset.as_deref().unwrap_or(""),
+                                    nyx_auth::rfc3339(r.next_due)
+                                );
+                            }
+                            if rows.is_empty() {
+                                println!("(no schedules)");
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx schedule ls failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                },
+                ScheduleCommand::Add {
+                    op,
+                    cron,
+                    dataset,
+                    spec_json,
+                    spec_file,
+                    json,
+                } => {
+                    let spec_flag: Option<Value> = match (&spec_json, &spec_file) {
+                        (Some(_), Some(_)) => usage("give only one of --spec-json / --spec-file"),
+                        (Some(text), None) => Some(
+                            serde_json::from_str(text)
+                                .unwrap_or_else(|e| usage(&format!("invalid --spec-json: {e}"))),
+                        ),
+                        (None, Some(path)) => {
+                            let raw = std::fs::read_to_string(path)
+                                .unwrap_or_else(|e| usage(&format!("read spec file {path}: {e}")));
+                            Some(serde_json::from_str(&raw).unwrap_or_else(|e| {
+                                usage(&format!("invalid spec JSON in {path}: {e}"))
+                            }))
+                        }
+                        (None, None) => None,
+                    };
+                    let needs_wizard = op.is_none() || cron.is_none() || spec_flag.is_none();
+                    let (op_v, cron_v, dataset_v, spec_v) = if needs_wizard {
+                        if !std::io::stdin().is_terminal() {
+                            usage(
+                                "schedule add requires --op, --cron and --spec-json/--spec-file (or run interactively for the wizard)",
+                            );
+                        }
+                        wizard_schedule(&op, &cron, &dataset, spec_flag)
+                    } else {
+                        (
+                            op.unwrap_or_default(),
+                            cron.unwrap_or_default(),
+                            dataset,
+                            spec_flag.unwrap_or(Value::Null),
+                        )
+                    };
+                    match nyx_cli::schedule_add(&db_path, &op_v, &cron_v, dataset_v, spec_v).await {
+                        Ok(rec) => {
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "id": rec.id, "op": rec.op, "cron": rec.cron_expr,
+                                        "dataset": rec.dataset, "next_due": nyx_auth::rfc3339(rec.next_due),
+                                        "created_by": rec.created_by,
+                                    })
+                                );
+                            } else {
+                                println!(
+                                    "schedule {} created ({} every {}, next {})",
+                                    rec.id,
+                                    rec.op,
+                                    cron_v,
+                                    nyx_auth::rfc3339(rec.next_due)
+                                );
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            eprintln!("nyx schedule add failed: {e}");
+                            std::process::exit(platform_exit(&e));
+                        }
+                    }
+                }
+                ScheduleCommand::Rm { id, json } => {
+                    match nyx_cli::schedule_rm(&db_path, &id).await {
+                        Ok(_) => {
+                            if json {
+                                println!("{}", serde_json::json!({"id": id, "deleted": true}));
+                            } else {
+                                println!("schedule {id} deleted");
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            eprintln!("nyx schedule rm failed: {e}");
+                            std::process::exit(platform_exit(&e));
+                        }
+                    }
+                }
+            }
+        }
+        Some(Command::Auth { key }) => {
+            let db_path = nyx_cli::default_db_path();
+            match key {
+                AuthKeyCommand::Create {
+                    name,
+                    scopes,
+                    budget_pages,
+                    budget_requests,
+                    json,
+                } => {
+                    let scope_list: Vec<String> = scopes
+                        .as_deref()
+                        .unwrap_or("")
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    match nyx_cli::auth_key_create(
+                        &db_path,
+                        &name,
+                        scope_list,
+                        budget_pages,
+                        budget_requests,
+                    )
+                    .await
+                    {
+                        Ok((principal, api_key)) => {
+                            eprintln!("warning: this API key is shown once — store it now; only its hash is kept");
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "principal": serde_json::to_value(&principal).unwrap_or_default(),
+                                        "api_key": api_key,
+                                    })
+                                );
+                            } else {
+                                println!("{api_key}");
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            eprintln!("nyx auth key create failed: {e}");
+                            std::process::exit(platform_exit(&e));
+                        }
+                    }
+                }
+                AuthKeyCommand::List { json } => match nyx_cli::auth_key_list(&db_path).await {
+                    Ok(rows) => {
+                        if json {
+                            println!("{}", serde_json::to_value(&rows).unwrap_or_default());
+                        } else {
+                            for r in &rows {
+                                println!(
+                                    "{}\t{}\t{:?}\tscopes={}",
+                                    r.id,
+                                    r.name,
+                                    r.kind,
+                                    r.scopes.join(",")
+                                );
+                            }
+                            if rows.is_empty() {
+                                println!("(no principals)");
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx auth key list failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                },
+                AuthKeyCommand::Revoke { name_or_id, json } => {
+                    match nyx_cli::auth_key_revoke(&db_path, &name_or_id).await {
+                        Ok(principal) => {
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_value(&principal).unwrap_or_default()
+                                );
+                            } else {
+                                println!("principal {} ({}) revoked", principal.id, principal.name);
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            eprintln!("nyx auth key revoke failed: {e}");
+                            std::process::exit(platform_exit(&e));
+                        }
+                    }
+                }
+            }
+        }
+        Some(Command::Store { store }) => {
+            let db_path = nyx_cli::default_db_path();
+            match store {
+                StoreCommand::Gc { dry_run, json } => {
+                    match nyx_cli::store_gc(&db_path, dry_run).await {
+                        Ok(report) => {
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "dry_run": report.dry_run,
+                                        "scanned_blobs": report.scanned_blobs,
+                                        "orphan_blobs": report.orphan_blobs,
+                                        "orphan_bytes": report.orphan_bytes,
+                                        "trashed_blobs": report.trashed_blobs,
+                                        "deleted_trash_files": report.deleted_trash_files,
+                                    })
+                                );
+                            } else {
+                                println!(
+                                    "gc{}: {} scanned, {} orphans ({} bytes), {} trashed, {} old trash files deleted",
+                                    if report.dry_run { " (dry-run)" } else { "" },
+                                    report.scanned_blobs,
+                                    report.orphan_blobs,
+                                    report.orphan_bytes,
+                                    report.trashed_blobs,
+                                    report.deleted_trash_files
+                                );
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            eprintln!("nyx store gc failed: {e}");
+                            std::process::exit(platform_exit(&e));
+                        }
+                    }
+                }
+                StoreCommand::Purge { url_set, json } => {
+                    match nyx_cli::store_purge(&db_path, std::path::Path::new(&url_set)).await {
+                        Ok(report) => {
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "urls": report.urls,
+                                        "pages": report.pages,
+                                        "dataset_items": report.dataset_items,
+                                        "frontier": report.frontier,
+                                        "blobs_trashed": report.blobs_trashed,
+                                        "blob_backend_local": report.blob_backend_local,
+                                    })
+                                );
+                            } else {
+                                println!(
+                                    "purge: {} urls, {} pages, {} items, {} frontier rows deleted, {} blobs trashed",
+                                    report.urls,
+                                    report.pages,
+                                    report.dataset_items,
+                                    report.frontier,
+                                    report.blobs_trashed
+                                );
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            eprintln!("nyx store purge failed: {e}");
+                            std::process::exit(platform_exit(&e));
+                        }
+                    }
+                }
+            }
+        }
+        Some(Command::Export {
+            everything,
+            force,
+            json,
+        }) => {
+            let db_path = nyx_cli::default_db_path();
+            let Some(dir) = &everything else {
+                eprintln!("nyx export: --everything <dir> is required");
+                std::process::exit(2);
+            };
+            match nyx_cli::export_everything(&db_path, std::path::Path::new(dir), force).await {
+                Ok(manifest) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&manifest).unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "exported to {dir}: {} datasets, {} jobs, {} audit rows, {} snapshots ({} missing blobs)",
+                            manifest.datasets.len(),
+                            manifest.jobs,
+                            manifest.audit,
+                            manifest.snapshots,
+                            manifest.missing_blobs
+                        );
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("nyx export failed: {e}");
+                    std::process::exit(platform_exit(&e));
+                }
+            }
+        }
+        Some(Command::Plugin { plugin }) => match plugin {
+            PluginCommand::Ls { json } => {
+                let registry = nyx_cli::plugin_registry();
+                if json {
+                    println!("{}", serde_json::to_value(&registry).unwrap_or_default());
+                } else {
+                    for pl in &registry {
+                        println!(
+                            "{}\t{}\tenabled={}\t{}",
+                            pl.id, pl.kind, pl.enabled, pl.note
+                        );
+                    }
+                }
+                Ok(())
+            }
+            PluginCommand::Enable { id, json } => match nyx_cli::plugin_set_enabled(&id, true) {
+                Ok(info) => {
+                    if json {
+                        println!("{}", serde_json::to_value(&info).unwrap_or_default());
+                    } else {
+                        println!("plugin {} enabled (persisted in config)", info.id);
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("nyx plugin enable failed: {e}");
+                    std::process::exit(platform_exit(&e));
+                }
+            },
+            PluginCommand::Disable { id, json } => match nyx_cli::plugin_set_enabled(&id, false) {
+                Ok(info) => {
+                    if json {
+                        println!("{}", serde_json::to_value(&info).unwrap_or_default());
+                    } else {
+                        println!("plugin {} disabled (persisted in config)", info.id);
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("nyx plugin disable failed: {e}");
+                    std::process::exit(platform_exit(&e));
+                }
+            },
+        },
+        Some(Command::Recall {
+            query,
+            dataset,
+            limit,
+            json,
+        }) => {
+            let db_path = nyx_cli::default_db_path();
+            match nyx_cli::cli_recall(&db_path, query, limit.unwrap_or(20), None, dataset).await {
+                Ok(result) => {
+                    if json {
+                        println!("{}", serde_json::to_value(&result).unwrap_or_default());
+                    } else {
+                        for hit in &result.hits {
+                            println!("{:.3}\t{}\t{}", hit.score, hit.url, hit.snippet);
+                        }
+                        if result.hits.is_empty() {
+                            println!("(no hits)");
+                        }
+                        if let Some(c) = &result.next_cursor {
+                            eprintln!("next_cursor: {c}");
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("nyx recall failed: {e}");
+                    std::process::exit(platform_exit(&e));
+                }
+            }
+        }
+        Some(Command::Bench { bench }) => match bench {
+            BenchCommand::Run { args } => {
+                let Some(bin) = nyx_cli::bench_binary() else {
+                    config_required_exit(
+                        "nyx-bench binary not found: set NYX_BENCH, build bench/harness, or put nyx-bench on PATH",
+                    )
+                };
+                match std::process::Command::new(&bin).args(&args).status() {
+                    Ok(status) => std::process::exit(status.code().unwrap_or(6)),
+                    Err(e) => {
+                        eprintln!("nyx bench: exec {} failed: {e}", bin.display());
+                        std::process::exit(6);
+                    }
+                }
+            }
+        },
+        Some(Command::Studio { no_open, port }) => {
+            let db_path = nyx_cli::default_db_path();
+            match nyx_cli::studio_open(&db_path, port, no_open).await {
+                Ok(_) => Ok(()),
+                Err(m) => {
+                    eprintln!("nyx studio: {m}");
+                    std::process::exit(6);
+                }
+            }
+        }
+        Some(Command::Worker { json: _ }) => config_required_exit(
+            "cluster worker personality lands in Phase 4; use `nyx serve` for execution in Phase 2",
+        ),
         Some(Command::Serve { addr }) => {
             let db_path = nyx_cli::default_db_path();
             let config =
@@ -1357,5 +2287,55 @@ mod tests {
         };
         assert_eq!(allow_private_host, vec!["127.0.0.1".to_string()]);
         assert_eq!(allow_private_reason.as_deref(), Some("local dev fixture"));
+    }
+
+    #[test]
+    fn parses_batch8_arms() {
+        let cli = Cli::try_parse_from(["nyx", "job", "ls", "--limit", "5", "--json"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Job { .. })));
+        let cli = Cli::try_parse_from([
+            "nyx",
+            "schedule",
+            "add",
+            "--op",
+            "crawl",
+            "--cron",
+            "* * * * *",
+            "--spec-json",
+            "{\"seeds\":[]}",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Some(Command::Schedule { .. })));
+        let cli = Cli::try_parse_from([
+            "nyx",
+            "auth",
+            "key",
+            "create",
+            "agent1",
+            "--scopes",
+            "job,scrape",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Some(Command::Auth { .. })));
+        let cli =
+            Cli::try_parse_from(["nyx", "bench", "run", "crawl100k", "--steps", "2"]).unwrap();
+        let Some(Command::Bench {
+            bench: BenchCommand::Run { args },
+        }) = cli.command
+        else {
+            panic!("expected bench run");
+        };
+        assert_eq!(
+            args,
+            vec![
+                "crawl100k".to_string(),
+                "--steps".to_string(),
+                "2".to_string()
+            ]
+        );
+        let cli = Cli::try_parse_from(["nyx", "store", "gc", "--dry-run"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Store { .. })));
+        let cli = Cli::try_parse_from(["nyx", "studio", "--no-open", "--port", "7411"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Studio { .. })));
     }
 }

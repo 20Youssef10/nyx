@@ -214,6 +214,22 @@ pub struct StoreHealth {
     pub missing_blobs: u64,
 }
 
+/// Outcome of [`StateStore::purge_urls`] (subject erasure, Batch 8):
+/// rows deleted per table plus snapshot ids whose rows were deleted
+/// because nothing references them any more (orphan blob candidates
+/// for the caller's blob-layer trash sweep).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PurgeOutcome {
+    /// `pages` rows deleted.
+    pub pages: u64,
+    /// `dataset_items` rows deleted.
+    pub dataset_items: u64,
+    /// `frontier` rows deleted.
+    pub frontier: u64,
+    /// Snapshot ids whose `snapshots` row was deleted (unreferenced).
+    pub orphan_snapshot_ids: Vec<String>,
+}
+
 /// Budget caps as stored (JSON) — mirrors `nyx_iface::Budget` without
 /// the store depending on the interface crate (direction rule).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -3726,6 +3742,89 @@ impl SqliteStore {
         })
     }
 
+    /// All snapshot blob relpaths, for GC sweeps.
+    pub async fn list_snapshot_relpaths(&self) -> Result<Vec<String>, StoreError> {
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT blob_relpath FROM snapshots ORDER BY snapshot_id")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows)
+    }
+
+    /// Subject erasure (see [`StateStore::purge_urls`]).
+    pub async fn purge_urls(&self, urls: &[String]) -> Result<PurgeOutcome, StoreError> {
+        if urls.is_empty() {
+            return Ok(PurgeOutcome::default());
+        }
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let urls = urls.to_vec();
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let urls = urls.clone();
+            async move {
+                let mut tx = pool.begin().await?;
+                let mut outcome = PurgeOutcome::default();
+                let mut candidates: Vec<String> = Vec::new();
+                for url in &urls {
+                    let page_ids: Vec<String> = sqlx::query_scalar(
+                        "SELECT DISTINCT snapshot_id FROM pages WHERE url = ?1 AND snapshot_id IS NOT NULL",
+                    )
+                    .bind(url)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    let item_ids: Vec<String> = sqlx::query_scalar(
+                        "SELECT DISTINCT snapshot_id FROM dataset_items WHERE url_key = ?1",
+                    )
+                    .bind(url)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    for id in page_ids.into_iter().chain(item_ids) {
+                        if !candidates.contains(&id) {
+                            candidates.push(id);
+                        }
+                    }
+                    let r1 = sqlx::query("DELETE FROM pages WHERE url = ?1")
+                        .bind(url)
+                        .execute(&mut *tx)
+                        .await?;
+                    outcome.pages += r1.rows_affected();
+                    let r2 = sqlx::query("DELETE FROM dataset_items WHERE url_key = ?1")
+                        .bind(url)
+                        .execute(&mut *tx)
+                        .await?;
+                    outcome.dataset_items += r2.rows_affected();
+                    let r3 = sqlx::query("DELETE FROM frontier WHERE url = ?1")
+                        .bind(url)
+                        .execute(&mut *tx)
+                        .await?;
+                    outcome.frontier += r3.rows_affected();
+                }
+                for snap in candidates {
+                    let refs: i64 = sqlx::query_scalar(
+                        "SELECT (SELECT COUNT(*) FROM pages WHERE snapshot_id = ?1) \
+                         + (SELECT COUNT(*) FROM dataset_items WHERE snapshot_id = ?1)",
+                    )
+                    .bind(&snap)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if refs == 0 {
+                        let r = sqlx::query("DELETE FROM snapshots WHERE snapshot_id = ?1")
+                            .bind(&snap)
+                            .execute(&mut *tx)
+                            .await?;
+                        if r.rows_affected() == 1 {
+                            outcome.orphan_snapshot_ids.push(snap);
+                        }
+                    }
+                }
+                tx.commit().await?;
+                Ok::<PurgeOutcome, sqlx::Error>(outcome)
+            }
+        })
+        .await
+    }
+
     /// `PRAGMA integrity_check` result (`"ok"` when healthy).
     pub async fn integrity_check(&self) -> Result<String, StoreError> {
         let row = sqlx::query("PRAGMA integrity_check")
@@ -4061,6 +4160,13 @@ pub trait StateStore: Send + Sync {
     async fn page_failure_counts(&self, job_id: &str) -> Result<Vec<(String, i64)>, StoreError>;
     /// Snapshot-row/blob integrity sweep (missing-blob count).
     async fn health(&self) -> Result<StoreHealth, StoreError>;
+    /// Subject erasure: delete `pages`/`dataset_items`/`frontier` rows
+    /// for the given URLs (one transaction), then delete `snapshots`
+    /// rows left unreferenced by any surviving page/item and return
+    /// their ids as orphan candidates for blob-layer cleanup.
+    async fn purge_urls(&self, urls: &[String]) -> Result<PurgeOutcome, StoreError>;
+    /// All snapshot blob relpaths (`ab/cd/<hex>`) for GC sweeps.
+    async fn list_snapshot_relpaths(&self) -> Result<Vec<String>, StoreError>;
 }
 
 /// Identity storage surface (principals/keys/audit/usage).
@@ -4511,6 +4617,12 @@ impl StateStore for SqliteStore {
     }
     async fn health(&self) -> Result<StoreHealth, StoreError> {
         SqliteStore::health(self).await
+    }
+    async fn purge_urls(&self, urls: &[String]) -> Result<PurgeOutcome, StoreError> {
+        SqliteStore::purge_urls(self, urls).await
+    }
+    async fn list_snapshot_relpaths(&self) -> Result<Vec<String>, StoreError> {
+        SqliteStore::list_snapshot_relpaths(self).await
     }
 }
 
@@ -5323,6 +5435,18 @@ impl StateStore for AnyStore {
         match self {
             AnyStore::Sqlite(s) => StateStore::health(s).await,
             AnyStore::Postgres(p) => StateStore::health(p).await,
+        }
+    }
+    async fn purge_urls(&self, urls: &[String]) -> Result<PurgeOutcome, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::purge_urls(s, urls).await,
+            AnyStore::Postgres(p) => StateStore::purge_urls(p, urls).await,
+        }
+    }
+    async fn list_snapshot_relpaths(&self) -> Result<Vec<String>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::list_snapshot_relpaths(s).await,
+            AnyStore::Postgres(p) => StateStore::list_snapshot_relpaths(p).await,
         }
     }
 }

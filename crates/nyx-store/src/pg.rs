@@ -23,8 +23,8 @@ use crate::{
     AuditRecord, BudgetRecord, CompletePage, CompletePageResult, DatasetItemRecord, DatasetRecord,
     DatasetVersionRecord, DeliveryRecord, DiffRecord, FrontierClaim, FrontierCounts,
     FrontierOutcome, JobClaim, JobEventRecord, JobRecord, MonitorRecord, PageBaseline,
-    PrincipalRecord, RecipeRecord, ScheduleRecord, SnapshotRecord, StateStore, StoreError,
-    StoreHealth, UsageRecord, WebhookRecord, DEFAULT_MAX_RETRIES,
+    PrincipalRecord, PurgeOutcome, RecipeRecord, ScheduleRecord, SnapshotRecord, StateStore,
+    StoreError, StoreHealth, UsageRecord, WebhookRecord, DEFAULT_MAX_RETRIES,
 };
 
 /// Default Postgres pool size for `connect` (single-node server mode).
@@ -2140,6 +2140,84 @@ impl StateStore for PgStore {
             snapshot_rows: rows.len() as u64,
             missing_blobs,
         })
+    }
+
+    async fn purge_urls(&self, urls: &[String]) -> Result<PurgeOutcome, StoreError> {
+        if urls.is_empty() {
+            return Ok(PurgeOutcome::default());
+        }
+        self.retry_pg(|| async {
+            let mut tx = self.pool.begin().await?;
+            let mut outcome = PurgeOutcome::default();
+            let mut candidates: Vec<String> = Vec::new();
+            for url in urls {
+                let page_ids: Vec<String> = sqlx::query_scalar(
+                    "SELECT DISTINCT snapshot_id FROM pages WHERE url = $1 AND snapshot_id IS NOT NULL",
+                )
+                .bind(url)
+                .fetch_all(&mut *tx)
+                .await?;
+                let item_ids: Vec<String> = sqlx::query_scalar(
+                    "SELECT DISTINCT snapshot_id FROM dataset_items WHERE url_key = $1",
+                )
+                .bind(url)
+                .fetch_all(&mut *tx)
+                .await?;
+                for id in page_ids.into_iter().chain(item_ids) {
+                    if !candidates.contains(&id) {
+                        candidates.push(id);
+                    }
+                }
+                let r1 = sqlx::query("DELETE FROM pages WHERE url = $1")
+                    .bind(url)
+                    .execute(&mut *tx)
+                    .await?;
+                outcome.pages += r1.rows_affected();
+                let r2 = sqlx::query("DELETE FROM dataset_items WHERE url_key = $1")
+                    .bind(url)
+                    .execute(&mut *tx)
+                    .await?;
+                outcome.dataset_items += r2.rows_affected();
+                let r3 = sqlx::query("DELETE FROM frontier WHERE url = $1")
+                    .bind(url)
+                    .execute(&mut *tx)
+                    .await?;
+                outcome.frontier += r3.rows_affected();
+            }
+            for snap in candidates {
+                let page_refs: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM pages WHERE snapshot_id = $1")
+                        .bind(&snap)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                let item_refs: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM dataset_items WHERE snapshot_id = $1",
+                )
+                .bind(&snap)
+                .fetch_one(&mut *tx)
+                .await?;
+                if page_refs + item_refs == 0 {
+                    let r = sqlx::query("DELETE FROM snapshots WHERE snapshot_id = $1")
+                        .bind(&snap)
+                        .execute(&mut *tx)
+                        .await?;
+                    if r.rows_affected() == 1 {
+                        outcome.orphan_snapshot_ids.push(snap);
+                    }
+                }
+            }
+            tx.commit().await?;
+            Ok::<PurgeOutcome, sqlx::Error>(outcome)
+        })
+        .await
+    }
+
+    async fn list_snapshot_relpaths(&self) -> Result<Vec<String>, StoreError> {
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT blob_relpath FROM snapshots ORDER BY snapshot_id")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows)
     }
 }
 

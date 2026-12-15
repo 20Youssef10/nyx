@@ -10,7 +10,8 @@
 //! is thin ([`RENDER_AUTO_MIN_MARKDOWN_CHARS`]). Every path reports
 //! what it did honestly in `usage.render_reason`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -587,11 +588,36 @@ fn parse_config(raw: &str) -> Result<BTreeMap<String, String>, String> {
 /// Set one known key in the config file at `path`, atomically
 /// (temp file in the same directory + rename). Unknown keys already
 /// in the file are preserved.
+/// Whether a config key may be set: the known flat keys, or a plugin
+/// toggle `plugin.<id>.enabled` (Batch 8; id chars `[a-z0-9:_-]+`).
+pub fn config_key_allowed(key: &str) -> bool {
+    if CONFIG_KNOWN_KEYS.contains(&key) {
+        return true;
+    }
+    match key
+        .strip_prefix("plugin.")
+        .and_then(|r| r.strip_suffix(".enabled"))
+    {
+        Some(id) => {
+            !id.is_empty()
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
+        }
+        None => false,
+    }
+}
+
 pub fn set_config_value(path: &Path, key: &str, value: &str) -> Result<(), ConfigError> {
-    if !CONFIG_KNOWN_KEYS.contains(&key) {
+    if !config_key_allowed(key) {
         return Err(ConfigError::Usage(format!(
-            "unknown config key {key:?} (known: {})",
+            "unknown config key {key:?} (known: {}, plugin.<id>.enabled)",
             CONFIG_KNOWN_KEYS.join(", ")
+        )));
+    }
+    if key.starts_with("plugin.") && value != "true" && value != "false" {
+        return Err(ConfigError::Usage(format!(
+            "plugin toggle values must be true|false, got {value:?}"
         )));
     }
     if key == "timeout_ms" && value.trim().parse::<u32>().is_err() {
@@ -1011,6 +1037,10 @@ pub enum PlatformCliError {
     Auth(nyx_auth::AuthError),
     /// Validation/message failure (usage-class).
     Message(String),
+    /// Target not found / target-state failure (exit 3).
+    Target(String),
+    /// Advertised but not configured/enabled (exit 3, §8 shape in main).
+    ConfigRequired(String),
 }
 
 impl std::fmt::Display for PlatformCliError {
@@ -1020,6 +1050,8 @@ impl std::fmt::Display for PlatformCliError {
             PlatformCliError::Jobs(e) => write!(f, "{e}"),
             PlatformCliError::Auth(e) => write!(f, "{e}"),
             PlatformCliError::Message(m) => write!(f, "{m}"),
+            PlatformCliError::Target(m) => write!(f, "{m}"),
+            PlatformCliError::ConfigRequired(m) => write!(f, "{m}"),
         }
     }
 }
@@ -1326,6 +1358,826 @@ pub async fn webhook_rm(db_path: &Path, id: &str) -> PlatformResult<bool> {
     Ok(store.delete_webhook(id).await?)
 }
 
+// ---------------------------------------------------------------------------
+// Batch 8 additions: jobs / schedules / auth / recall / store gc+purge /
+// export --everything / plugin registry / bench locator / studio opener.
+// ---------------------------------------------------------------------------
+
+async fn open_backend(
+    db_path: &Path,
+) -> PlatformResult<(std::sync::Arc<AnyStore>, nyx_store::AnyBlobStore)> {
+    let backend_cfg = BackendConfig::from_env(|k| std::env::var(k).ok(), db_path.to_path_buf())?;
+    let (store, blobs) = nyx_store::connect_backend(&backend_cfg).await?;
+    let store = std::sync::Arc::new(store);
+    store.init_schema().await?;
+    Ok((store, blobs))
+}
+
+/// `nyx job ls` — newest first, optional state/op filters.
+pub async fn job_ls(
+    db_path: &Path,
+    limit: usize,
+    state: Option<&str>,
+    op: Option<&str>,
+) -> PlatformResult<Vec<nyx_iface::JobStatus>> {
+    let store = open_platform_store(db_path).await?;
+    let (auth, _) = platform_owner(&store).await?;
+    let jobs = JobService::new(std::sync::Arc::clone(&store), std::sync::Arc::new(auth));
+    let mut rows = jobs.list(limit, state).await?;
+    if let Some(op) = op {
+        rows.retain(|j| j.op == op);
+    }
+    Ok(rows)
+}
+
+/// `nyx job get` — one job's status (Target error when missing).
+pub async fn job_get(db_path: &Path, job_id: &str) -> PlatformResult<nyx_iface::JobStatus> {
+    let store = open_platform_store(db_path).await?;
+    let (auth, _) = platform_owner(&store).await?;
+    let jobs = JobService::new(std::sync::Arc::clone(&store), std::sync::Arc::new(auth));
+    jobs.get(job_id)
+        .await?
+        .ok_or_else(|| PlatformCliError::Target(format!("job {job_id} not found")))
+}
+
+/// `nyx job cancel` — cancel, then return the resulting status
+/// (idempotent for already-terminal jobs, mirroring REST).
+pub async fn job_cancel(db_path: &Path, job_id: &str) -> PlatformResult<nyx_iface::JobStatus> {
+    let store = open_platform_store(db_path).await?;
+    let (auth, owner) = platform_owner(&store).await?;
+    let jobs = JobService::new(std::sync::Arc::clone(&store), std::sync::Arc::new(auth));
+    if jobs.get(job_id).await?.is_none() {
+        return Err(PlatformCliError::Target(format!("job {job_id} not found")));
+    }
+    jobs.cancel(job_id, &owner, nyx_store::now_unix()).await?;
+    jobs.get(job_id)
+        .await?
+        .ok_or_else(|| PlatformCliError::Target(format!("job {job_id} not found")))
+}
+
+/// `nyx job logs` — durable job_events rows (seq-ordered).
+pub async fn job_logs(
+    db_path: &Path,
+    job_id: &str,
+    limit: usize,
+) -> PlatformResult<Vec<nyx_store::JobEventRecord>> {
+    let store = open_platform_store(db_path).await?;
+    if store.get_job(job_id).await?.is_none() {
+        return Err(PlatformCliError::Target(format!("job {job_id} not found")));
+    }
+    Ok(store.list_job_events(job_id, 0, limit).await?)
+}
+
+/// `nyx schedule add` — cron-validated create; creator stamped (v6)
+/// for execution-time grant derivation.
+pub async fn schedule_add(
+    db_path: &Path,
+    op: &str,
+    cron: &str,
+    dataset: Option<String>,
+    spec: serde_json::Value,
+) -> PlatformResult<nyx_store::ScheduleRecord> {
+    if op.trim().is_empty() {
+        return Err(PlatformCliError::Message(
+            "schedule op must not be empty".into(),
+        ));
+    }
+    let now = nyx_store::now_unix();
+    let next_due =
+        nyx_jobs::cron_next_after(cron, now).map_err(|m| PlatformCliError::Message(m))?;
+    let store = open_platform_store(db_path).await?;
+    let (auth, owner) = platform_owner(&store).await?;
+    let rec = nyx_store::ScheduleRecord {
+        id: format!("sch_{}_{}", now, std::process::id()),
+        op: op.to_string(),
+        spec: serde_json::to_string(&spec).unwrap_or_else(|_| "{}".into()),
+        cron_expr: Some(cron.to_string()),
+        every_seconds: None,
+        dataset,
+        enabled: true,
+        next_due,
+        created_at: now,
+        created_by: Some(owner.id.clone()),
+    };
+    store.create_schedule_full(&rec).await?;
+    let _ = auth
+        .audit(
+            &owner.id,
+            "schedule.create",
+            &rec.id,
+            "allow",
+            &format!("{{\"op\":\"{op}\"}}"),
+            now,
+        )
+        .await;
+    Ok(rec)
+}
+
+/// `nyx schedule ls`.
+pub async fn schedule_ls(db_path: &Path) -> PlatformResult<Vec<nyx_store::ScheduleRecord>> {
+    let store = open_platform_store(db_path).await?;
+    Ok(store.list_schedules().await?)
+}
+
+/// `nyx schedule rm`.
+pub async fn schedule_rm(db_path: &Path, id: &str) -> PlatformResult<nyx_store::ScheduleRecord> {
+    let store = open_platform_store(db_path).await?;
+    let rec = store
+        .get_schedule(id)
+        .await?
+        .ok_or_else(|| PlatformCliError::Target(format!("schedule {id} not found")))?;
+    store.delete_schedule(id).await?;
+    Ok(rec)
+}
+
+/// `nyx auth key create` — returns (principal, plaintext key ONCE).
+pub async fn auth_key_create(
+    db_path: &Path,
+    name: &str,
+    scopes: Vec<String>,
+    budget_pages: Option<u64>,
+    budget_requests: Option<u64>,
+) -> PlatformResult<(nyx_iface::Principal, String)> {
+    let store = open_platform_store(db_path).await?;
+    let (auth, owner) = platform_owner(&store).await?;
+    let created = auth
+        .create_principal(
+            &nyx_iface::CreatePrincipalRequest {
+                name: name.to_string(),
+                kind: nyx_iface::PrincipalKind::Agent,
+                scopes,
+                budget: nyx_iface::Budget {
+                    max_pages_per_day: budget_pages,
+                    max_requests_per_day: budget_requests,
+                },
+            },
+            &owner,
+            nyx_store::now_unix(),
+        )
+        .await?;
+    Ok((created.principal, created.api_key))
+}
+
+/// `nyx auth key list` — principals only; never keys or hashes.
+pub async fn auth_key_list(db_path: &Path) -> PlatformResult<Vec<nyx_iface::Principal>> {
+    let store = open_platform_store(db_path).await?;
+    let (auth, owner) = platform_owner(&store).await?;
+    Ok(auth.list_principals(&owner).await?)
+}
+
+/// `nyx auth key revoke` by principal id or unique name.
+pub async fn auth_key_revoke(
+    db_path: &Path,
+    name_or_id: &str,
+) -> PlatformResult<nyx_iface::Principal> {
+    let store = open_platform_store(db_path).await?;
+    let (auth, owner) = platform_owner(&store).await?;
+    let rec = match store.get_principal(name_or_id).await? {
+        Some(r) => r,
+        None => store
+            .get_principal_by_name(name_or_id)
+            .await?
+            .ok_or_else(|| {
+                PlatformCliError::Target(format!("principal '{name_or_id}' not found"))
+            })?,
+    };
+    auth.revoke_principal(&owner, &rec.id, nyx_store::now_unix())
+        .await?;
+    let mut principal = nyx_auth::principal_from_record(&rec);
+    principal.revoked = true;
+    Ok(principal)
+}
+
+/// `nyx recall <query>` — own-corpus lexical search (shared service).
+pub async fn cli_recall(
+    db_path: &Path,
+    query: String,
+    limit: u32,
+    cursor: Option<String>,
+    dataset: Option<String>,
+) -> PlatformResult<nyx_iface::RecallResult> {
+    let store = open_platform_store(db_path).await?;
+    let req = nyx_iface::RecallRequest {
+        query,
+        limit,
+        cursor,
+    };
+    nyx_jobs::recall_text(&*store, &req, dataset.as_deref())
+        .await
+        .map_err(|e| PlatformCliError::Message(e.to_string()))
+}
+
+// ------------------------------------------------------------------ store gc
+
+/// Outcome of a `nyx store gc` sweep.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcReport {
+    /// Blob-shaped files scanned under the blob root.
+    pub scanned_blobs: usize,
+    /// Orphan blobs found (not referenced by any snapshots row).
+    pub orphan_blobs: usize,
+    /// Bytes held by orphan blobs.
+    pub orphan_bytes: u64,
+    /// Orphans moved to `.trash/<ts>/` (0 on dry-run).
+    pub trashed_blobs: usize,
+    /// Files deleted from trash entries older than 7 days.
+    pub deleted_trash_files: usize,
+    /// Whether this was a dry run.
+    pub dry_run: bool,
+}
+
+fn is_blob_relpath(rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    parts.len() == 3
+        && parts[0].len() == 2
+        && parts[1].len() == 2
+        && parts[2].len() == 64
+        && parts
+            .iter()
+            .all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn collect_blob_files(
+    dir: &Path,
+    root: &Path,
+    out: &mut Vec<(String, PathBuf, u64)>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if path.is_dir() {
+            if rel == ".trash" {
+                continue;
+            }
+            collect_blob_files(&path, root, out)?;
+        } else if path.is_file() && is_blob_relpath(&rel) {
+            out.push((rel, path, entry.metadata()?.len()));
+        }
+    }
+    Ok(())
+}
+
+fn count_files_recursive(dir: &Path) -> usize {
+    let mut n = 0usize;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                n += count_files_recursive(&p);
+            } else {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+const TRASH_RETENTION_SECS: i64 = 7 * 86_400;
+
+/// `nyx store gc [--dry-run]` — orphan blobs (local backend) move to
+/// `blobs/.trash/<unix-ts>/`; trash older than 7 days is deleted.
+pub async fn store_gc(db_path: &Path, dry_run: bool) -> PlatformResult<GcReport> {
+    let (store, blobs) = open_backend(db_path).await?;
+    let root = match &blobs {
+        nyx_store::AnyBlobStore::Local(lb) => lb.root().to_path_buf(),
+        nyx_store::AnyBlobStore::S3(_) => {
+            return Err(PlatformCliError::ConfigRequired(
+                "store gc supports the local blob backend only (S3 backend GC is not implemented)"
+                    .into(),
+            ));
+        }
+    };
+    let referenced: HashSet<String> = store.list_snapshot_relpaths().await?.into_iter().collect();
+    let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
+    if root.exists() {
+        collect_blob_files(&root, &root, &mut files)
+            .map_err(|e| PlatformCliError::Store(StoreError::Io(e)))?;
+    }
+    let now = nyx_store::now_unix();
+    let orphans: Vec<&(String, PathBuf, u64)> = files
+        .iter()
+        .filter(|(rel, _, _)| !referenced.contains(rel))
+        .collect();
+    let mut report = GcReport {
+        scanned_blobs: files.len(),
+        orphan_blobs: orphans.len(),
+        orphan_bytes: orphans.iter().map(|(_, _, n)| *n).sum(),
+        dry_run,
+        ..Default::default()
+    };
+    if !dry_run {
+        if !orphans.is_empty() {
+            let trash_root = root.join(".trash").join(now.to_string());
+            for (rel, abs, _) in &orphans {
+                let dest = trash_root.join(rel);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| PlatformCliError::Store(StoreError::Io(e)))?;
+                }
+                std::fs::rename(abs, &dest)
+                    .map_err(|e| PlatformCliError::Store(StoreError::Io(e)))?;
+                report.trashed_blobs += 1;
+            }
+        }
+        // Retention sweep: delete trash entries older than 7 days.
+        let trash_base = root.join(".trash");
+        if trash_base.is_dir() {
+            for entry in std::fs::read_dir(&trash_base)
+                .map_err(|e| PlatformCliError::Store(StoreError::Io(e)))?
+                .flatten()
+            {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Ok(ts) = name.parse::<i64>() {
+                    if now - ts > TRASH_RETENTION_SECS {
+                        report.deleted_trash_files += count_files_recursive(&p);
+                        std::fs::remove_dir_all(&p)
+                            .map_err(|e| PlatformCliError::Store(StoreError::Io(e)))?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Outcome of a `nyx store purge` erasure.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PurgeReport {
+    /// URLs read from the url-set file (non-comment lines).
+    pub urls: usize,
+    /// Rows deleted per table.
+    pub pages: u64,
+    pub dataset_items: u64,
+    pub frontier: u64,
+    /// Orphan snapshot blobs moved to trash (local backend only).
+    pub blobs_trashed: usize,
+    /// True when the blob backend is local (trash applied).
+    pub blob_backend_local: bool,
+}
+
+/// `nyx store purge --url-set <file>` — delete rows for the listed
+/// URLs, then trash blobs of snapshots left unreferenced.
+pub async fn store_purge(db_path: &Path, url_set: &Path) -> PlatformResult<PurgeReport> {
+    let raw =
+        std::fs::read_to_string(url_set).map_err(|e| PlatformCliError::Store(StoreError::Io(e)))?;
+    let mut urls: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        urls.push(nyx_crawl::canonicalize_url(t).unwrap_or_else(|| t.to_string()));
+    }
+    let (store, blobs) = open_backend(db_path).await?;
+    let outcome = store.purge_urls(&urls).await?;
+    let mut report = PurgeReport {
+        urls: urls.len(),
+        pages: outcome.pages,
+        dataset_items: outcome.dataset_items,
+        frontier: outcome.frontier,
+        ..Default::default()
+    };
+    if let nyx_store::AnyBlobStore::Local(lb) = &blobs {
+        report.blob_backend_local = true;
+        let root = lb.root().to_path_buf();
+        let now = nyx_store::now_unix();
+        for snap in &outcome.orphan_snapshot_ids {
+            let Ok(rel) = nyx_store::blob::blob_relpath(snap) else {
+                continue;
+            };
+            let abs = root.join(&rel);
+            if abs.exists() {
+                let dest = root.join(".trash").join(now.to_string()).join(&rel);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| PlatformCliError::Store(StoreError::Io(e)))?;
+                }
+                std::fs::rename(&abs, &dest)
+                    .map_err(|e| PlatformCliError::Store(StoreError::Io(e)))?;
+                report.blobs_trashed += 1;
+            }
+        }
+    }
+    Ok(report)
+}
+
+// ------------------------------------------------------------------ export
+
+/// Manifest written by `nyx export --everything`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ExportManifest {
+    /// Export time (RFC 3339 UTC).
+    pub created_at: String,
+    /// Datasets exported with live item counts.
+    pub datasets: Vec<ExportDatasetEntry>,
+    /// Jobs exported (rows in jobs.jsonl).
+    pub jobs: usize,
+    /// Audit rows exported (rows in audit.jsonl).
+    pub audit: usize,
+    /// Snapshot blobs copied (rows in snapshots/).
+    pub snapshots: usize,
+    /// Snapshot rows whose blob bytes were missing (skipped copies).
+    pub missing_blobs: usize,
+}
+
+/// One dataset entry in the export manifest.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ExportDatasetEntry {
+    /// Dataset name.
+    pub name: String,
+    /// Live item count at export time.
+    pub item_count: i64,
+}
+
+/// `nyx export --everything <dir>` — full local dump (copy, not move).
+/// Refuses a non-empty target directory unless `force` is set.
+pub async fn export_everything(
+    db_path: &Path,
+    dir: &Path,
+    force: bool,
+) -> PlatformResult<ExportManifest> {
+    if dir.exists() && !force {
+        let non_empty = std::fs::read_dir(dir)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false);
+        if non_empty {
+            return Err(PlatformCliError::Message(format!(
+                "target directory {} is not empty (use --force to overwrite into it)",
+                dir.display()
+            )));
+        }
+    }
+    let (store, blobs) = open_backend(db_path).await?;
+    let io_err = |e: std::io::Error| PlatformCliError::Store(StoreError::Io(e));
+    std::fs::create_dir_all(dir.join("datasets")).map_err(io_err)?;
+    std::fs::create_dir_all(dir.join("snapshots")).map_err(io_err)?;
+
+    // Datasets as NDJSON.
+    let mut manifest_datasets = Vec::new();
+    for ds in store.list_datasets().await? {
+        let mut lines = String::new();
+        let mut after: Option<(i64, i64, String)> = None;
+        loop {
+            let page = store
+                .list_dataset_items_page(&ds.name, after.clone(), 500)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            for item in &page {
+                lines.push_str(&format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "url": item.url_key,
+                        "snapshot_id": item.snapshot_id,
+                        "payload": item.payload.as_deref()
+                            .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+                            .unwrap_or(serde_json::Value::Null),
+                        "seq": item.seq,
+                    })
+                ));
+            }
+            let last = page.last().expect("non-empty page");
+            after = Some((last.created_at, last.seq, last.url_key.clone()));
+        }
+        let safe = ds.name.replace('/', "_").replace('\\', "_");
+        std::fs::write(dir.join("datasets").join(format!("{safe}.jsonl")), lines)
+            .map_err(io_err)?;
+        manifest_datasets.push(ExportDatasetEntry {
+            name: ds.name.clone(),
+            item_count: ds.item_count,
+        });
+    }
+
+    // Jobs as NDJSON (keyset walk).
+    let mut jobs_lines = String::new();
+    let mut jobs_count = 0usize;
+    let mut after: Option<(i64, String)> = None;
+    loop {
+        let page = store
+            .list_jobs_keyset(500, None, None, after.clone())
+            .await?;
+        if page.is_empty() {
+            break;
+        }
+        for j in &page {
+            jobs_lines.push_str(&format!(
+                "{}\n",
+                serde_json::json!({
+                    "id": j.id, "op": j.op, "state": j.state,
+                    "spec": serde_json::from_str::<serde_json::Value>(&j.spec).unwrap_or(serde_json::Value::Null),
+                    "submitted_by": j.submitted_by, "dataset": j.dataset,
+                    "created_at": nyx_auth::rfc3339(j.created_at),
+                    "updated_at": nyx_auth::rfc3339(j.updated_at),
+                    "pages": j.pages, "queued": j.queued, "errors": j.errors,
+                })
+            ));
+            jobs_count += 1;
+        }
+        let last = page.last().expect("non-empty page");
+        after = Some((last.created_at, last.id.clone()));
+    }
+    std::fs::write(dir.join("jobs.jsonl"), jobs_lines).map_err(io_err)?;
+
+    // Audit as NDJSON (newest first, as listed).
+    let audit_rows = store.list_audit(1_000_000).await?;
+    let mut audit_lines = String::new();
+    for a in &audit_rows {
+        audit_lines.push_str(&format!(
+            "{}\n",
+            serde_json::json!({
+                "id": a.id, "principal_id": a.principal_id, "action": a.action,
+                "target": a.target, "decision": a.decision,
+                "detail": serde_json::from_str::<serde_json::Value>(&a.detail_json).unwrap_or(serde_json::Value::Null),
+                "created_at": nyx_auth::rfc3339(a.created_at),
+            })
+        ));
+    }
+    std::fs::write(dir.join("audit.jsonl"), &audit_lines).map_err(io_err)?;
+
+    // Snapshot blob copies (referenced relpaths -> bytes by id).
+    let mut snapshots_copied = 0usize;
+    let mut missing_blobs = 0usize;
+    for rel in store.list_snapshot_relpaths().await? {
+        let hex = rel.rsplit('/').next().unwrap_or_default();
+        let snap_id = format!("sha256:{hex}");
+        match nyx_store::BlobStore::get(&blobs, &snap_id).await? {
+            Some(bytes) => {
+                std::fs::write(dir.join("snapshots").join(format!("{hex}.bin")), bytes)
+                    .map_err(io_err)?;
+                snapshots_copied += 1;
+            }
+            None => missing_blobs += 1,
+        }
+    }
+
+    let manifest = ExportManifest {
+        created_at: nyx_auth::rfc3339(nyx_store::now_unix()),
+        datasets: manifest_datasets,
+        jobs: jobs_count,
+        audit: audit_rows.len(),
+        snapshots: snapshots_copied,
+        missing_blobs,
+    };
+    std::fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+    )
+    .map_err(io_err)?;
+    Ok(manifest)
+}
+
+// ------------------------------------------------------------------ plugins
+
+/// One extraction-strategy slot in the v1 plugin registry.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PluginInfo {
+    /// Strategy/plugin id (`css`, `xpath`, `jsonld`, `auto`, `llm:<provider>`).
+    pub id: String,
+    /// `builtin` (ladder strategy) or `slot` (configuration-only).
+    pub kind: String,
+    /// Effective enabled state (config `plugin.<id>.enabled`, default on
+    /// for builtins, off for llm slots).
+    pub enabled: bool,
+    /// Honest status note.
+    pub note: String,
+}
+
+/// The v1 plugin registry evaluated against a config map.
+pub fn plugin_registry_with(config: &BTreeMap<String, String>) -> Vec<PluginInfo> {
+    let toggled = |id: &str| {
+        config
+            .get(&format!("plugin.{id}.enabled"))
+            .map(|v| v == "true")
+    };
+    let mut out: Vec<PluginInfo> = Vec::new();
+    for id in ["auto", "css", "xpath", "jsonld"] {
+        out.push(PluginInfo {
+            id: id.to_string(),
+            kind: "builtin".to_string(),
+            enabled: toggled(id).unwrap_or(true),
+            note: "built-in extraction ladder strategy".to_string(),
+        });
+    }
+    for id in ["llm:openai", "llm:anthropic"] {
+        out.push(PluginInfo {
+            id: id.to_string(),
+            kind: "slot".to_string(),
+            enabled: false,
+            note: "configuration_required: LLM strategies land in Phase 3".to_string(),
+        });
+    }
+    out
+}
+
+/// The v1 plugin registry against the live config file.
+pub fn plugin_registry() -> Vec<PluginInfo> {
+    plugin_registry_with(&load_config_lenient())
+}
+
+/// Whether a strategy plugin is enabled in config (default: enabled).
+pub fn plugin_enabled(id: &str) -> bool {
+    load_config_lenient()
+        .get(&format!("plugin.{id}.enabled"))
+        .map(|v| v == "true")
+        .unwrap_or(true)
+}
+
+/// Persist a plugin toggle (`plugin.<id>.enabled`) in the config file.
+/// Builtin strategies only; llm slots refuse honestly until Phase 3.
+pub fn plugin_set_enabled(id: &str, enabled: bool) -> PlatformResult<PluginInfo> {
+    let registry = plugin_registry();
+    let info = registry
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| {
+            PlatformCliError::Message(format!(
+                "unknown plugin '{id}' (known: {})",
+                registry
+                    .iter()
+                    .map(|p| p.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        })?
+        .clone();
+    if info.kind == "slot" {
+        return Err(PlatformCliError::ConfigRequired(format!(
+            "plugin '{id}' is a configuration slot: {note}",
+            note = info.note
+        )));
+    }
+    set_config_value(
+        &config_path(),
+        &format!("plugin.{id}.enabled"),
+        if enabled { "true" } else { "false" },
+    )
+    .map_err(|e| match e {
+        ConfigError::Usage(m) => PlatformCliError::Message(m),
+        other => PlatformCliError::Store(StoreError::Blob(other.to_string())),
+    })?;
+    Ok(PluginInfo { enabled, ..info })
+}
+
+// ------------------------------------------------------------------ bench
+
+/// Locate the `nyx-bench` harness binary: `$NYX_BENCH`, else a sibling
+/// of the current executable, else PATH. (No cli→bench-harness edge.)
+pub fn bench_binary() -> Option<PathBuf> {
+    if let Some(v) = std::env::var_os("NYX_BENCH") {
+        if !v.is_empty() {
+            return Some(PathBuf::from(v));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("nyx-bench");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    let path_var = std::env::var_os("PATH");
+    find_on_path(&["nyx-bench"], path_var.as_deref())
+        .into_iter()
+        .next()
+        .map(PathBuf::from)
+}
+
+// ------------------------------------------------------------------ studio
+
+/// Result of a successful `nyx studio` launch (child still running
+/// when returned in error-free operation is *not* the case: this
+/// helper waits for the child to exit before returning).
+#[derive(Debug, Clone)]
+pub struct StudioInfo {
+    /// Studio URL printed for the user.
+    pub url: String,
+    /// Loopback port the child serves on.
+    pub port: u16,
+}
+
+fn tcp_http_ok(port: u16, path: &str) -> bool {
+    use std::io::{BufRead, BufReader};
+    let mut stream = match std::net::TcpStream::connect(("127.0.0.1", port)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let req = format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut first = String::new();
+    if reader.read_line(&mut first).is_err() {
+        return false;
+    }
+    first.contains(" 200")
+}
+
+fn free_loopback_port() -> std::io::Result<u16> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    Ok(listener.local_addr()?.port())
+}
+
+/// `nyx studio` — spawn this binary's `serve` on a free loopback port
+/// (or `--port`), wait for `/healthz`, print the Studio URL, open the
+/// browser unless `no_open`, then wait for the child. Terminal Ctrl-C
+/// reaches the whole foreground process group (child included).
+pub async fn studio_open(
+    db_path: &Path,
+    port: Option<u16>,
+    no_open: bool,
+) -> Result<StudioInfo, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+    let chosen = match port {
+        Some(p) => p,
+        None => free_loopback_port().map_err(|e| format!("pick free port: {e}"))?,
+    };
+    let url = format!("http://127.0.0.1:{chosen}/ui/");
+    let tmpdir = std::env::temp_dir().join(format!("nyx-studio-{}", std::process::id()));
+    std::fs::create_dir_all(&tmpdir).map_err(|e| format!("temp dir: {e}"))?;
+    let log_path = tmpdir.join("serve.log");
+    let log_file = std::fs::File::create(&log_path).map_err(|e| format!("serve log: {e}"))?;
+    let mut child = std::process::Command::new(&exe)
+        .args(["serve", "--addr", &format!("127.0.0.1:{chosen}")])
+        .env("NYX_DB", db_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(log_file))
+        .spawn()
+        .map_err(|e| format!("spawn `{}` serve: {e}", exe.display()))?;
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(code) = child.try_wait().map_err(|e| e.to_string())? {
+            let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
+            return Err(format!(
+                "nyx serve exited early ({code}); log tail: {}",
+                tail.chars()
+                    .rev()
+                    .take(1000)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>()
+            ));
+        }
+        if tcp_http_ok(chosen, "/healthz") {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
+            return Err(format!(
+                "nyx serve did not become healthy on 127.0.0.1:{chosen} within 30s; log tail: {}",
+                tail.chars()
+                    .rev()
+                    .take(1000)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    println!("Nyx Studio: {url}");
+    if !no_open {
+        let (opener, args): (&str, Vec<String>) = if cfg!(target_os = "macos") {
+            ("open", vec![url.clone()])
+        } else if cfg!(target_os = "windows") {
+            (
+                "cmd",
+                vec!["/C".into(), "start".into(), "".into(), url.clone()],
+            )
+        } else {
+            ("xdg-open", vec![url.clone()])
+        };
+        match std::process::Command::new(opener).args(&args).spawn() {
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("warning: could not open browser ({opener}: {e}); URL above still works")
+            }
+        }
+    }
+
+    child
+        .wait()
+        .map_err(|e| format!("wait for serve child: {e}"))?;
+    Ok(StudioInfo { url, port: chosen })
+}
+
 /// Resolve the MCP stdio principal (Batch 4): `--as-owner` only on a
 /// TTY (stdin+stdout), `--agent <name>` must exist and be live;
 /// neither is a usage error (fail closed, never silently owner).
@@ -1405,6 +2257,424 @@ mod tests {
             }
         });
         format!("http://127.0.0.1:{port}/page")
+    }
+
+    /// Multi-request variant of serve_fixture (crawls fetch robots +
+    /// several pages).
+    fn serve_fixture_many() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(64) {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let body = if request.contains("/robots.txt") {
+                    "User-agent: *\nAllow: /\n".to_string()
+                } else {
+                    "<html><head><title>Fixture</title></head><body><main>\
+                     <h1>Fixture Page</h1><p>Hello <a href=\"/next\">next</a></p>\
+                     </main></body></html>"
+                        .to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn temp_db_path(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("nyx-cli-b8-{tag}-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("nyx.db")
+    }
+
+    fn loopback_grants() -> Vec<PrivateHostGrant> {
+        vec![PrivateHostGrant {
+            hosts: vec!["127.0.0.1".to_string()],
+            reason: "hermetic loopback fixture".to_string(),
+        }]
+    }
+
+    #[tokio::test]
+    async fn job_ls_get_cancel_logs_on_completed_crawl() {
+        let db = temp_db_path("jobs");
+        let base = serve_fixture_many();
+        let mut cfg = CrawlConfig::default();
+        cfg.max_pages = 10;
+        cfg.max_depth = 1;
+        cfg.workers = 1;
+        cfg.politeness_delay_secs = 0;
+        cfg.dataset = Some("b8ds".to_string());
+        cfg.fetch.private_grants = loopback_grants();
+        let stats = crawl_seeds(&db, "job_b8", &[format!("{base}/page")], &cfg)
+            .await
+            .unwrap();
+        assert!(stats.pages_done >= 1, "stats: {stats:?}");
+
+        let listed = job_ls(&db, 50, None, None).await.unwrap();
+        assert!(listed.iter().any(|j| j.id == "job_b8"), "ls: {listed:?}");
+        let got = job_get(&db, "job_b8").await.unwrap();
+        assert_eq!(got.state.to_string(), "completed");
+        let logs = job_logs(&db, "job_b8", 200).await.unwrap();
+        assert!(
+            logs.iter().any(|e| e.kind == "page"),
+            "logs contain page events: {logs:?}"
+        );
+        assert!(matches!(job_get(&db, "job_missing").await, Err(_)));
+
+        // Cancel a queued job → canceled state readable afterwards.
+        let store = open_platform_store(&db).await.unwrap();
+        store
+            .enqueue_job("job_b8_cancel", "crawl", "{}", None, 1_782_000_000)
+            .await
+            .unwrap();
+        let canceled = job_cancel(&db, "job_b8_cancel").await.unwrap();
+        assert_eq!(canceled.state.to_string(), "canceled");
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn schedule_add_ls_tick_rm() {
+        let db = temp_db_path("sched");
+        let base = serve_fixture_many();
+        let rec = schedule_add(
+            &db,
+            "crawl",
+            "* * * * *",
+            Some("sched8".to_string()),
+            serde_json::json!({"seeds": [format!("{base}/page")]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec.created_by.as_deref(), Some("owner"));
+        let listed = schedule_ls(&db).await.unwrap();
+        assert!(listed.iter().any(|r| r.id == rec.id));
+
+        // Fire via the real tick at the schedule's next_due instant,
+        // then execute the fired job to completion.
+        let store = open_platform_store(&db).await.unwrap();
+        let (auth, _owner) = platform_owner(&store).await?;
+        let jobs = JobService::new(std::sync::Arc::clone(&store), std::sync::Arc::new(auth));
+        let fired = jobs
+            .tick("test-tick", &WorkerConfig::default(), rec.next_due)
+            .await
+            .unwrap();
+        assert_eq!(fired.len(), 1, "fired: {fired:?}");
+        let mut cfg = WorkerConfig::default();
+        cfg.politeness_delay_secs = 0;
+        let executed = jobs
+            .run_worker_once("test-tick", &cfg, rec.next_due + 1)
+            .await
+            .unwrap()
+            .expect("one executed job");
+        assert_eq!(executed.job_id, fired[0]);
+        let items = store
+            .list_dataset_items_page("sched8", None, 10)
+            .await
+            .unwrap();
+        assert!(!items.is_empty(), "scheduled crawl wrote dataset items");
+
+        let removed = schedule_rm(&db, &rec.id).await.unwrap();
+        assert_eq!(removed.id, rec.id);
+        assert!(schedule_ls(&db).await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn dataset_export_writes_rows_and_reprocess_versions() {
+        let db = temp_db_path("dsx");
+        let store = open_platform_store(&db).await.unwrap();
+        store
+            .enqueue_job("job_seed8", "crawl", "{}", None, 1_782_000_000)
+            .await
+            .unwrap();
+        store
+            .create_dataset("ds_x8", "x8", 1_782_000_000)
+            .await
+            .unwrap();
+        let html = "<html><body><main><h1>Title X</h1></main></body></html>";
+        let snap = store
+            .put_snapshot(html.as_bytes(), Some("text/html"), 1_782_000_000)
+            .await
+            .unwrap();
+        store
+            .append_dataset_item_with_payload(
+                "job_seed8",
+                "x8",
+                "https://example.com/x",
+                &snap,
+                Some("{\"title\":\"X\"}"),
+                1_782_000_000,
+            )
+            .await
+            .unwrap();
+
+        let out = db.parent().unwrap().join("export.jsonl");
+        let (status, artefact) = dataset_export(&db, "x8", "jsonl", Some(&out))
+            .await
+            .unwrap();
+        assert_eq!(status.state.to_string(), "completed");
+        assert!(artefact.is_some());
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            text.contains("https://example.com/x"),
+            "export rows: {text}"
+        );
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"title": {"type": "string", "x-css": "h1"}},
+            "required": ["title"],
+        });
+        let (rstatus, version) = dataset_reprocess(&db, "x8", Some(schema), None, None, "css")
+            .await
+            .unwrap();
+        assert_eq!(rstatus.state.to_string(), "completed");
+        assert_eq!(version, Some(1));
+        let items = store
+            .list_dataset_items_page("x8@v1", None, 10)
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn monitor_and_webhook_lifecycle() {
+        let db = temp_db_path("monwh");
+        let rec = monitor_add(&db, vec!["https://example.com/".into()], 3, None)
+            .await
+            .unwrap();
+        let listed = monitor_ls(&db).await.unwrap();
+        assert!(listed.iter().any(|m| m.id == rec.id));
+        assert!(monitor_diffs(&db, &rec.id).await.unwrap().is_empty());
+
+        let hook = webhook_add(
+            &db,
+            "https://127.0.0.1/hook",
+            vec!["job.completed".to_string()],
+            "0123456789abcdef-secret".to_string(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(webhook_ls(&db)
+            .await
+            .unwrap()
+            .iter()
+            .any(|w| w.id == hook.id));
+        // http (non-https) registration is rejected by validation.
+        assert!(webhook_add(
+            &db,
+            "http://127.0.0.1/hook",
+            vec!["job.completed".to_string()],
+            "0123456789abcdef-secret".to_string(),
+            true,
+        )
+        .await
+        .is_err());
+        webhook_rm(&db, &hook.id).await.unwrap();
+        assert!(webhook_ls(&db).await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn auth_key_create_authenticate_revoke() {
+        let db = temp_db_path("auth");
+        let (principal, key) =
+            auth_key_create(&db, "agent8", vec!["job".to_string()], Some(100), None)
+                .await
+                .unwrap();
+        assert!(key.starts_with("nyx_"));
+        let store = open_platform_store(&db).await.unwrap();
+        let auth = PrincipalService::new(std::sync::Arc::clone(&store));
+        let authed = auth.authenticate(&key, 1_782_000_000).await.unwrap();
+        assert_eq!(authed.id, principal.id);
+        let listed = auth_key_list(&db).await.unwrap();
+        assert!(listed.iter().any(|p| p.id == principal.id));
+        auth_key_revoke(&db, "agent8").await.unwrap();
+        assert!(auth.authenticate(&key, 1_782_000_000).await.is_err());
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn store_gc_dry_run_then_trash_and_purge() {
+        let db = temp_db_path("gc");
+        let dir = db.parent().unwrap().to_path_buf();
+        let store = open_platform_store(&db).await.unwrap();
+        let kept = store
+            .put_snapshot(b"keep-me", Some("text/plain"), 1_782_000_000)
+            .await
+            .unwrap();
+        let blobs = dir.join("blobs");
+        let orphan_rel = format!("ff/ff/{}", "f".repeat(64));
+        let orphan_abs = blobs.join(&orphan_rel);
+        std::fs::create_dir_all(orphan_abs.parent().unwrap()).unwrap();
+        std::fs::write(&orphan_abs, b"orphan-bytes").unwrap();
+        let old_trash_file = blobs
+            .join(".trash")
+            .join("1000")
+            .join("aa")
+            .join("bb")
+            .join("a".repeat(64));
+        std::fs::create_dir_all(old_trash_file.parent().unwrap()).unwrap();
+        std::fs::write(&old_trash_file, b"ancient").unwrap();
+
+        let dry = store_gc(&db, true).await.unwrap();
+        assert_eq!(dry.orphan_blobs, 1, "dry report: {dry:?}");
+        assert!(orphan_abs.exists(), "dry-run moves nothing");
+
+        let real = store_gc(&db, false).await.unwrap();
+        assert_eq!(real.trashed_blobs, 1);
+        assert!(!orphan_abs.exists());
+        assert!(real.deleted_trash_files >= 1, "old trash swept: {real:?}");
+        let kept_rel = nyx_store::blob::blob_relpath(&kept).unwrap();
+        assert!(blobs.join(&kept_rel).exists(), "referenced blob kept");
+
+        // Purge: seed a page+item+frontier row for one URL sharing the
+        // kept snapshot, plus its own snapshot that becomes orphaned.
+        let gone_snap = store
+            .put_snapshot(b"erase-me", Some("text/plain"), 1_782_000_001)
+            .await
+            .unwrap();
+        store
+            .enqueue_job("job_purge8", "crawl", "{}", None, 1_782_000_001)
+            .await
+            .unwrap();
+        store
+            .enqueue_frontier(
+                "job_purge8",
+                &["https://example.com/erase-me".to_string()],
+                0,
+                1_782_000_001,
+            )
+            .await
+            .unwrap();
+        store
+            .append_dataset_item_with_payload(
+                "job_purge8",
+                "purgeds",
+                "https://example.com/erase-me",
+                &gone_snap,
+                None,
+                1_782_000_001,
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_page_baseline(
+                "job_purge8",
+                "https://example.com/erase-me",
+                "https://example.com/erase-me",
+                200,
+                &gone_snap,
+                42,
+                1_782_000_001,
+            )
+            .await
+            .unwrap();
+        let url_set = dir.join("urls.txt");
+        std::fs::write(&url_set, "# erase subject\nhttps://example.com/erase-me\n").unwrap();
+        let report = store_purge(&db, &url_set).await.unwrap();
+        assert_eq!(report.pages, 1, "purge: {report:?}");
+        assert_eq!(report.dataset_items, 1);
+        assert_eq!(report.frontier, 1);
+        assert_eq!(report.blobs_trashed, 1);
+        assert!(store
+            .sorted_page_urls("job_purge8")
+            .await
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn export_everything_manifest_and_refusal() {
+        let db = temp_db_path("exportall");
+        let dir = db.parent().unwrap().to_path_buf();
+        let store = open_platform_store(&db).await.unwrap();
+        store
+            .enqueue_job("job_exp8", "crawl", "{}", None, 1_782_000_000)
+            .await
+            .unwrap();
+        store
+            .create_dataset("ds_exp8", "exp8", 1_782_000_000)
+            .await
+            .unwrap();
+        let snap = store
+            .put_snapshot(b"export-body", Some("text/plain"), 1_782_000_000)
+            .await
+            .unwrap();
+        store
+            .append_dataset_item_with_payload(
+                "job_exp8",
+                "exp8",
+                "https://example.com/exp",
+                &snap,
+                Some("{\"k\":1}"),
+                1_782_000_000,
+            )
+            .await
+            .unwrap();
+        store
+            .append_audit("owner", "test.op", "job_exp8", "allow", "{}", 1_782_000_000)
+            .await
+            .unwrap();
+
+        let out_dir = dir.join("dump");
+        let manifest = export_everything(&db, &out_dir, false).await.unwrap();
+        assert_eq!(manifest.datasets.len(), 1);
+        assert!(manifest.jobs >= 1 && manifest.audit >= 1 && manifest.snapshots >= 1);
+        assert!(out_dir.join("manifest.json").exists());
+        let ds_text = std::fs::read_to_string(out_dir.join("datasets/exp8.jsonl")).unwrap();
+        assert!(ds_text.contains("https://example.com/exp"));
+        assert!(out_dir.join("jobs.jsonl").exists());
+        assert!(out_dir.join("audit.jsonl").exists());
+        assert_eq!(
+            std::fs::read_dir(out_dir.join("snapshots"))
+                .unwrap()
+                .count(),
+            manifest.snapshots
+        );
+        // Non-empty target without --force refuses.
+        assert!(export_everything(&db, &out_dir, false).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_toggle_config_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "nyx-cli-plugin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("nyx.toml");
+        set_config_value(&cfg, "plugin.css.enabled", "false").unwrap();
+        let map = load_config_from(&cfg).unwrap();
+        let registry = plugin_registry_with(&map);
+        let css = registry.iter().find(|p| p.id == "css").unwrap();
+        assert!(!css.enabled);
+        assert!(registry.iter().find(|p| p.id == "xpath").unwrap().enabled);
+        assert!(set_config_value(&cfg, "plugin.css.enabled", "maybe").is_err());
+        assert!(set_config_value(&cfg, "bogus.key", "x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

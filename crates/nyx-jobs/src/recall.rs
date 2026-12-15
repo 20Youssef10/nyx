@@ -19,6 +19,7 @@ use crate::JobError;
 pub async fn recall_text<S: StateStore>(
     store: &S,
     req: &RecallRequest,
+    dataset: Option<&str>,
 ) -> Result<RecallResult, JobError> {
     let tokens: Vec<String> = {
         let mut seen = std::collections::HashSet::new();
@@ -50,7 +51,19 @@ pub async fn recall_text<S: StateStore>(
     // Corpus (v0) with scanned caps to keep this bounded (see module docs).
     let mut by_snapshot: std::collections::HashMap<String, (f64, RecallHit)> =
         std::collections::HashMap::new();
-    let datasets = store.list_datasets().await?;
+    let datasets = match dataset {
+        Some(name_or_id) => {
+            let rec = store
+                .get_dataset_by_name(name_or_id)
+                .await?
+                .or(store.get_dataset_by_id(name_or_id).await?)
+                .ok_or_else(|| {
+                    JobError::InvalidRequest(format!("dataset '{name_or_id}' not found"))
+                })?;
+            vec![rec]
+        }
+        None => store.list_datasets().await?,
+    };
     let mut scanned = 0usize;
     for ds in &datasets {
         if scanned > 2000 {
@@ -108,7 +121,13 @@ pub async fn recall_text<S: StateStore>(
             after = Some((last.created_at, last.seq, last.url_key.clone()));
         }
     }
-    for snap in store.list_recent_snapshots(1000).await? {
+    // The uncovered-snapshot sweep only applies to unfiltered recall.
+    let recent = if dataset.is_none() {
+        store.list_recent_snapshots(1000).await?
+    } else {
+        Vec::new()
+    };
+    for snap in recent {
         if by_snapshot.contains_key(&snap.snapshot_id) {
             continue;
         }
