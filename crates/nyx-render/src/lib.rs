@@ -1526,7 +1526,19 @@ impl ChromiumCdpRuntime {
                 return Err(e);
             }
         };
-        // Sleeper holding the namespace open; its pid is the nsenter target.
+        // Sleeper holding the namespace open; it writes its own pid
+        // to a pidfile (shared /tmp mount) so the host knows the exact
+        // nsenter target without /proc netns scanning.
+        let wrapper_dir = std::env::temp_dir().join(format!(
+            "nyx-netns-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let pidfile = wrapper_dir.join("sleeper.pid");
+        let _ = std::fs::create_dir_all(&wrapper_dir);
         let sleeper_child = {
             let mut cmd = if use_sudo {
                 let mut c = tokio::process::Command::new("sudo");
@@ -1538,11 +1550,18 @@ impl ChromiumCdpRuntime {
             if use_sudo {
                 cmd.arg("ip");
             }
-            cmd.args(["netns", "exec", netns_name.as_str(), "sleep", "3600"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
+            cmd.args([
+                "netns",
+                "exec",
+                netns_name.as_str(),
+                "sh",
+                "-c",
+                &format!("printf %s $$ > {}; exec sleep 3600", pidfile.display()),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
         };
         let sleeper_child = match sleeper_child {
             Ok(child) => child,
@@ -1554,60 +1573,20 @@ impl ChromiumCdpRuntime {
                 )));
             }
         };
-        // Find a pid whose netns is the named one (the sleeper grandchild).
         let sleeper_pid = {
-            // /proc/<pid>/netns links to "net:[<inode>]", not the named
-            // path — compare inodes against /run/netns/<name>.
-            #[cfg(target_os = "linux")]
-            let target_ino = {
-                use std::os::unix::fs::MetadataExt;
-                std::fs::metadata(format!("/run/netns/{netns_name}"))
-                    .map(|m| m.ino())
-                    .ok()
-            };
             let mut found: Option<u32> = None;
             let deadline = Instant::now() + Duration::from_secs(15);
             while Instant::now() < deadline {
-                if let Ok(entries) = std::fs::read_dir("/proc") {
-                    for entry in entries.flatten() {
-                        let Ok(pid) = entry
-                            .file_name()
-                            .to_str()
-                            .and_then(|n| n.parse::<u32>().ok())
-                            .ok_or(())
-                        else {
-                            continue;
-                        };
-                        if let (Some(want), Ok(link)) =
-                            (target_ino, std::fs::read_link(entry.path().join("netns")))
-                        {
-                            let text = link.to_string_lossy().into_owned();
-                            let ino = text
-                                .strip_prefix("net:[")
-                                .and_then(|t| t.strip_suffix(']'))
-                                .and_then(|t| t.parse::<u64>().ok());
-                            if ino == Some(want) {
-                                found = Some(pid);
-                                break;
-                            }
-                        }
+                if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                    if let Ok(pid) = text.trim().parse::<u32>() {
+                        found = Some(pid);
+                        break;
                     }
-                }
-                if found.is_some() {
-                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             found
         };
-        let wrapper_dir = std::env::temp_dir().join(format!(
-            "nyx-netns-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
         let net = IsolatedNet {
             host_iface: host_iface.clone(),
             netns_name: netns_name.clone(),
