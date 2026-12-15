@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "scrape",
-      "description": "Fetch one URL and return clean, LLM-ready markdown plus metadata. Renders JavaScript when needed (render=auto). (Phase 0 spike stub: no engine wired yet.)",
+      "description": "Fetch one URL and return clean, LLM-ready markdown plus metadata. Renders JavaScript when needed (render=auto).",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "ScrapeRequest",
@@ -268,7 +268,7 @@
     },
     {
       "name": "crawl_start",
-      "description": "Start a polite site crawl as a job and return the job id; poll job_get for progress. (Phase 0 spike stub: no engine wired yet.)",
+      "description": "Start a polite site crawl as a job and return the job id; poll job_get for progress.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "StartCrawl",
@@ -451,7 +451,7 @@
     },
     {
       "name": "job_get",
-      "description": "Get the state and stats of a job by id. (Phase 0 spike stub: no engine wired yet.)",
+      "description": "Get the state and stats of a job by id.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "JobGetRequest",
@@ -465,6 +465,1034 @@
         },
         "required": [
           "id"
+        ]
+      }
+    },
+    {
+      "name": "job_list",
+      "description": "List jobs newest-first with optional state/op filters and cursor pagination.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "JobListParams",
+        "description": "`job_list` parameters.",
+        "type": "object",
+        "properties": {
+          "status": {
+            "description": "Filter by state name.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "op": {
+            "description": "Filter by op id.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "limit": {
+            "description": "Page size (default 50, max 200).",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          },
+          "cursor": {
+            "description": "Opaque cursor from a previous page.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        }
+      }
+    },
+    {
+      "name": "job_cancel",
+      "description": "Cancel a queued or running job by id.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "JobGetRequest",
+        "description": "`job.get` request.",
+        "type": "object",
+        "properties": {
+          "id": {
+            "description": "Job identifier (`job_…`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "map",
+      "description": "List links on a page without fetching bodies (cheap; use it to plan a crawl).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "MapRequest",
+        "description": "`map` request: URL → link graph without bodies.",
+        "type": "object",
+        "properties": {
+          "url": {
+            "description": "Seed URL.",
+            "type": "string"
+          },
+          "include": {
+            "description": "Optional glob filters applied to discovered links.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "respect_robots": {
+            "description": "Honour robots.txt. Default: `true`.",
+            "type": "boolean",
+            "default": true
+          }
+        },
+        "required": [
+          "url"
+        ]
+      }
+    },
+    {
+      "name": "extract",
+      "description": "Extract structured records from a URL or inline HTML by JSON Schema (deterministic ladder).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ExtractRequest",
+        "description": "`extract` request: a URL or inline HTML plus a JSON Schema.",
+        "type": "object",
+        "properties": {
+          "url": {
+            "description": "URL to fetch and extract from (mutually exclusive with `html`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "html": {
+            "description": "Inline HTML to extract from (mutually exclusive with `url`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema": {
+            "description": "JSON Schema (draft 2020-12) for the record."
+          },
+          "strategy": {
+            "description": "Extraction strategy. Default: `auto`.",
+            "type": "string",
+            "default": "auto"
+          }
+        },
+        "required": [
+          "schema"
+        ]
+      }
+    },
+    {
+      "name": "session_create",
+      "description": "Create a browser session (Phase 3; advertised, returns configuration_required until then).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "CreateSessionRequest",
+        "description": "`session.create` request.",
+        "type": "object",
+        "properties": {
+          "profile": {
+            "description": "Named persistent profile, when resuming or creating one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "budget_pages": {
+            "description": "Page budget for this session, when bounded.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "session_act",
+      "description": "Run ordered actions in a browser session (Phase 3; advertised, returns configuration_required until then).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "SessionActRequest",
+        "description": "`session.act` request: ordered actions, executed in order.",
+        "type": "object",
+        "properties": {
+          "actions": {
+            "description": "Actions to run in order.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/SessionAction"
+            }
+          }
+        },
+        "required": [
+          "actions"
+        ],
+        "$defs": {
+          "SessionAction": {
+            "description": "One interactive session action.",
+            "oneOf": [
+              {
+                "description": "Navigate to `url`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "navigate"
+                  },
+                  "url": {
+                    "description": "Target URL.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "url"
+                ]
+              },
+              {
+                "description": "Click `selector`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "click"
+                  },
+                  "selector": {
+                    "description": "CSS selector.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "selector"
+                ]
+              },
+              {
+                "description": "Fill `selector` with `text`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "fill"
+                  },
+                  "selector": {
+                    "description": "CSS selector.",
+                    "type": "string"
+                  },
+                  "text": {
+                    "description": "Text to fill.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "selector",
+                  "text"
+                ]
+              },
+              {
+                "description": "Wait for `selector`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "wait_for"
+                  },
+                  "selector": {
+                    "description": "CSS selector.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "selector"
+                ]
+              },
+              {
+                "description": "Extract the current page (Markdown/extraction per session options).",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "extract"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "description": "Capture a screenshot blob.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "screenshot"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "description": "Evaluate JavaScript (requires the `session:evaluate` grant scope).",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "evaluate"
+                  },
+                  "script": {
+                    "description": "Script source.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "script"
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "session_close",
+      "description": "Close a browser session (Phase 3; advertised, returns configuration_required until then).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "CloseSessionRequest",
+        "description": "`session.close` request.",
+        "type": "object",
+        "properties": {
+          "save_profile": {
+            "description": "Persist profile mutations before closing. Default: `false`.",
+            "type": "boolean",
+            "default": false
+          }
+        }
+      }
+    },
+    {
+      "name": "schedule_create",
+      "description": "Create a cron schedule that submits an operation when due (only nyx serve fires schedules).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "CreateScheduleRequest",
+        "description": "`schedule.create` request.",
+        "type": "object",
+        "properties": {
+          "op": {
+            "description": "Operation id to submit when due.",
+            "type": "string"
+          },
+          "spec": {
+            "description": "Operation spec payload.",
+            "default": null
+          },
+          "cron": {
+            "description": "Five-field cron expression.",
+            "type": "string"
+          },
+          "dataset": {
+            "description": "Dataset the submitted jobs write to, when bound.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op",
+          "cron"
+        ]
+      }
+    },
+    {
+      "name": "schedule_list",
+      "description": "List schedules.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "JobListParams",
+        "description": "`job_list` parameters.",
+        "type": "object",
+        "properties": {
+          "status": {
+            "description": "Filter by state name.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "op": {
+            "description": "Filter by op id.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "limit": {
+            "description": "Page size (default 50, max 200).",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          },
+          "cursor": {
+            "description": "Opaque cursor from a previous page.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        }
+      }
+    },
+    {
+      "name": "schedule_delete",
+      "description": "Delete a schedule by id.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ScheduleDeleteParams",
+        "description": "`schedule_delete` parameters.",
+        "type": "object",
+        "properties": {
+          "id": {
+            "description": "Schedule identifier.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "dataset_list",
+      "description": "List datasets with item counts.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "JobListParams",
+        "description": "`job_list` parameters.",
+        "type": "object",
+        "properties": {
+          "status": {
+            "description": "Filter by state name.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "op": {
+            "description": "Filter by op id.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "limit": {
+            "description": "Page size (default 50, max 200).",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          },
+          "cursor": {
+            "description": "Opaque cursor from a previous page.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        }
+      }
+    },
+    {
+      "name": "dataset_items",
+      "description": "Page through dataset items (url, snapshot_id, payload, seq) with a cursor.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "DatasetItemsParams",
+        "description": "`dataset_items` parameters.",
+        "type": "object",
+        "properties": {
+          "dataset": {
+            "description": "Dataset name or id.",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Page size (default 100, max 500).",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          },
+          "cursor": {
+            "description": "Opaque cursor (created_at:seq:url of the last row).",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "dataset"
+        ]
+      }
+    },
+    {
+      "name": "dataset_export",
+      "description": "Submit a dataset export job (jsonl|csv|parquet). Consequential: elicitation-gated.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "DatasetExportParams",
+        "description": "`dataset_export` parameters.",
+        "type": "object",
+        "properties": {
+          "dataset": {
+            "description": "Dataset name or id.",
+            "type": "string"
+          },
+          "format": {
+            "description": "Format: jsonl|csv|parquet (default jsonl).",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "dataset"
+        ]
+      }
+    },
+    {
+      "name": "dataset_reprocess",
+      "description": "Submit an offline reprocessing job over existing snapshots into a new dataset version. Consequential: elicitation-gated.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "DatasetReprocessParams",
+        "description": "`dataset_reprocess` parameters.",
+        "type": "object",
+        "properties": {
+          "dataset": {
+            "description": "Dataset name or id.",
+            "type": "string"
+          },
+          "schema": {
+            "description": "JSON Schema (draft 2020-12) for the new extraction.",
+            "default": null
+          },
+          "recipe_id": {
+            "description": "Recipe id (recipes table) when not supplying a schema.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "pipeline_version": {
+            "description": "Pipeline version (default: current).",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "strategy": {
+            "description": "Strategy (default auto; deterministic only).",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "dataset"
+        ]
+      }
+    },
+    {
+      "name": "recall",
+      "description": "Search your own snapshot corpus (never the web) and return cited chunks.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "RecallRequest",
+        "description": "`recall` request (FR-47, api-spec §3.5): synchronous search over the\ncaller's **own** snapshot/dataset corpus — never a web search.",
+        "type": "object",
+        "properties": {
+          "query": {
+            "description": "Free-text query.",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum hits to return. Default: 20.",
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "default": 20
+          },
+          "cursor": {
+            "description": "Cursor from a previous `RecallResult`, when paging.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    },
+    {
+      "name": "monitor_create",
+      "description": "Create a change monitor over target URLs (SimHash diff above threshold).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "CreateMonitorRequest",
+        "description": "`monitor.create` request.",
+        "type": "object",
+        "properties": {
+          "targets": {
+            "description": "Watched URLs.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "threshold": {
+            "description": "SimHash threshold. Default: 3.",
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "default": 3
+          },
+          "webhook_id": {
+            "description": "Webhook registration notified on change, when configured.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "targets"
+        ]
+      }
+    },
+    {
+      "name": "monitor_list",
+      "description": "List monitors.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "JobListParams",
+        "description": "`job_list` parameters.",
+        "type": "object",
+        "properties": {
+          "status": {
+            "description": "Filter by state name.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "op": {
+            "description": "Filter by op id.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "limit": {
+            "description": "Page size (default 50, max 200).",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          },
+          "cursor": {
+            "description": "Opaque cursor from a previous page.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        }
+      }
+    },
+    {
+      "name": "monitor_diffs",
+      "description": "List diff events for a monitor, newest first.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "MonitorDiffsParams",
+        "description": "`monitor_diffs` parameters.",
+        "type": "object",
+        "properties": {
+          "monitor_id": {
+            "description": "Monitor identifier.",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Page size (default 50, max 200).",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          },
+          "cursor": {
+            "description": "Opaque cursor.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "monitor_id"
+        ]
+      }
+    },
+    {
+      "name": "webhook_register",
+      "description": "Register an HTTPS webhook (secret is write-only, never returned). Consequential: elicitation-gated.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "CreateWebhookRequest",
+        "description": "`webhook.register` request (`webhook:register` scope required).\n`secret` is write-only: used as the HMAC signing key, never echoed.",
+        "type": "object",
+        "properties": {
+          "url": {
+            "description": "HTTPS delivery URL.",
+            "type": "string"
+          },
+          "events": {
+            "description": "Subscribed event names.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
+          "secret": {
+            "description": "Shared HMAC secret (write-only; hashed at rest in Batch 1 schema,\ndelivery signing reconciled in Batch 3 — see nyx-store).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "secret"
+        ]
+      }
+    },
+    {
+      "name": "webhook_list",
+      "description": "List enabled webhook registrations (secrets never included).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "JobListParams",
+        "description": "`job_list` parameters.",
+        "type": "object",
+        "properties": {
+          "status": {
+            "description": "Filter by state name.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "op": {
+            "description": "Filter by op id.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "limit": {
+            "description": "Page size (default 50, max 200).",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          },
+          "cursor": {
+            "description": "Opaque cursor from a previous page.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        }
+      }
+    },
+    {
+      "name": "webhook_revoke",
+      "description": "Revoke (disable or delete) a webhook registration.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "WebhookRevokeParams",
+        "description": "`webhook_revoke` parameters.",
+        "type": "object",
+        "properties": {
+          "id": {
+            "description": "Webhook identifier.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "principal_create",
+      "description": "Create a principal and mint its API key (returned once). Admin scope; consequential: elicitation-gated.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "CreatePrincipalRequest",
+        "description": "`principal.create` request (admin scope required; owner is implicit\nand cannot be created through this op).",
+        "type": "object",
+        "properties": {
+          "name": {
+            "description": "Human-readable unique name.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Identity kind (`agent` or `server`).",
+            "$ref": "#/$defs/PrincipalKind",
+            "default": "agent"
+          },
+          "scopes": {
+            "description": "Requested scopes (grants are never self-authorised by base scopes).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
+          "budget": {
+            "description": "Requested budget caps.",
+            "$ref": "#/$defs/Budget",
+            "default": {}
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "$defs": {
+          "PrincipalKind": {
+            "description": "Principal identity kind (security-and-compliance §10: the three kinds\nnever merge — there is no implicit escalation between them).",
+            "oneOf": [
+              {
+                "description": "Interactive local owner (CLI / loopback).",
+                "type": "string",
+                "const": "owner"
+              },
+              {
+                "description": "Provisioned agent principal (`nyx mcp --agent <name>`).",
+                "type": "string",
+                "const": "agent"
+              },
+              {
+                "description": "Server API-key principal.",
+                "type": "string",
+                "const": "server"
+              }
+            ]
+          },
+          "Budget": {
+            "description": "Daily budget caps for a principal (`None` = unlimited for that kind;\nthe owner principal is unlimited by default).",
+            "type": "object",
+            "properties": {
+              "max_pages_per_day": {
+                "description": "Maximum pages per day, when bounded.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint64",
+                "minimum": 0
+              },
+              "max_requests_per_day": {
+                "description": "Maximum requests (job submissions + sync ops) per day, when bounded.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint64",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "principal_list",
+      "description": "List non-revoked principals. Admin scope.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "JobListParams",
+        "description": "`job_list` parameters.",
+        "type": "object",
+        "properties": {
+          "status": {
+            "description": "Filter by state name.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "op": {
+            "description": "Filter by op id.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "limit": {
+            "description": "Page size (default 50, max 200).",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "default": null
+          },
+          "cursor": {
+            "description": "Opaque cursor from a previous page.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        }
+      }
+    },
+    {
+      "name": "principal_revoke",
+      "description": "Revoke a principal. Admin scope; consequential: elicitation-gated.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "PrincipalRevokeParams",
+        "description": "`principal_revoke` parameters.",
+        "type": "object",
+        "properties": {
+          "id": {
+            "description": "Principal identifier.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "answer",
+      "description": "Answer a question over a page with citations (Phase 3 LLM; advertised, returns configuration_required until configured).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "AnswerParams",
+        "description": "`answer` parameters (Phase 3 implementation; always advertised).",
+        "type": "object",
+        "properties": {
+          "question": {
+            "description": "Question to answer from the page(s).",
+            "type": "string"
+          },
+          "url": {
+            "description": "Optional source URL.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "question"
+        ]
+      }
+    },
+    {
+      "name": "search",
+      "description": "Web search via configured providers (advertised, returns configuration_required until a provider is configured).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "SearchParams",
+        "description": "`search` parameters (Phase 5 adapters; always advertised).",
+        "type": "object",
+        "properties": {
+          "query": {
+            "description": "Search query.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
         ]
       }
     }
