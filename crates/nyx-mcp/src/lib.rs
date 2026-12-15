@@ -612,13 +612,6 @@ impl NyxMcp {
         );
         let params_hash =
             sha256_hex(&serde_json::to_string(&request.arguments).unwrap_or_default());
-        eprintln!(
-            "[nyx-mcp gate] peer_info_version={:?} modes={:?}",
-            ctx.peer
-                .peer_info()
-                .map(|info| format!("{:?}", info.protocol_version)),
-            ctx.peer.supported_elicitation_modes()
-        );
         let is_2026 = ctx
             .peer
             .peer_info()
@@ -2093,76 +2086,49 @@ impl NyxMcp {
         };
         let limit = req.limit.clamp(1, 100) as usize;
         let store = &self.services.store;
-        let datasets = store.list_datasets().await?;
+        // Corpus = operator-local snapshots (sync scrapes persist
+        // snapshots without dataset items; older item payloads ride
+        // along via their snapshot blobs too). Cap scanned snapshots.
+        let snapshots = store.list_recent_snapshots(1000).await?;
         let mut scored: Vec<(f64, String, RecallHit)> = Vec::new();
-        let mut blob_cache: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        let mut scanned = 0usize;
-        'outer: for ds in &datasets {
-            let mut after: Option<(i64, i64, String)> = None;
-            loop {
-                let page = store
-                    .list_dataset_items_page(&ds.name, after.clone(), 200)
-                    .await?;
-                if page.is_empty() {
-                    break;
+        for snap in &snapshots {
+            let blob_text = store
+                .get_snapshot_body(&snap.snapshot_id)
+                .await?
+                .map(|b| {
+                    let text = String::from_utf8_lossy(&b).into_owned();
+                    text.chars().take(32_768).collect::<String>()
+                })
+                .unwrap_or_default();
+            let url = store
+                .page_url_by_snapshot(&snap.snapshot_id)
+                .await?
+                .unwrap_or_default();
+            let haystack = format!("{url} {blob_text}").to_lowercase();
+            let mut matched = 0usize;
+            let mut occurrences = 0usize;
+            for tok in &tokens {
+                let hits = haystack.matches(tok.as_str()).count();
+                if hits > 0 {
+                    matched += 1;
+                    occurrences += hits.min(20);
                 }
-                for item in &page {
-                    scanned += 1;
-                    if scanned > 2000 {
-                        break 'outer;
-                    }
-                    let blob_text = match blob_cache.get(&item.snapshot_id) {
-                        Some(t) => t.clone(),
-                        None => {
-                            let text = store
-                                .get_snapshot_body(&item.snapshot_id)
-                                .await?
-                                .map(|b| {
-                                    let s = String::from_utf8_lossy(&b).into_owned();
-                                    s.chars().take(32_768).collect::<String>()
-                                })
-                                .unwrap_or_default();
-                            blob_cache.insert(item.snapshot_id.clone(), text.clone());
-                            text
-                        }
-                    };
-                    let haystack = format!(
-                        "{} {} {}",
-                        item.url_key,
-                        item.payload.as_deref().unwrap_or(""),
-                        blob_text
-                    )
-                    .to_lowercase();
-                    let mut matched = 0usize;
-                    let mut occurrences = 0usize;
-                    for tok in &tokens {
-                        let hits = haystack.matches(tok.as_str()).count();
-                        if hits > 0 {
-                            matched += 1;
-                            occurrences += hits.min(20);
-                        }
-                    }
-                    if matched == 0 {
-                        continue;
-                    }
-                    let score = matched as f64 / tokens.len() as f64 + occurrences as f64 * 0.001;
-                    let snippet =
-                        make_snippet(&haystack, &tokens).unwrap_or_else(|| item.url_key.clone());
-                    scored.push((
-                        score,
-                        item.url_key.clone(),
-                        RecallHit {
-                            snapshot_id: item.snapshot_id.clone(),
-                            url: item.url_key.clone(),
-                            score,
-                            snippet,
-                        },
-                    ));
-                }
-                let last = page.last().expect("non-empty page");
-                after = Some((last.created_at, last.seq, last.url_key.clone()));
             }
+            if matched == 0 {
+                continue;
+            }
+            let score = matched as f64 / tokens.len() as f64 + occurrences as f64 * 0.001;
+            let snippet = make_snippet(&haystack, &tokens).unwrap_or_else(|| url.clone());
+            scored.push((
+                score,
+                url.clone(),
+                RecallHit {
+                    snapshot_id: snap.snapshot_id.clone(),
+                    url,
+                    score,
+                    snippet,
+                },
+            ));
         }
         scored.sort_by(|a, b| {
             b.0.partial_cmp(&a.0)
