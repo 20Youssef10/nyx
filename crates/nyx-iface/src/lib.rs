@@ -685,6 +685,343 @@ pub struct ArtifactRef {
 }
 
 // ---------------------------------------------------------------------------
+// platform tier (Phase 2 Batch 1: principals, schedules, datasets,
+// monitors, webhooks, recall — FR-28..33, FR-46..48; api-spec §2/§3.5/§4)
+// ---------------------------------------------------------------------------
+
+/// Principal identity kind (security-and-compliance §10: the three kinds
+/// never merge — there is no implicit escalation between them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalKind {
+    /// Interactive local owner (CLI / loopback).
+    Owner,
+    /// Provisioned agent principal (`nyx mcp --agent <name>`).
+    Agent,
+    /// Server API-key principal.
+    Server,
+}
+
+/// Daily budget caps for a principal (`None` = unlimited for that kind;
+/// the owner principal is unlimited by default).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct Budget {
+    /// Maximum pages per day, when bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pages_per_day: Option<u64>,
+    /// Maximum requests (job submissions + sync ops) per day, when bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests_per_day: Option<u64>,
+}
+
+/// A principal (human or agent identity, or the local owner).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct Principal {
+    /// Principal identifier (`prn_…`).
+    pub id: String,
+    /// Human-readable unique name.
+    pub name: String,
+    /// Identity kind.
+    pub kind: PrincipalKind,
+    /// Granted scopes: base (`scrape`, `crawl`, `extract`, `session`,
+    /// `job`, `dataset`, `monitor`) plus grant scopes from
+    /// security-and-compliance §10 (`net:private`, `dataset:export`,
+    /// `webhook:register`, `admin`, …).
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Daily budget caps.
+    #[serde(default)]
+    pub budget: Budget,
+    /// Creation timestamp (RFC 3339 UTC).
+    pub created_at: String,
+    /// Whether the principal has been revoked.
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+/// `principal.create` request (admin scope required; owner is implicit
+/// and cannot be created through this op).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CreatePrincipalRequest {
+    /// Human-readable unique name.
+    pub name: String,
+    /// Identity kind (`agent` or `server`).
+    #[serde(default = "default_principal_kind")]
+    pub kind: PrincipalKind,
+    /// Requested scopes (grants are never self-authorised by base scopes).
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Requested budget caps.
+    #[serde(default)]
+    pub budget: Budget,
+}
+
+fn default_principal_kind() -> PrincipalKind {
+    PrincipalKind::Agent
+}
+
+/// Result of principal creation. `api_key` is the plaintext
+/// `nyx_<token>` credential, returned **once** at creation: only its
+/// argon2id hash is stored, so it cannot be recovered afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CreatedPrincipal {
+    /// The created principal.
+    pub principal: Principal,
+    /// Plaintext API key (`nyx_…`), shown once.
+    pub api_key: String,
+}
+
+/// A schedule: a cron (or interval, see `nyx-jobs` dual-read) trigger
+/// that submits an operation (api-spec §3.5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct Schedule {
+    /// Schedule identifier.
+    pub id: String,
+    /// Operation id the schedule submits.
+    pub op: String,
+    /// Operation spec payload.
+    pub spec: Value,
+    /// Five-field cron expression (empty for legacy interval-only rows).
+    #[serde(default)]
+    pub cron: String,
+    /// Dataset the submitted jobs write to, when bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<String>,
+    /// Whether the schedule fires when due.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Next due instant (RFC 3339 UTC), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_due: Option<String>,
+    /// Creation timestamp (RFC 3339 UTC).
+    pub created_at: String,
+}
+
+/// `schedule.create` request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CreateScheduleRequest {
+    /// Operation id to submit when due.
+    pub op: String,
+    /// Operation spec payload.
+    #[serde(default)]
+    pub spec: Value,
+    /// Five-field cron expression.
+    pub cron: String,
+    /// Dataset the submitted jobs write to, when bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<String>,
+}
+
+/// A first-class dataset entity (named append-log, ACL-enforced).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct Dataset {
+    /// Dataset identifier.
+    pub id: String,
+    /// Dataset name (unique).
+    pub name: String,
+    /// Number of items currently in the dataset.
+    pub item_count: u64,
+    /// Creation timestamp (RFC 3339 UTC).
+    pub created_at: String,
+    /// Last-update timestamp (RFC 3339 UTC).
+    pub updated_at: String,
+}
+
+/// Dataset export format (api-spec §3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DatasetExportFormat {
+    /// JSON Lines.
+    Jsonl,
+    /// Comma-separated values.
+    Csv,
+    /// Apache Parquet.
+    Parquet,
+}
+
+/// `dataset.export` request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct DatasetExportRequest {
+    /// Target format.
+    #[serde(default)]
+    pub format: DatasetExportFormat,
+}
+
+impl Default for DatasetExportFormat {
+    fn default() -> Self {
+        DatasetExportFormat::Jsonl
+    }
+}
+
+/// `dataset.reprocess` request (FR-46, api-spec §3.5):
+/// `{schema?, recipe?, pipeline_version?, strategy?}` — offline re-run
+/// over the dataset's existing snapshots into a new dataset version.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ReprocessRequest {
+    /// JSON Schema (draft 2020-12) for the new extraction, when changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<Value>,
+    /// Recipe identifier to re-apply, when not supplying a schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_id: Option<String>,
+    /// Pipeline version to re-run under (defaults to current).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_version: Option<String>,
+    /// Extraction strategy. Default: `auto`.
+    #[serde(default = "default_strategy")]
+    pub strategy: String,
+}
+
+fn default_monitor_threshold() -> u32 {
+    3
+}
+
+/// A monitor: change watching over targets (FR-32).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct Monitor {
+    /// Monitor identifier.
+    pub id: String,
+    /// Watched URLs (or a dataset reference, resolved by the service).
+    pub targets: Vec<String>,
+    /// SimHash distance threshold; a change fires when distance >
+    /// threshold (default 3).
+    #[serde(default = "default_monitor_threshold")]
+    pub threshold: u32,
+    /// Webhook registration notified on change, when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_id: Option<String>,
+    /// Whether the monitor is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Creation timestamp (RFC 3339 UTC).
+    pub created_at: String,
+}
+
+/// `monitor.create` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CreateMonitorRequest {
+    /// Watched URLs.
+    pub targets: Vec<String>,
+    /// SimHash threshold. Default: 3.
+    #[serde(default = "default_monitor_threshold")]
+    pub threshold: u32,
+    /// Webhook registration notified on change, when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_id: Option<String>,
+}
+
+/// One detected change (structured diff event, FR-32).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct DiffEvent {
+    /// Diff identifier.
+    pub id: String,
+    /// Owning monitor.
+    pub monitor_id: String,
+    /// Changed URL.
+    pub url: String,
+    /// Snapshot before the change.
+    pub snapshot_before: String,
+    /// Snapshot after the change.
+    pub snapshot_after: String,
+    /// SimHash hamming distance between the two snapshots.
+    pub simhash_distance: u32,
+    /// Detection timestamp (RFC 3339 UTC).
+    pub created_at: String,
+}
+
+/// A registered HTTPS webhook (api-spec §3.5). The registration secret is
+/// write-only: it is accepted at creation and never returned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct WebhookRegistration {
+    /// Webhook identifier.
+    pub id: String,
+    /// HTTPS delivery URL.
+    pub url: String,
+    /// Subscribed event names (api-spec §7 catalog).
+    pub events: Vec<String>,
+    /// Creation timestamp (RFC 3339 UTC).
+    pub created_at: String,
+    /// Whether delivery is enabled (false once dead-lettered/exhausted).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// `webhook.register` request (`webhook:register` scope required).
+/// `secret` is write-only: used as the HMAC signing key, never echoed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CreateWebhookRequest {
+    /// HTTPS delivery URL.
+    pub url: String,
+    /// Subscribed event names.
+    #[serde(default)]
+    pub events: Vec<String>,
+    /// Shared HMAC secret (write-only; hashed at rest in Batch 1 schema,
+    /// delivery signing reconciled in Batch 3 — see nyx-store).
+    pub secret: String,
+}
+
+fn default_recall_limit() -> u32 {
+    20
+}
+
+/// `recall` request (FR-47, api-spec §3.5): synchronous search over the
+/// caller's **own** snapshot/dataset corpus — never a web search.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RecallRequest {
+    /// Free-text query.
+    pub query: String,
+    /// Maximum hits to return. Default: 20.
+    #[serde(default = "default_recall_limit")]
+    pub limit: u32,
+    /// Cursor from a previous `RecallResult`, when paging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// One recall hit: a cited chunk from the caller's own corpus.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RecallHit {
+    /// Content-addressed snapshot the chunk came from.
+    pub snapshot_id: String,
+    /// URL the snapshot was fetched from.
+    pub url: String,
+    /// Ranking score (BM25/FTS-class; higher is more relevant).
+    pub score: f64,
+    /// Matching text snippet (page-derived:
+    /// `source_trust: untrusted_web_content` applies).
+    pub snippet: String,
+}
+
+/// `recall` result page (api-spec §3.5 cursor page shape).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RecallResult {
+    /// Ranked hits.
+    #[serde(default)]
+    pub hits: Vec<RecallHit>,
+    /// Cursor for the next page, when more remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
 // errors (api-spec §8: one shape everywhere)
 // ---------------------------------------------------------------------------
 
@@ -782,6 +1119,56 @@ mod tests {
         let json = serde_json::to_value(&body).unwrap();
         assert_eq!(json["error"]["code"], "configuration_required");
         assert_eq!(json["error"]["status"], 503);
+    }
+
+    #[test]
+    fn platform_types_serde_shapes() {
+        let p: Principal = serde_json::from_str(
+            r#"{"id":"prn_1","name":"agent-a","kind":"agent","scopes":["job"],"budget":{"max_pages_per_day":100},"created_at":"2026-12-15T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(p.kind, PrincipalKind::Agent);
+        assert_eq!(p.budget.max_pages_per_day, Some(100));
+        assert_eq!(p.budget.max_requests_per_day, None);
+        assert!(!p.revoked);
+
+        let s: Schedule = serde_json::from_str(
+            r#"{"id":"sch_1","op":"crawl","spec":{},"cron":"0 9 * * *","created_at":"2026-12-15T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(s.enabled);
+        assert_eq!(s.next_due, None);
+
+        let w: CreateWebhookRequest =
+            serde_json::from_str(r#"{"url":"https://example.com/hook","secret":"s3cr3t"}"#)
+                .unwrap();
+        assert_eq!(w.secret, "s3cr3t");
+        // The registration type has no secret field: serialisation can
+        // never echo one back.
+        let reg = WebhookRegistration {
+            id: "wh_1".into(),
+            url: w.url.clone(),
+            events: w.events.clone(),
+            created_at: "2026-12-15T00:00:00Z".into(),
+            enabled: true,
+        };
+        let json = serde_json::to_value(&reg).unwrap();
+        assert!(json.get("secret").is_none());
+
+        let r: RecallRequest = serde_json::from_str(r#"{"query":"pricing"}"#).unwrap();
+        assert_eq!(r.limit, 20);
+        assert_eq!(r.cursor, None);
+
+        let rp: ReprocessRequest = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(rp.strategy, "auto");
+        assert_eq!(rp.recipe_id, None);
+
+        let m: CreateMonitorRequest =
+            serde_json::from_str(r#"{"targets":["https://example.com"]}"#).unwrap();
+        assert_eq!(m.threshold, 3);
+
+        let e: DatasetExportRequest = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(e.format, DatasetExportFormat::Jsonl);
     }
 
     #[test]
