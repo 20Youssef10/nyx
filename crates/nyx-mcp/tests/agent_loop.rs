@@ -18,7 +18,7 @@ use nyx_fetch::FetchOptions;
 use nyx_iface::{Budget, CreatePrincipalRequest, Principal, PrincipalKind};
 use nyx_jobs::WorkerConfig;
 use nyx_mcp::{McpServices, NyxMcp};
-use nyx_store::{now_unix, StateStore};
+use nyx_store::{now_unix, AuthStore as _, StateStore};
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, ElicitRequestParams,
     ElicitResult, ElicitationAction, Implementation, ProtocolVersion,
@@ -803,16 +803,11 @@ async fn agent_loop_pack() {
 
     macro_rules! run {
         ($name:expr, $fut:expr) => {{
-            let (tokens, res) = match $fut.await {
-                Ok((t, note)) => (t, Ok::<(), String>(note)),
-                Err((t, note)) => (t, Err::<(), String>(note)),
+            let (tokens, passed, note) = match $fut.await {
+                Ok((t, note)) => (t, true, note),
+                Err((t, note)) => (t, false, note),
             };
-            results.push((
-                $name.to_string(),
-                res.is_ok(),
-                tokens,
-                res.unwrap_or_else(|e| e),
-            ));
+            results.push(($name.to_string(), passed, tokens, note));
         }};
     }
 
