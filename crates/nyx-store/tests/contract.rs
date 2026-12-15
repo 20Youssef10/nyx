@@ -436,7 +436,7 @@ async fn monitors_diffs_insert_and_page() {
         })
         .await
         .unwrap();
-    for i in 0..3 {
+    for i in 0..3i64 {
         h.store
             .append_diff(&DiffRecord {
                 id: uid("dif"),
@@ -444,7 +444,7 @@ async fn monitors_diffs_insert_and_page() {
                 url: "https://example.com/x".to_string(),
                 snapshot_before: format!("sha256:before{i}"),
                 snapshot_after: format!("sha256:after{i}"),
-                simhash_distance: 5 + i,
+                simhash_distance: (5 + i) as u32,
                 created_at: T0 + i,
             })
             .await
