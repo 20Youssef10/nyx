@@ -305,7 +305,7 @@ async fn agent_loop_skeleton_scenarios_a_b_c() {
             "job did not complete in time; last: {body}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    };
     assert_eq!(final_status["stats"]["pages"], 3);
 
     // Direct store read (fresh connection): page rows persisted.
