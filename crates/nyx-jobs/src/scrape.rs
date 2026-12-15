@@ -55,6 +55,8 @@ pub enum JobError {
     ConfigurationRequired(String),
     /// Caller request is malformed for this op (HTTP 400).
     InvalidRequest(String),
+    /// Internal execution failure (HTTP 500).
+    Internal(String),
 }
 
 impl std::fmt::Display for JobError {
@@ -65,6 +67,7 @@ impl std::fmt::Display for JobError {
             JobError::Auth(e) => write!(f, "{e}"),
             JobError::ConfigurationRequired(m) => write!(f, "{m}"),
             JobError::InvalidRequest(m) => write!(f, "{m}"),
+            JobError::Internal(m) => write!(f, "internal error: {m}"),
         }
     }
 }
@@ -104,6 +107,7 @@ impl JobError {
             JobError::Auth(AuthError::Hash(_) | AuthError::Store(_)) => "internal",
             JobError::ConfigurationRequired(_) => "configuration_required",
             JobError::InvalidRequest(_) => "invalid_request",
+            JobError::Internal(_) => "internal",
         }
     }
 
@@ -124,18 +128,19 @@ impl JobError {
             JobError::Auth(AuthError::Hash(_) | AuthError::Store(_)) => 500,
             JobError::ConfigurationRequired(_) => 503,
             JobError::InvalidRequest(_) => 400,
+            JobError::Internal(_) => 500,
         }
     }
 
     /// Whether retrying may succeed.
     pub fn retryable(&self) -> bool {
-        match self {
+        matches!(
+            self,
             JobError::Fetch(FetchError::Timeout)
-            | JobError::Fetch(FetchError::Http(_))
-            | JobError::Fetch(FetchError::TooManyRedirects) => true,
-            JobError::Store(StoreError::Busy) => true,
-            _ => false,
-        }
+                | JobError::Fetch(FetchError::Http(_))
+                | JobError::Fetch(FetchError::TooManyRedirects)
+                | JobError::Store(StoreError::Busy)
+        )
     }
 
     /// Actionable hint, when one exists.
@@ -213,7 +218,9 @@ pub struct MapExecutionOptions {
     pub exclude: Vec<String>,
 }
 
-fn host_of(url: &str) -> String {
+/// Host part of an absolute URL (lowercased, port/brackets stripped) —
+/// used for SSRF-grant host matching.
+pub fn host_of_url(url: &str) -> String {
     let Some(rest) = url.split("://").nth(1) else {
         return String::new();
     };
@@ -308,11 +315,11 @@ async fn execute_scrape_inner(
         None => None,
     };
 
-    let final_host = host_of(&outcome.final_url);
+    let final_host = host_of_url(&outcome.final_url);
     let internal = extraction
         .links
         .iter()
-        .filter(|link| host_of(link) == final_host)
+        .filter(|link| host_of_url(link) == final_host)
         .count() as u64;
     let total = extraction.links.len() as u64;
     let markdown_chars = extraction.markdown.chars().count() as u64;
