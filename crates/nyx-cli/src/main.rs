@@ -190,6 +190,82 @@ enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Dataset operations on the embedded engine (Batch 3):
+    /// ls | items <name|id> | export <name> [--fmt] [--out]
+    /// | reprocess <name|id> [--schema f|--recipe id] [--strategy s].
+    Dataset {
+        /// Action: ls|items|export|reprocess.
+        action: String,
+        /// Dataset name or id (items/export/reprocess).
+        name: Option<String>,
+        /// Export format: jsonl|csv|parquet (default jsonl).
+        #[arg(long = "fmt")]
+        format: Option<String>,
+        /// Export output file (default: artefact id only).
+        #[arg(long)]
+        out: Option<String>,
+        /// Reprocess JSON Schema file.
+        #[arg(long)]
+        schema: Option<String>,
+        /// Reprocess recipe id (recipes table).
+        #[arg(long)]
+        recipe: Option<String>,
+        /// Reprocess strategy (default auto; deterministic only).
+        #[arg(long)]
+        strategy: Option<String>,
+        /// Reprocess pipeline version.
+        #[arg(long = "pipeline-version")]
+        pipeline_version: Option<String>,
+        /// Items page limit (default 100).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Monitor operations (Batch 3): ls | add <url>... | diffs <id>.
+    Monitor {
+        /// Action: ls|add|diffs.
+        action: String,
+        /// Target URLs (add) or monitor id (diffs).
+        #[arg(required = false, num_args = 0..)]
+        targets: Vec<String>,
+        /// SimHash threshold (default 3).
+        #[arg(long)]
+        threshold: Option<u32>,
+        /// Webhook registration notified on change.
+        #[arg(long = "webhook-id")]
+        webhook_id: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Webhook operations (Batch 3): ls | add <https-url> --event E...
+    /// --secret S|--secret-env VAR | rm <id>.
+    Webhook {
+        /// Action: ls|add|rm.
+        action: String,
+        /// URL (add) or webhook id (rm).
+        target: Option<String>,
+        /// Subscribed event names (repeatable).
+        #[arg(long = "event")]
+        events: Vec<String>,
+        /// HMAC secret (prefer --secret-env; never printed back).
+        #[arg(long)]
+        secret: Option<String>,
+        /// Environment variable holding the HMAC secret.
+        #[arg(long = "secret-env")]
+        secret_env: Option<String>,
+        /// Registration-time private-host entitlement for this host.
+        #[arg(long = "allow-private-host")]
+        allow_private_host: Vec<String>,
+        /// Recorded reason for --allow-private-host (required with it).
+        #[arg(long = "allow-private-reason")]
+        allow_private_reason: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Start the REST API + Studio server (default `127.0.0.1:7410`).
     Serve {
         /// Listen address.
@@ -347,7 +423,15 @@ fn parse_format(value: &Option<String>) -> Vec<OutputFormat> {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn platform_exit(e: &nyx_cli::PlatformCliError) -> i32 {
+    match e {
+        nyx_cli::PlatformCliError::Store(_) => 5,
+        nyx_cli::PlatformCliError::Message(_) => 2,
+        nyx_cli::PlatformCliError::Jobs(_) | nyx_cli::PlatformCliError::Auth(_) => 3,
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         None => {
@@ -797,6 +881,359 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Ok(())
                     }
                 },
+            }
+        }
+        Some(Command::Dataset {
+            action,
+            name,
+            format,
+            out,
+            schema,
+            recipe,
+            strategy,
+            pipeline_version,
+            limit,
+            json,
+        }) => {
+            let db_path = nyx_cli::default_db_path();
+            let usage = |msg: &str| -> ! {
+                eprintln!("nyx dataset: {msg}");
+                std::process::exit(2);
+            };
+            match action.as_str() {
+                "ls" => match nyx_cli::dataset_ls(&db_path).await {
+                    Ok(rows) => {
+                        if json {
+                            let items: Vec<_> = rows
+                                .iter()
+                                .map(|r| {
+                                    serde_json::json!({
+                                        "id": r.id, "name": r.name,
+                                        "item_count": r.item_count,
+                                        "created_at": nyx_auth::rfc3339(r.created_at),
+                                        "updated_at": nyx_auth::rfc3339(r.updated_at),
+                                    })
+                                })
+                                .collect();
+                            println!("{}", serde_json::json!(items));
+                        } else {
+                            for r in &rows {
+                                println!("{}\t{}\titems={}", r.name, r.id, r.item_count);
+                            }
+                            if rows.is_empty() {
+                                println!("(no datasets)");
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx dataset ls failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                },
+                "items" => {
+                    let Some(name) = &name else {
+                        usage("items requires <name|id>");
+                    };
+                    match nyx_cli::dataset_items(&db_path, name, limit.unwrap_or(100)).await {
+                        Ok(rows) => {
+                            for r in &rows {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "url": r.url_key,
+                                        "snapshot_id": r.snapshot_id,
+                                        "payload": r.payload.as_deref()
+                                            .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+                                            .unwrap_or(serde_json::Value::Null),
+                                        "seq": r.seq,
+                                    })
+                                );
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            eprintln!("nyx dataset items failed: {e}");
+                            std::process::exit(platform_exit(&e));
+                        }
+                    }
+                }
+                "export" => {
+                    let Some(name) = &name else {
+                        usage("export requires <name|id>");
+                    };
+                    let fmt = format.as_deref().unwrap_or("jsonl").to_string();
+                    let out_path = out.as_deref().map(std::path::Path::new);
+                    match nyx_cli::dataset_export(&db_path, name, &fmt, out_path).await {
+                        Ok((status, artefact)) => {
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "job_id": status.id,
+                                        "state": format!("{:?}", status.state).to_lowercase(),
+                                        "format": fmt,
+                                        "bytes": artefact.as_ref().map(|b| b.len()),
+                                        "out": out,
+                                    })
+                                );
+                            } else if let Some(path) = &out {
+                                println!("exported {fmt} -> {path} (job {})", status.id);
+                            } else {
+                                println!(
+                                    "export {fmt} job {} state {:?} (use --out to save bytes)",
+                                    status.id, status.state
+                                );
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            eprintln!("nyx dataset export failed: {e}");
+                            std::process::exit(platform_exit(&e));
+                        }
+                    }
+                }
+                "reprocess" => {
+                    let Some(name) = &name else {
+                        usage("reprocess requires <name|id>");
+                    };
+                    let schema_value = match (&schema, &recipe) {
+                        (Some(path), _) => match std::fs::read_to_string(path) {
+                            Ok(text) => match serde_json::from_str(&text) {
+                                Ok(v) => Some(v),
+                                Err(e) => usage(&format!("invalid schema file: {e}")),
+                            },
+                            Err(e) => usage(&format!("read schema: {e}")),
+                        },
+                        (None, _) => None,
+                    };
+                    match nyx_cli::dataset_reprocess(
+                        &db_path,
+                        name,
+                        schema_value,
+                        recipe.clone(),
+                        pipeline_version.clone(),
+                        strategy.as_deref().unwrap_or("auto"),
+                    )
+                    .await
+                    {
+                        Ok((status, version_seq)) => {
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::json!({
+                                        "job_id": status.id,
+                                        "state": format!("{:?}", status.state).to_lowercase(),
+                                        "version_seq": version_seq,
+                                    })
+                                );
+                            } else {
+                                println!(
+                                    "reprocess job {} state {:?} version_seq {:?}",
+                                    status.id, status.state, version_seq
+                                );
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            eprintln!("nyx dataset reprocess failed: {e}");
+                            std::process::exit(platform_exit(&e));
+                        }
+                    }
+                }
+                other => usage(&format!(
+                    "unknown dataset action '{other}' (ls|items|export|reprocess)"
+                )),
+            }
+        }
+        Some(Command::Monitor {
+            action,
+            targets,
+            threshold,
+            webhook_id,
+            json,
+        }) => {
+            let db_path = nyx_cli::default_db_path();
+            let usage = |msg: &str| -> ! {
+                eprintln!("nyx monitor: {msg}");
+                std::process::exit(2);
+            };
+            match action.as_str() {
+                "ls" => match nyx_cli::monitor_ls(&db_path).await {
+                    Ok(rows) => {
+                        if json {
+                            let items: Vec<_> = rows
+                                .iter()
+                                .map(|r| {
+                                    serde_json::json!({
+                                        "id": r.id, "targets": r.targets,
+                                        "threshold": r.threshold,
+                                        "webhook_id": r.webhook_id,
+                                        "enabled": r.enabled,
+                                        "last_checked_at": r.last_checked_at,
+                                        "last_error": r.last_error,
+                                    })
+                                })
+                                .collect();
+                            println!("{}", serde_json::json!(items));
+                        } else {
+                            for r in &rows {
+                                println!(
+                                    "{}\t{} (threshold {}, enabled={})",
+                                    r.id,
+                                    r.targets.join(","),
+                                    r.threshold,
+                                    r.enabled
+                                );
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx monitor ls failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                },
+                "add" => {
+                    match nyx_cli::monitor_add(
+                        &db_path,
+                        targets.clone(),
+                        threshold.unwrap_or(3),
+                        webhook_id.clone(),
+                    )
+                    .await
+                    {
+                        Ok(rec) => {
+                            println!("monitor {} created ({} targets)", rec.id, rec.targets.len());
+                            Ok(())
+                        }
+                        Err(e) => {
+                            eprintln!("nyx monitor add failed: {e}");
+                            std::process::exit(platform_exit(&e));
+                        }
+                    }
+                }
+                "diffs" => {
+                    let Some(id) = targets.first() else {
+                        usage("diffs requires <monitor-id>");
+                    };
+                    match nyx_cli::monitor_diffs(&db_path, id).await {
+                        Ok(rows) => {
+                            for r in &rows {
+                                println!(
+                                    "{} {} {} distance={} {} -> {}",
+                                    r.id,
+                                    nyx_auth::rfc3339(r.created_at),
+                                    r.url,
+                                    r.simhash_distance,
+                                    r.snapshot_before,
+                                    r.snapshot_after
+                                );
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            eprintln!("nyx monitor diffs failed: {e}");
+                            std::process::exit(platform_exit(&e));
+                        }
+                    }
+                }
+                other => usage(&format!("unknown monitor action '{other}' (ls|add|diffs)")),
+            }
+        }
+        Some(Command::Webhook {
+            action,
+            target,
+            events,
+            secret,
+            secret_env,
+            allow_private_host,
+            allow_private_reason,
+            json,
+        }) => {
+            let db_path = nyx_cli::default_db_path();
+            let usage = |msg: &str| -> ! {
+                eprintln!("nyx webhook: {msg}");
+                std::process::exit(2);
+            };
+            match action.as_str() {
+                "ls" => match nyx_cli::webhook_ls(&db_path).await {
+                    Ok(rows) => {
+                        if json {
+                            let items: Vec<_> = rows
+                                .iter()
+                                .map(|r| {
+                                    serde_json::json!({
+                                        "id": r.id, "url": r.url, "events": r.events,
+                                        "enabled": r.enabled,
+                                    })
+                                })
+                                .collect();
+                            println!("{}", serde_json::json!(items));
+                        } else {
+                            for r in &rows {
+                                println!("{}\t{}\t{}", r.id, r.url, r.events.join(","));
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx webhook ls failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                },
+                "add" => {
+                    let Some(url) = &target else {
+                        usage("add requires <https-url>");
+                    };
+                    let secret_value = match (&secret, &secret_env) {
+                        (Some(s), _) => s.clone(),
+                        (None, Some(var)) => match std::env::var(var) {
+                            Ok(v) => v,
+                            Err(_) => usage(&format!("secret-env variable {var} is not set")),
+                        },
+                        (None, None) => {
+                            usage("add requires --secret or --secret-env VAR");
+                        }
+                    };
+                    if !allow_private_host.is_empty() && allow_private_reason.is_none() {
+                        usage("--allow-private-host requires --allow-private-reason");
+                    }
+                    match nyx_cli::webhook_add(
+                        &db_path,
+                        url,
+                        events.clone(),
+                        secret_value,
+                        !allow_private_host.is_empty(),
+                    )
+                    .await
+                    {
+                        Ok(rec) => {
+                            println!("webhook {} registered for {}", rec.id, rec.url);
+                            Ok(())
+                        }
+                        Err(e) => {
+                            eprintln!("nyx webhook add failed: {e}");
+                            std::process::exit(platform_exit(&e));
+                        }
+                    }
+                }
+                "rm" => {
+                    let Some(id) = &target else {
+                        usage("rm requires <webhook-id>");
+                    };
+                    match nyx_cli::webhook_rm(&db_path, id).await {
+                        Ok(_) => {
+                            println!("webhook {id} revoked");
+                            Ok(())
+                        }
+                        Err(e) => {
+                            eprintln!("nyx webhook rm failed: {e}");
+                            std::process::exit(platform_exit(&e));
+                        }
+                    }
+                }
+                other => usage(&format!("unknown webhook action '{other}' (ls|add|rm)")),
             }
         }
         Some(Command::Serve { addr }) => {

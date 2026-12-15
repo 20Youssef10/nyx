@@ -52,6 +52,7 @@ ALLOWED: dict[str, set[str]] = {
         # Batch 2: embedded CLI delegates shared scrape/map execution
         # (and its §8 error table) to the nyx-jobs platform service.
         "nyx-jobs",
+        "nyx-auth",
         "nyx-iface",
         "nyx-server",
         "nyx-mcp",

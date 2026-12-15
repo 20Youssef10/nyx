@@ -957,6 +957,339 @@ pub fn slice_formats() -> Vec<OutputFormat> {
     ]
 }
 
+// ---------------------------------------------------------------------------
+// Platform commands (Batch 3): datasets/monitors/webhooks on the
+// embedded engine (direct store + JobService, owner principal).
+// ---------------------------------------------------------------------------
+
+use nyx_auth::PrincipalService;
+use nyx_iface::Principal;
+use nyx_jobs::{JobService, WorkerConfig};
+use nyx_store::{
+    DatasetItemRecord, DatasetRecord, DiffRecord, MonitorRecord, StoreError, WebhookRecord,
+};
+
+/// Platform CLI failures (exit mapping lives in main.rs).
+#[derive(Debug)]
+pub enum PlatformCliError {
+    /// Store failure.
+    Store(StoreError),
+    /// Job service failure.
+    Jobs(nyx_jobs::JobsError),
+    /// Auth failure.
+    Auth(nyx_auth::AuthError),
+    /// Validation/message failure (usage-class).
+    Message(String),
+}
+
+impl std::fmt::Display for PlatformCliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlatformCliError::Store(e) => write!(f, "{e}"),
+            PlatformCliError::Jobs(e) => write!(f, "{e}"),
+            PlatformCliError::Auth(e) => write!(f, "{e}"),
+            PlatformCliError::Message(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for PlatformCliError {}
+
+impl From<StoreError> for PlatformCliError {
+    fn from(e: StoreError) -> Self {
+        PlatformCliError::Store(e)
+    }
+}
+
+impl From<nyx_jobs::JobsError> for PlatformCliError {
+    fn from(e: nyx_jobs::JobsError) -> Self {
+        PlatformCliError::Jobs(e)
+    }
+}
+
+impl From<nyx_auth::AuthError> for PlatformCliError {
+    fn from(e: nyx_auth::AuthError) -> Self {
+        PlatformCliError::Auth(e)
+    }
+}
+
+type PlatformResult<T> = Result<T, PlatformCliError>;
+
+async fn platform_owner(
+    store: &std::sync::Arc<Store>,
+) -> PlatformResult<(nyx_auth::PrincipalService<Store>, Principal)> {
+    let auth = PrincipalService::new(std::sync::Arc::clone(store));
+    let owner = auth.bootstrap_owner(nyx_store::now_unix()).await?;
+    Ok((auth, owner))
+}
+
+async fn open_platform_store(db_path: &Path) -> PlatformResult<std::sync::Arc<Store>> {
+    let store = Store::connect(db_path).await?;
+    store.init_schema().await?;
+    Ok(std::sync::Arc::new(store))
+}
+
+/// Resolve a dataset by name or entity id.
+async fn resolve_dataset_record(store: &Store, name_or_id: &str) -> PlatformResult<DatasetRecord> {
+    if let Some(rec) = store.get_dataset_by_name(name_or_id).await? {
+        return Ok(rec);
+    }
+    if let Some(rec) = store.get_dataset_by_id(name_or_id).await? {
+        return Ok(rec);
+    }
+    Err(PlatformCliError::Message(format!(
+        "dataset '{name_or_id}' not found"
+    )))
+}
+
+/// `nyx dataset ls`
+pub async fn dataset_ls(db_path: &Path) -> PlatformResult<Vec<DatasetRecord>> {
+    let store = open_platform_store(db_path).await?;
+    Ok(store.list_datasets().await?)
+}
+
+/// `nyx dataset items <name|id> [--limit N]`
+pub async fn dataset_items(
+    db_path: &Path,
+    name_or_id: &str,
+    limit: usize,
+) -> PlatformResult<Vec<DatasetItemRecord>> {
+    let store = open_platform_store(db_path).await?;
+    let rec = resolve_dataset_record(&store, name_or_id).await?;
+    Ok(store
+        .list_dataset_items_page(&rec.name, None, limit)
+        .await?)
+}
+
+async fn submit_and_run_to_terminal(
+    jobs: &JobService,
+    job_id: &str,
+) -> PlatformResult<nyx_iface::JobStatus> {
+    let cfg = WorkerConfig::default();
+    for _ in 0..600 {
+        let _ = jobs
+            .run_worker_once("cli-worker", &cfg, nyx_store::now_unix())
+            .await?;
+        let status = jobs
+            .get(job_id)
+            .await?
+            .ok_or_else(|| PlatformCliError::Message(format!("job {job_id} vanished")))?;
+        if matches!(
+            status.state,
+            nyx_iface::JobState::Completed
+                | nyx_iface::JobState::Failed
+                | nyx_iface::JobState::Canceled
+        ) {
+            return Ok(status);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err(PlatformCliError::Message(format!(
+        "job {job_id} did not reach a terminal state in time"
+    )))
+}
+
+/// `nyx dataset export <name> [--fmt] [--out]`: submits + runs the
+/// export job embedded, writes artefact bytes to `out` when given.
+/// Returns (status, artifact bytes when completed).
+pub async fn dataset_export(
+    db_path: &Path,
+    name_or_id: &str,
+    format: &str,
+    out: Option<&Path>,
+) -> PlatformResult<(nyx_iface::JobStatus, Option<Vec<u8>>)> {
+    let store = open_platform_store(db_path).await?;
+    let rec = resolve_dataset_record(&store, name_or_id).await?;
+    let (auth, owner) = platform_owner(&store).await?;
+    let jobs = JobService::new(std::sync::Arc::clone(&store), std::sync::Arc::new(auth));
+    let status = jobs
+        .submit(
+            "dataset.export",
+            serde_json::json!({"dataset": rec.name, "format": format}),
+            None,
+            &owner,
+            Some(&rec.name),
+            nyx_store::now_unix(),
+        )
+        .await?;
+    let status = submit_and_run_to_terminal(&jobs, &status.id).await?;
+    if status.state == nyx_iface::JobState::Failed {
+        return Err(PlatformCliError::Message(format!(
+            "export job {} failed (see job events)",
+            status.id
+        )));
+    }
+    let mut artefact: Option<Vec<u8>> = None;
+    if status.state == nyx_iface::JobState::Completed {
+        let events = store.list_job_events(&status.id, 0, 100).await?;
+        if let Some(ev) = events.iter().rev().find(|e| e.kind == "export") {
+            let payload: serde_json::Value =
+                serde_json::from_str(&ev.payload).unwrap_or(serde_json::Value::Null);
+            if let Some(snap) = payload["artifact_snapshot_id"].as_str() {
+                artefact = store.get_snapshot_body(snap).await?;
+            }
+        }
+        if let (Some(bytes), Some(path)) = (&artefact, out) {
+            tokio::fs::write(path, bytes)
+                .await
+                .map_err(|e| PlatformCliError::Message(format!("write {path:?}: {e}")))?;
+        }
+    }
+    Ok((status, artefact))
+}
+
+/// `nyx dataset reprocess <name|id> [--schema f|--recipe id]`
+pub async fn dataset_reprocess(
+    db_path: &Path,
+    name_or_id: &str,
+    schema: Option<serde_json::Value>,
+    recipe_id: Option<String>,
+    pipeline_version: Option<String>,
+    strategy: &str,
+) -> PlatformResult<(nyx_iface::JobStatus, Option<i64>)> {
+    let store = open_platform_store(db_path).await?;
+    let rec = resolve_dataset_record(&store, name_or_id).await?;
+    let (auth, owner) = platform_owner(&store).await?;
+    let jobs = JobService::new(std::sync::Arc::clone(&store), std::sync::Arc::new(auth));
+    let mut spec = serde_json::json!({"dataset": rec.name, "strategy": strategy});
+    if let Some(s) = schema {
+        spec["schema"] = s;
+    }
+    if let Some(r) = recipe_id {
+        spec["recipe_id"] = serde_json::json!(r);
+    }
+    if let Some(p) = pipeline_version {
+        spec["pipeline_version"] = serde_json::json!(p);
+    }
+    let status = jobs
+        .submit(
+            "dataset.reprocess",
+            spec,
+            None,
+            &owner,
+            Some(&rec.name),
+            nyx_store::now_unix(),
+        )
+        .await?;
+    let status = submit_and_run_to_terminal(&jobs, &status.id).await?;
+    let mut version_seq = None;
+    if status.state == nyx_iface::JobState::Completed {
+        let events = store.list_job_events(&status.id, 0, 100).await?;
+        if let Some(ev) = events.iter().rev().find(|e| e.kind == "reprocess") {
+            let payload: serde_json::Value =
+                serde_json::from_str(&ev.payload).unwrap_or(serde_json::Value::Null);
+            version_seq = payload["version_seq"].as_i64();
+        }
+    }
+    Ok((status, version_seq))
+}
+
+/// `nyx monitor ls`
+pub async fn monitor_ls(db_path: &Path) -> PlatformResult<Vec<MonitorRecord>> {
+    let store = open_platform_store(db_path).await?;
+    Ok(store.list_monitors().await?)
+}
+
+/// `nyx monitor add <url>... [--threshold N] [--webhook-id ID]`
+pub async fn monitor_add(
+    db_path: &Path,
+    targets: Vec<String>,
+    threshold: u32,
+    webhook_id: Option<String>,
+) -> PlatformResult<MonitorRecord> {
+    if targets.is_empty() {
+        return Err(PlatformCliError::Message(
+            "monitor add requires at least one target URL".into(),
+        ));
+    }
+    let store = open_platform_store(db_path).await?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let rec = MonitorRecord {
+        id: format!("mon_{}_{nanos}", nyx_store::now_unix()),
+        targets,
+        threshold,
+        webhook_id,
+        enabled: true,
+        created_at: nyx_store::now_unix(),
+        check_interval_secs: 3600,
+        last_checked_at: None,
+        last_error: None,
+    };
+    store.create_monitor(&rec).await?;
+    Ok(rec)
+}
+
+/// `nyx monitor diffs <id>`
+pub async fn monitor_diffs(db_path: &Path, id: &str) -> PlatformResult<Vec<DiffRecord>> {
+    let store = open_platform_store(db_path).await?;
+    Ok(store.list_diffs(id, 100).await?)
+}
+
+/// `nyx webhook ls` (enabled only; secrets never included — the store
+/// record carries them, this helper strips to the registration view
+/// in main.rs output mapping).
+pub async fn webhook_ls(db_path: &Path) -> PlatformResult<Vec<WebhookRecord>> {
+    let store = open_platform_store(db_path).await?;
+    Ok(store
+        .list_webhooks()
+        .await?
+        .into_iter()
+        .filter(|w| w.enabled)
+        .collect())
+}
+
+/// `nyx webhook add <https-url> --event E... --secret S|--secret-env V`
+/// CLI runs as the local owner; `--allow-private-host` presence marks
+/// the registration-time private entitlement (owner-local config).
+pub async fn webhook_add(
+    db_path: &Path,
+    url: &str,
+    events: Vec<String>,
+    secret: String,
+    allow_private: bool,
+) -> PlatformResult<WebhookRecord> {
+    if secret.chars().count() < 16 {
+        return Err(PlatformCliError::Message(
+            "webhook secret must be at least 16 characters".into(),
+        ));
+    }
+    nyx_jobs::webhooks::validate_webhook_target(url, allow_private)
+        .await
+        .map_err(PlatformCliError::Message)?;
+    let store = open_platform_store(db_path).await?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let rec = WebhookRecord {
+        id: format!("wh_{}_{nanos}", nyx_store::now_unix()),
+        url: url.to_string(),
+        events,
+        secret_hash: String::new(),
+        secret,
+        allow_private,
+        enabled: true,
+        created_at: nyx_store::now_unix(),
+    };
+    store.create_webhook(&rec).await?;
+    Ok(rec)
+}
+
+/// `nyx webhook rm <id>`
+pub async fn webhook_rm(db_path: &Path, id: &str) -> PlatformResult<bool> {
+    let store = open_platform_store(db_path).await?;
+    let exists = store.list_webhooks().await?.iter().any(|w| w.id == id);
+    if !exists {
+        return Err(PlatformCliError::Message(format!(
+            "webhook '{id}' not found"
+        )));
+    }
+    Ok(store.delete_webhook(id).await?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

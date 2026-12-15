@@ -22,6 +22,7 @@ nyx-crawl = { path = "../nyx-crawl" }
 nyx-store = { path = "../nyx-store" }
 nyx-render = { path = "../nyx-render" }
 nyx-jobs = { path = "../nyx-jobs" }
+nyx-auth = { path = "../nyx-auth" }
 clap.workspace = true
 serde.workspace = true
 tokio.workspace = true
