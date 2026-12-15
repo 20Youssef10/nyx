@@ -2072,7 +2072,7 @@ async fn mcp_auth_middleware(
 /// request via [`mcp_auth_middleware`].
 pub fn mcp_router(state: AppState) -> Router {
     use rmcp::transport::streamable_http_server::{
-        session::NeverSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+        session::never::NeverSessionManager, StreamableHttpServerConfig, StreamableHttpService,
     };
     let services = nyx_mcp::McpServices::from_parts(
         Arc::clone(&state.store),
