@@ -534,11 +534,11 @@ fn consequential_scope(tool: &str, params: &CallToolRequestParams) -> Option<&'s
 
 enum GateVerdict {
     Proceed,
-    Respond(CallToolResponse),
+    Respond(Box<CallToolResponse>),
 }
 
 fn gate_declined(tool: &str) -> GateVerdict {
-    GateVerdict::Respond(
+    GateVerdict::Respond(Box::new(
         gate_error_result(
             tool,
             "elicitation_declined",
@@ -550,11 +550,11 @@ fn gate_declined(tool: &str) -> GateVerdict {
             ),
         )
         .into(),
-    )
+    ))
 }
 
 fn gate_unavailable(tool: &str, detail: &str) -> GateVerdict {
-    GateVerdict::Respond(
+    GateVerdict::Respond(Box::new(
         gate_error_result(
             tool,
             "elicitation_unavailable",
@@ -565,7 +565,7 @@ fn gate_unavailable(tool: &str, detail: &str) -> GateVerdict {
             )),
         )
         .into(),
-    )
+    ))
 }
 
 impl NyxMcp {
@@ -596,13 +596,13 @@ impl NyxMcp {
     ) -> GateVerdict {
         let tool = request.name.to_string();
         if let Err(e) = require_scope(principal, scope) {
-            return GateVerdict::Respond(
+            return GateVerdict::Respond(Box::new(
                 CallToolResult::error(vec![ContentBlock::text(
                     serde_json::to_string(&JobError::Auth(e).into_error_body(&tool))
                         .unwrap_or_else(|_| "{}".into()),
                 )])
                 .into(),
-            );
+            ));
         }
         if !ctx
             .peer
@@ -681,9 +681,9 @@ impl NyxMcp {
                         },
                     )),
                 );
-                GateVerdict::Respond(
+                GateVerdict::Respond(Box::new(
                     InputRequiredResult::new(Some(input_requests), Some(sealed)).into(),
-                )
+                ))
             }
             Some(sealed) => {
                 let state: GateState = match self.services.codec.open_json(sealed) {
@@ -2074,7 +2074,7 @@ impl NyxMcp {
                 .map_err(|_| JobError::InvalidRequest("malformed cursor".into()))?,
             None => 0,
         };
-        let limit = (req.limit.max(1)).min(100) as usize;
+        let limit = req.limit.clamp(1, 100) as usize;
         let store = &self.services.store;
         let datasets = store.list_datasets().await?;
         let mut scored: Vec<(f64, String, RecallHit)> = Vec::new();
@@ -2227,7 +2227,7 @@ impl ServerHandler for NyxMcp {
         if let Some(scope) = consequential_scope(&request.name, &request) {
             match self.gate(&context, &request, &principal, scope).await {
                 GateVerdict::Proceed => {}
-                GateVerdict::Respond(response) => return Ok(response),
+                GateVerdict::Respond(response) => return Ok(*response),
             }
         }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
