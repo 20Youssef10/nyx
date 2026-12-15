@@ -12,7 +12,7 @@ use nyx_auth::PrincipalService;
 use nyx_fetch::FetchOptions;
 use nyx_iface::{Budget, CreatePrincipalRequest, Principal, PrincipalKind};
 use nyx_mcp::{McpServices, NyxMcp};
-use nyx_store::{AnyStore, StateStore};
+use nyx_store::{AnyStore, AuthStore, StateStore};
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, ElicitRequestParams,
     ElicitResult, ElicitationAction, Implementation, ProtocolVersion, ReadResourceRequestParams,
