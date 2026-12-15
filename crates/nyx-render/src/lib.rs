@@ -1556,7 +1556,15 @@ impl ChromiumCdpRuntime {
         };
         // Find a pid whose netns is the named one (the sleeper grandchild).
         let sleeper_pid = {
-            let target = format!("/run/netns/{netns_name}");
+            // /proc/<pid>/netns links to "net:[<inode>]", not the named
+            // path — compare inodes against /run/netns/<name>.
+            #[cfg(target_os = "linux")]
+            let target_ino = {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::metadata(format!("/run/netns/{netns_name}"))
+                    .map(|m| m.ino())
+                    .ok()
+            };
             let mut found: Option<u32> = None;
             let deadline = Instant::now() + Duration::from_secs(15);
             while Instant::now() < deadline {
@@ -1570,8 +1578,15 @@ impl ChromiumCdpRuntime {
                         else {
                             continue;
                         };
-                        if let Ok(link) = std::fs::read_link(entry.path().join("netns")) {
-                            if link.to_string_lossy() == target {
+                        if let (Some(want), Ok(link)) =
+                            (target_ino, std::fs::read_link(entry.path().join("netns")))
+                        {
+                            let text = link.to_string_lossy().into_owned();
+                            let ino = text
+                                .strip_prefix("net:[")
+                                .and_then(|t| t.strip_suffix(']'))
+                                .and_then(|t| t.parse::<u64>().ok());
+                            if ino == Some(want) {
                                 found = Some(pid);
                                 break;
                             }
