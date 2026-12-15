@@ -8,6 +8,7 @@ use axum::http::{Request, StatusCode};
 use nyx_iface::{Budget, CreatePrincipalRequest, PrincipalKind};
 use nyx_jobs::WorkerConfig;
 use nyx_server::{router_with_state, state_for, AppState};
+use nyx_store::StateStore as _;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
