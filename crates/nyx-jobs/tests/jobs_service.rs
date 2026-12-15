@@ -224,14 +224,7 @@ async fn unsupported_op_fails_with_configuration_required() {
     let (_store, auth, jobs, db) = setup("unsupported").await;
     let agent = agent(&auth, "ops-agent").await;
     let status = jobs
-        .submit(
-            "monitor.run",
-            serde_json::json!({}),
-            None,
-            &agent,
-            None,
-            T0,
-        )
+        .submit("monitor.run", serde_json::json!({}), None, &agent, None, T0)
         .await
         .unwrap();
     let cfg = worker_cfg();

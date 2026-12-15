@@ -44,7 +44,16 @@ fn no_secret_or_api_key_in_any_component_schema() {
     assert!(!schemas.contains_key("Principal"));
     for (name, schema) in schemas {
         if let Some(props) = schema.get("properties").and_then(Value::as_object) {
-            for field in ["api_key", "secret", "api_key_hash"] {
+            // `secret` is banned everywhere except the write-only
+            // CreateWebhookRequest *input* schema (Batch 3): it is
+            // accepted on registration and never echoed (asserted
+            // against live responses in batch3_rest.rs).
+            let fields: &[&str] = if name == "CreateWebhookRequest" {
+                &["api_key", "api_key_hash"]
+            } else {
+                &["api_key", "secret", "api_key_hash"]
+            };
+            for field in fields {
                 assert!(
                     !props.contains_key(field),
                     "schema {name} must never expose '{field}'"
