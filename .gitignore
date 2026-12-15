@@ -14,7 +14,8 @@ nyx.toml
 
 # Node / UI
 node_modules/
-ui/dist/
+ui/dist/*
+!ui/dist/index.html
 sdks/nyx-ts/dist/
 sdks/nyx-ts/node_modules/
 

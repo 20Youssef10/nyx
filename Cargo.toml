@@ -50,6 +50,9 @@ argon2 = { version = "0.6", features = ["getrandom"] }
 object_store = { version = "=0.14.2", default-features = false, features = ["aws"] }
 rand = "0.10"
 croner = "5.0.2"
+# Batch 0 probe verdict (re-verified 15 Dec 2026: MIT, rust 1.80):
+# embedded Studio assets; served manually (no axum-ex) for cache control.
+rust-embed = "=8.14.0"
 futures-core = "0.3"
 clap = { version = "4.6", features = ["derive"] }
 axum = "0.8"

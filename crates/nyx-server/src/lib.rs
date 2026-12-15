@@ -348,6 +348,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse as _;
 use nyx_auth::{require_scope, scopes, AuthError, PrincipalService};
 use nyx_fetch::{FetchOptions, PrivateHostGrant, RobotsOverride};
 use nyx_iface::{
@@ -2448,10 +2449,86 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/v1/principals", post(principals_create))
         .route("/v1/principals/{id}", delete(principals_revoke))
         .route("/v1/recall", get(recall_handler))
+        .route("/ui", get(studio_index))
+        .route("/ui/", get(studio_index))
+        .route("/ui/{*path}", get(studio_asset))
         .route("/metrics", get(metrics_handler))
         .route("/openapi.json", get(openapi_json_auth))
         .with_state(state.clone());
     rest.merge(mcp_router(state))
+}
+
+// ---------------------------------------------------------------------------
+// Studio assets (Batch 7 Step 2): rust-embed of ui/dist, served manually
+// for cache/content-type control (axum-ex responder not used).
+// ---------------------------------------------------------------------------
+
+#[derive(rust_embed::Embed)]
+#[folder = "../../ui/dist"]
+struct StudioAssets;
+
+fn studio_content_type(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "json" | "map" => "application/json",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn studio_response(relpath: &str, data: rust_embed::EmbeddedFile) -> axum::response::Response {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+    let mut headers = axum::http::HeaderMap::new();
+    if let Ok(v) = axum::http::HeaderValue::from_str(studio_content_type(relpath)) {
+        headers.insert(CONTENT_TYPE, v);
+    }
+    // Hashed build assets are immutable; the index shell never caches
+    // (a new deploy must be picked up immediately).
+    let cache = if relpath.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    if let Ok(v) = axum::http::HeaderValue::from_str(cache) {
+        headers.insert(CACHE_CONTROL, v);
+    }
+    (headers, axum::body::Body::from(data.data.into_owned())).into_response()
+}
+
+async fn studio_index() -> axum::response::Response {
+    match StudioAssets::get("index.html") {
+        Some(file) => studio_response("index.html", file),
+        None => (
+            axum::http::StatusCode::NOT_FOUND,
+            "studio assets are not embedded in this build",
+        )
+            .into_response(),
+    }
+}
+
+async fn studio_asset(
+    axum::extract::Path(path): axum::extract::Path<String>,
+) -> axum::response::Response {
+    let rel = path.trim_start_matches('/');
+    if let Some(file) = StudioAssets::get(rel) {
+        return studio_response(rel, file);
+    }
+    // SPA fallback: extensionless paths that are not assets get the
+    // index shell (Studio v0 is single-page; deep links land here).
+    let last_segment = rel.rsplit('/').next().unwrap_or("");
+    if !last_segment.contains('.') {
+        return studio_index().await;
+    }
+    (axum::http::StatusCode::NOT_FOUND, "not found").into_response()
 }
 
 fn is_loopback_bind(addr: &str) -> bool {
