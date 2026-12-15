@@ -82,7 +82,7 @@ impl WebhookTransport for ReqwestTransport {
             .host_str()
             .ok_or_else(|| "webhook url has no host".to_string())?
             .to_string();
-        let port = parsed.port_or_known_port().unwrap_or(443);
+        let port = parsed.port().unwrap_or(443);
         let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
             .await
             .map_err(|e| format!("webhook dns: {e}"))?
@@ -282,7 +282,7 @@ pub fn validate_webhook_url(url: &str) -> Result<String, String> {
 pub async fn validate_webhook_target(url: &str, allow_private: bool) -> Result<(), String> {
     let host = validate_webhook_url(url)?;
     let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
-    let port = parsed.port_or_known_port().unwrap_or(443);
+    let port = parsed.port().unwrap_or(443);
     let ips: Vec<IpAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![ip]
     } else {

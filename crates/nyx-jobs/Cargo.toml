@@ -22,6 +22,8 @@ croner.workspace = true
 rand.workspace = true
 parquet = { version = "60.2.0", default-features = false }
 hmac = "0.13"
+sha2.workspace = true
+reqwest.workspace = true
 url.workspace = true
 async-trait.workspace = true
 
