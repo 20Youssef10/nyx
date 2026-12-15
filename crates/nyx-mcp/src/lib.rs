@@ -38,7 +38,7 @@ use nyx_iface::{
     StartCrawl, Usage,
 };
 use nyx_jobs::webhooks::validate_webhook_target;
-use nyx_jobs::{host_of_url, JobError, JobService, WorkerConfig};
+use nyx_jobs::{host_of_url, JobError, JobService};
 use nyx_monitors::MonitorService;
 use nyx_store::{now_unix, Store};
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -51,9 +51,12 @@ use rmcp::model::{
 };
 use rmcp::schemars::JsonSchema;
 use rmcp::service::{ElicitationMode, RequestContext, RoleServer};
-use rmcp::{elicit_safe, tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler};
+use rmcp::{
+    elicit_safe, tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler, ServiceExt,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::str::FromStr as _;
 
 /// Crate name, for diagnostics wiring.
 pub const CRATE_NAME: &str = "nyx-mcp";
@@ -122,7 +125,7 @@ impl McpServices {
     pub async fn services_for(
         db_path: &std::path::Path,
         fetch_options: FetchOptions,
-    ) -> Result<Arc<McpServices>, McpError> {
+    ) -> Result<Arc<McpServices>, McpServiceError> {
         let store = Arc::new(Store::connect(db_path).await?);
         store.init_schema().await?;
         let auth = Arc::new(PrincipalService::new(Arc::clone(&store)));
@@ -130,7 +133,7 @@ impl McpServices {
         let monitors = Arc::new(MonitorService::new(Arc::clone(&store)));
         let codec = Arc::new(
             RequestStateCodec::try_new(random_bytes(32))
-                .map_err(|e| McpError::Codec(e.to_string()))?,
+                .map_err(|e| McpServiceError::Codec(e.to_string()))?,
         );
         Ok(Arc::new(McpServices {
             store,
@@ -656,9 +659,16 @@ impl NyxMcp {
                         )
                     }
                 };
-                let schema_value =
-                    serde_json::to_value(rmcp::schemars::schema_for!(ConfirmationForm))
-                        .unwrap_or(serde_json::Value::Null);
+                // Flat form schema (spec-restricted subset) built
+                // literally, per the rmcp mrtr example pattern.
+                let schema_value: serde_json::Value = serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "decision": {"type": "string", "enum": ["approve", "deny"]},
+                        "reason": {"type": "string"}
+                    },
+                    "required": ["decision"]
+                });
                 let mut input_requests = InputRequests::new();
                 input_requests.insert(
                     "confirmation".to_string(),
@@ -666,7 +676,8 @@ impl NyxMcp {
                         ElicitRequestParams::FormElicitationParams {
                             meta: None,
                             message: summary.to_string(),
-                            requested_schema: schema_value,
+                            requested_schema: serde_json::from_value(schema_value)
+                                .expect("static elicitation schema is valid"),
                         },
                     )),
                 );
@@ -2266,7 +2277,7 @@ impl ServerHandler for NyxMcp {
         &self,
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, McpError> {
+    ) -> Result<rmcp::model::ReadResourceResponse, McpError> {
         let _principal = self.principal_from_ctx(&context).map_err(|e| {
             ErrorData::new(
                 ErrorCode::INVALID_REQUEST,
@@ -2289,7 +2300,7 @@ impl ServerHandler for NyxMcp {
             .await
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         match bytes {
-            Some(bytes) => Ok(ReadResourceResult::new(vec![
+            Some(bytes) => Ok(rmcp::model::ReadResourceResponse::new(vec![
                 ResourceContents::TextResourceContents {
                     uri: uri.clone(),
                     mime_type: Some("text/html".to_string()),

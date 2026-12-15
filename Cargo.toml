@@ -52,7 +52,7 @@ futures-core = "0.3"
 clap = { version = "4.6", features = ["derive"] }
 axum = "0.8"
 utoipa = { version = "6", features = ["axum_extras"] }
-rmcp = "3.13"
+rmcp = "=3.13.0"
 # Phase 1 engine dependencies (verified 13 Dec 2026 against crates.io).
 # sqlx is on the 0.9 line deliberately (14 Dec 2026): 0.9.1 requires rustc
 # 1.94, so the workspace MSRV floor rose 1.89 -> 1.94 (the 1.89 floor was
