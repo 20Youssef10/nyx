@@ -337,7 +337,7 @@ async fn write_parquet(
                 })?;
             column_writer
                 .typed::<ByteArrayType>()
-                .write_batch(col, &def, &rep)
+                .write_batch(col, Some(&def), Some(&rep))
                 .map_err(|e| JobError::Internal(format!("parquet write_batch: {e}")))?;
             column_writer
                 .close()
