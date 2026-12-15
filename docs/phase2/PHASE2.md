@@ -882,7 +882,7 @@ from Batch 5 once the trait is stable.
 | **3 — Datasets out + monitors + webhooks** | Export formats incl. Parquet (post-probe); `nyx-monitors` diffing + RSS/Atom; webhook dispatcher HMAC/retries/dead-letter + owner-config `file:`/`command:`; P0 reprocess job kind (if adopted); WS8 `dataset/monitor/webhook/store/export` commands | WS1 acceptance suites (exports round-trip, webhook sink, monitor goldens); `nyx export --everything` round-trip on a fixture store **✅ Done 15 Dec 2026** — see §Batch 3 status below. |
 | **4 — MCP complete** | WS5 full tool set on stdio `--agent`; elicitation gate (if S6 passed); HTTP `/mcp` via serve; P7 resources (recall per probe). WS8 `auth` commands + hardened `mcp` CLI | WS5 suites green incl. elicitation (or documented fallback); tool-list snapshot diff reviewed; agent-loop skeleton now runs through the real MCP path **✅ Done 15 Dec 2026** — see §Batch 4 status below. |
 | **5 — Postgres + S3** | WS4 completion: PG schema/migrations/claims; `object_store` fs+S3 blob backends; CI service containers; compose smoke. Callers off the concrete SQLite type | Backend-parameterised contract suite green on SQLite+PG+MinIO; v3-fixture migration read-back on PG; compose smoke transcript **✅ Done 15 Dec 2026 (live PG+SeaweedFS contract green — see §Batch 5 status)** — see §Batch 5 status below. |
-| **6 — SDKs** | WS6 both clients + launchers + SSE/webhook helpers; `sdks.yml` live-contract job | Live contract suites green vs ephemeral `nyx serve` (py 3.11–3.13, ts build+tests) |
+| **6 — SDKs** | WS6 both clients + launchers + SSE/webhook helpers; `sdks.yml` live-contract job | Live contract suites green vs ephemeral `nyx serve` (py 3.11–3.13, ts build+tests) **✅ Done 15 Dec 2026** — see §Batch 6 status below. |
 | **7 — Studio v0** | WS7 scaffold (Vite+React), four screens, server-mode login/CSRF, embed into `nyx-server`, `ui.yml`. U11 protocol drafted; developer rehearsal | `ui.yml` green (lint/build/serve-smoke); parity drift test; rehearsal < 10 min by a developer (not the scored run) |
 | **8 — CLI finish** | WS8 remainder (`schedule add` wizard, `auth`, `studio` opener, `plugin ls`, `doctor` extensions); `--profile` wiring (FR-41) | CLI contract suite green incl. exit-code table; embedded-vs-serve parity check green |
 | **9 — Verification & exit** | WS9 scored runs: full agent-loop pack, cross-surface contract test, MCP-vs-CLI experiment, U11 sessions with non-developer(s); security closeout review; NyxBench regression check; exit arbitration recorded in this file's successor run log | Exit-criteria evidence table (below) complete; residual risks recorded honestly (Phase 1 precedent: met-with-residual where the evidence says so) |
@@ -1411,7 +1411,7 @@ planner text, this section governs.
 - [ ] Compose smoke (`deploy/docker-compose.yml` quickstart against
   PG+S3) — **not done**: it needs the same live-service proof as the
   contract leg above; recorded as residual, not claimed.
-- [ ] Batch 6 (SDKs) — **not started**, per brief sequence.
+- [x] Batch 6 (SDKs) — done 15 Dec 2026; see §Batch 6 status below.
 
 ### Storage backend env reference
 
@@ -1425,3 +1425,86 @@ planner text, this section governs.
 | `NYX_S3_REGION` | region | builder env/default |
 | `NYX_S3_FORCE_PATH_STYLE` | `1` | off (on when endpoint set) |
 | AWS credential env (`AWS_ACCESS_KEY_ID`, …) | read by the S3 builder only | — |
+
+## Batch 6 status (15 Dec 2026)
+
+- [x] Python SDK (`sdks/nyx-python`, `nyx-py`): `httpx>=0.27,<1`
+  declared (latest 0.29.0 verified on PyPI 15 Dec 2026; BSD-3-Clause
+  per Batch 0 probe/D5). Sync `Nyx` + async `AsyncNyx` over REST:
+  scrape (generated `ScrapeResult` dataclass — the one typed return,
+  documented decision; all other ops plain decoded JSON), map,
+  extract, `crawl.start` → JobHandle (`status/wait/cancel/events`),
+  `scrape_many`/`extract_many` batch submits with optional
+  poll-to-complete, jobs get/list/cancel/events/artifact, datasets
+  list/get/items/export/reprocess (+ `dataset(id)` handle),
+  monitors CRUD+diffs, webhooks CRUD, schedules/principals CRUD,
+  recall, health. §8 mapping to `NyxApiError` with distinct
+  `NyxConfigurationRequiredError`; bounded retries + jitter on
+  retryable/transport failures. SSE parser shared by sync/async
+  event streams (comments, multi-line data, id frames). Webhook
+  helpers: `webhook_signature_header` / `verify_webhook_signature`
+  (hmac-sha256, `compare_digest`).
+- [x] Embedded launcher (both SDKs): `Nyx.embedded()` /
+  `AsyncNyx.embedded()` / `Nyx.embedded()` (TS) spawn
+  `nyx serve --addr 127.0.0.1:<free port>` with `NYX_DB` at an
+  isolated store (temp dir unless `db_path` given), wait ≤30s for
+  `/healthz` (stderr tail in the error on failure), loopback
+  implicit-owner (no key); exit terminates only the spawned child
+  (SIGTERM → SIGKILL). Bare `Nyx()`/`AsyncNyx()` with no URL
+  auto-starts the same way (api-spec §6 sketch shape). Remote
+  `Nyx(url=, key=)` never touches a binary. Discovery locked:
+  `NYX_BINARY` → PATH → remote-only; **no binary bundled** in
+  either package. TS launcher dynamically imports node builtins
+  inside the start path only (browser-safe import).
+- [x] Server fix found by the live leg (`67551a8`): async job
+  execution dropped the submitter's `net:private` grant (sync
+  scrape honoured it via per-request fetch options; crawl/batch
+  used static worker options, so loopback/private targets
+  SSRF-failed silently — job completed with 0 dataset items).
+  `JobService::grant_fetch` now mirrors the sync paths: resolve
+  submitter, require the scope, add per-host grants, audit
+  pre-execution (`job.net_private_grant`).
+- [x] TypeScript SDK (`sdks/nyx-ts`, `@nyx-js/sdk`): zero runtime
+  dependencies (global fetch; `@types/node` dev-only for types).
+  Mirrored surface: `Nyx` class with `scrape/map/extract`,
+  `crawl.start` returning `JobHandle` with `events()` as
+  `AsyncIterable` (fetch ReadableStream SSE parser), `jobs.*`,
+  `datasets.*` (+ `dataset(id)`), monitors/webhooks/schedules/
+  principals namespaces, `recall`, `NyxApiError` (+ distinct
+  configuration-required subclass), async WebCrypto
+  `verifyWebhookSignature`/`webhookSignatureHeader`. Generated
+  `./schema` types re-exported. `npm test` = build + `node --test`.
+- [x] Unit tests: Python **14** (httpx MockTransport: request
+  shapes/auth header, §8 mapping, configuration-required
+  distinctness, retry-then-success, SSE parser vectors, HMAC
+  vectors, launcher missing-binary failure, async scrape+events;
+  discovery tests kept, remote-mode stub test updated to the real
+  REST client). TypeScript **8** (loopback stub REST server via
+  node:http: auth header, error mapping, configuration-required,
+  retry, SSE frames, WebCrypto vectors, embedded-missing-binary
+  regression, findBinary). Local runs green (py 3.13 / node 24);
+  CI matrix py 3.11–3.13 + node 22 green.
+- [x] Live contract (first green [49644582934](https://github.com/20Youssef10/nyx/actions/runs/49644582934)):
+  `sdks.yml` live job (dispatch + weekly Mon 06:23 UTC) builds the
+  `nyx` binary, starts the bench fixture server (ephemeral,
+  `NYX_FIXTURE_PORT` captured) and `nyx serve` on a free loopback
+  port with a temp `NYX_DB`, then runs both live scripts:
+  health → scrape (fixture marker) → map → extract (css title) →
+  crawl start → poll completed → SSE events → dataset items →
+  404 error mapping → webhook verify → async scrape → embedded
+  spawn/scrape/stop. Python: 15 checks ok; TypeScript: 14 checks
+  ok. Iteration record: [49640286473](https://github.com/20Youssef10/nyx/actions/runs/49640286473)
+  exposed the grant-propagation bug above (fixed `67551a8`);
+  [49642836246](https://github.com/20Youssef10/nyx/actions/runs/49642836246)
+  exposed two TS launcher bugs (env default ignored `NYX_BINARY`;
+  spawn ENOENT crashed via unhandled `error` event — fixed
+  `cb44d4d` with regression test).
+- [x] Honest gaps: REST `schedules`/`principals`/`recall` are
+  spec'd (§3.5) but not yet routed by `nyx serve` (MCP/CLI only);
+  SDK methods target the spec paths and surface the server's 404
+  as `NyxApiError(not_found)` — recorded in both SDK READMEs, not
+  hidden. Webhook *delivery* verification against a live payload
+  is covered by unit vectors (delivery to a loopback HTTPS sink is
+  not exercised live). Publishing remains gated on trademark
+  clearance (unchanged).
+- [ ] Batch 7 (Studio v0) — **not started**, per brief.
