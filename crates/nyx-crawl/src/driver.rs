@@ -352,7 +352,6 @@ async fn process_claim(
     owner: &str,
 ) -> Result<(), CrawlError> {
     let store = &shared.store;
-    let job_id = &shared.job_id;
     let cfg = &shared.cfg;
     let host = host_of(&claim.url);
     let t_other = Instant::now();
