@@ -29,7 +29,8 @@ name: Store contract (Postgres + S3)
 
 on:
   workflow_dispatch:
-  # Weekly cron re-enabled only after a green live leg (see header).
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC (re-enabled on the green live leg, run 49634931299)
 
 permissions:
   contents: read

@@ -881,7 +881,7 @@ from Batch 5 once the trait is stable.
 | **2 — REST live** | WS3 full (`nyx-server` real handlers, SSE replay, idempotency, pagination, metrics, OpenAPI); `serve` as executor + scheduler-lease holder; WS2 middleware enforcing scopes on every route; WS8 incremental (`job ls/get/cancel/logs` real) | REST contract suite green; agent-loop pack **skeleton** (2 hermetic scenarios) green in dispatch job; security review of auth middleware before non-owner paths open **✅ Done 15 Dec 2026** — see §Batch 2 status below. |
 | **3 — Datasets out + monitors + webhooks** | Export formats incl. Parquet (post-probe); `nyx-monitors` diffing + RSS/Atom; webhook dispatcher HMAC/retries/dead-letter + owner-config `file:`/`command:`; P0 reprocess job kind (if adopted); WS8 `dataset/monitor/webhook/store/export` commands | WS1 acceptance suites (exports round-trip, webhook sink, monitor goldens); `nyx export --everything` round-trip on a fixture store **✅ Done 15 Dec 2026** — see §Batch 3 status below. |
 | **4 — MCP complete** | WS5 full tool set on stdio `--agent`; elicitation gate (if S6 passed); HTTP `/mcp` via serve; P7 resources (recall per probe). WS8 `auth` commands + hardened `mcp` CLI | WS5 suites green incl. elicitation (or documented fallback); tool-list snapshot diff reviewed; agent-loop skeleton now runs through the real MCP path **✅ Done 15 Dec 2026** — see §Batch 4 status below. |
-| **5 — Postgres + S3** | WS4 completion: PG schema/migrations/claims; `object_store` fs+S3 blob backends; CI service containers; compose smoke. Callers off the concrete SQLite type | Backend-parameterised contract suite green on SQLite+PG+MinIO; v3-fixture migration read-back on PG; compose smoke transcript **✅ Done 15 Dec 2026 (compile-verified; live PG/MinIO blocked: image pulls denied + MinIO binaries licence-gated — see §Batch 5 status)** — see §Batch 5 status below. |
+| **5 — Postgres + S3** | WS4 completion: PG schema/migrations/claims; `object_store` fs+S3 blob backends; CI service containers; compose smoke. Callers off the concrete SQLite type | Backend-parameterised contract suite green on SQLite+PG+MinIO; v3-fixture migration read-back on PG; compose smoke transcript **✅ Done 15 Dec 2026 (live PG+SeaweedFS contract green — see §Batch 5 status)** — see §Batch 5 status below. |
 | **6 — SDKs** | WS6 both clients + launchers + SSE/webhook helpers; `sdks.yml` live-contract job | Live contract suites green vs ephemeral `nyx serve` (py 3.11–3.13, ts build+tests) |
 | **7 — Studio v0** | WS7 scaffold (Vite+React), four screens, server-mode login/CSRF, embed into `nyx-server`, `ui.yml`. U11 protocol drafted; developer rehearsal | `ui.yml` green (lint/build/serve-smoke); parity drift test; rehearsal < 10 min by a developer (not the scored run) |
 | **8 — CLI finish** | WS8 remainder (`schedule add` wizard, `auth`, `studio` opener, `plugin ls`, `doctor` extensions); `--profile` wiring (FR-41) | CLI contract suite green incl. exit-code table; embedded-vs-serve parity check green |
@@ -1369,43 +1369,37 @@ planner text, this section governs.
   lease + fire-once, monitors/diffs insert + keyset paging, seq
   monotonicity (events + dataset appends, duplicate append false).
   PR CI runs the SQLite+local variant in the workspace test job.
-- [ ] Live Postgres+MinIO execution — **blocked on image pulls**
-  (verified-compile-only for the live leg, per brief fallback):
-  dispatch [49622788815](https://github.com/20Youssef10/nyx/actions/runs/49622788815)
-  failed at container init: `Error response from daemon: pull access
-  denied for minio/minio, repository does not exist or may require
-  'docker login'` (Docker Hub `minio/minio:latest`); dispatch
-  [49623159191](https://github.com/20Youssef10/nyx/actions/runs/49623159191)
-  with `quay.io/minio/minio:latest` failed identically at pull:
-  `failed to resolve reference "quay.io/minio/minio:latest":
-  unexpected status from HEAD request to
-  https://quay.io/v2/minio/minio/manifests/latest: 401
-  Unauthorized`. `postgres:17` pulled fine in both runs. Follow-ups:
-  discover the currently-public MinIO image reference (or run the
-  MinIO server binary as a workflow step), then re-dispatch
-  `store-contract.yml` (dispatch + weekly Mon 06:17 UTC, contents:
-  read, 30d log artefact on failure). The workflow as committed
-  expects a pullable MinIO service image on port 9000.
-  Binary retry (15 Dec 2026): the legacy `dl.min.io/server/...` and
-  `dl.min.io/client/...` paths now return **410 Gone**; current
-  binaries live under `dl.min.io/products/{minio,mc}/release/...`
-  with published `.sha256sum` companions (hashes pinned in the
-  workflow from companions fetched this session; CI download +
-  `sha256sum -c` verified OK). However every server build tried is
-  licence-gated: `RELEASE.2026-09-19T17-05-25Z` starts but denies
-  all S3 operations offline ([49628997022](https://github.com/20Youssef10/nyx/actions/runs/49628997022):
-  `No valid license found, running in offline mode. All S3
-  operations are denied` at `mc mb`); `RELEASE.2025-08-29T21-27-49Z`
-  and `RELEASE.2024-12-31T04-11-53Z` abort at startup
-  ([49629405461](https://github.com/20Youssef10/nyx/actions/runs/49629405461) /
-  [49630160713](https://github.com/20Youssef10/nyx/actions/runs/49630160713):
-  `FATAL Unable to validate license, terminating process...: no
-  license found`). Three-dispatch budget exhausted: live leg stays
-  **compile-verified + SQLite-contract-proven**, honestly unproven
-  against live PG/MinIO. Follow-up: an alternative S3-compatible
-  server (Garage / SeaweedFS / S3Mock) as step or service; the
-  weekly cron is removed until then (dispatch retained, workflow
-  kept as the harness for whichever server lands).
+- [x] Live Postgres+S3 execution — **green 15 Dec 2026** via
+  SeaweedFS (MinIO route exhausted first: Docker Hub/quay image
+  pulls denied, [49622788815](https://github.com/20Youssef10/nyx/actions/runs/49622788815) /
+  [49623159191](https://github.com/20Youssef10/nyx/actions/runs/49623159191);
+  legacy dl.min.io paths 410; every dl.min.io server binary
+  licence-gated — 2026-09-19 denies S3 ops offline, 2025-08-29 and
+  2024-12-31 abort at startup, [49628997022](https://github.com/20Youssef10/nyx/actions/runs/49628997022) /
+  [49629405461](https://github.com/20Youssef10/nyx/actions/runs/49629405461) /
+  [49630160713](https://github.com/20Youssef10/nyx/actions/runs/49630160713)).
+  SeaweedFS pin: **4.58** (2026-12-14) `linux_amd64.tar.gz` from
+  `github.com/seaweedfs/seaweedfs` (org move; old chrislusf repo
+  serves tags but no release assets), sha256 `3cb3b788…b7d7` from
+  the GitHub API asset digest fetched 15 Dec 2026 (HEAD-verified;
+  workflow re-verifies `sha256sum -c`). Flags verified against
+  4.58 `weed/command/server.go`; allow-all S3 auth without
+  `-s3.config` per `auth_credentials.go`. First SeaweedFS dispatch
+  ([49632730080](https://github.com/20Youssef10/nyx/actions/runs/49632730080))
+  exposed three real issues, all fixed without touching assertions
+  or `S3BlobStore` code: (1) the `cargo test | tee` pipeline masked
+  failures behind tee's exit code — now `pipefail`; (2) S3 object
+  PUTs 500'd because `-ip.bind=127.0.0.1` bound loopback while the
+  volume advertised the runner IP — now `-ip=127.0.0.1` plus a
+  PUT/GET probe in setup; (3) on the shared Postgres the
+  job-claim scenario claimed a sibling test's leftover queued
+  jobs-row — scenarios now drain their own fixtures. Final green
+  dispatch [49634931299](https://github.com/20Youssef10/nyx/actions/runs/49634931299):
+  **7/7 contract scenarios passed live on Postgres 17 + SeaweedFS
+  4.58** (0.95s test time). Weekly cron (Mon 06:17 UTC) re-enabled
+  on this green. (Dispatch accounting: 3 executed SeaweedFS
+  attempts + 1 accidentally-dispatched run cancelled at queue time
+  on pre-fix code, 49633364791.)
 - [x] Evidence: Rust fresh-resolve full green
   [49621397579](https://github.com/20Youssef10/nyx/actions/runs/49621397579);
   lockfile harvested + committed, locked full green
