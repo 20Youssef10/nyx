@@ -1280,10 +1280,14 @@ impl ChromiumCdpRuntime {
             browser: Some(browser),
             page: None,
             // Claimed only while the proxy task is alive (see
-            // `capabilities()`); input/screenshot stay unclaimed until
-            // the S3 spike actions legs pass (Gate B, Batch D).
+            // `capabilities()`); input/screenshot claimed after the
+            // Batch D spike actions legs passed (click counter, fill
+            // value, wait_for delayed element, PNG screenshot —
+            // spike run 49431458593).
             capabilities: Capabilities {
                 navigate: true,
+                input: true,
+                screenshot: true,
                 ..Capabilities::default()
             },
             policy: cfg.policy,
@@ -2298,7 +2302,7 @@ mod tests {
             control.capabilities().navigate,
             "enforced launch must claim navigate"
         );
-        assert!(!control.capabilities().screenshot);
+        assert!(control.capabilities().input && control.capabilities().screenshot);
         let control_page = control.page.clone().expect("page loaded");
         // Wait for BOTH probes to settle (worker fetch + websocket):
         // the WS outcome under grant is expected to error at the fake
@@ -2758,6 +2762,15 @@ mod tests {
             drop(p1);
             rt_p1.close().await.unwrap();
             drop(rt_p1);
+            // Wait for the profile lock to release before relaunching
+            // the same dir (first attempt raced this and read empty
+            // storage from a fallback profile).
+            for _ in 0..100 {
+                if !dir.join("SingletonLock").exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             let mut rt_p2 = nyx_render_cfg(exe.clone(), no_sandbox, &dir, good_port).await;
             rt_p2.navigate(&base).await.unwrap();
             let p2 = rt_p2.page.clone().expect("profile page 2");
