@@ -1190,6 +1190,7 @@ impl Drop for ChromiumCdpRuntime {
 #[derive(Debug)]
 struct IsolatedNet {
     host_iface: String,
+    netns_name: String,
     wrapper_dir: PathBuf,
     use_sudo: bool,
 }
@@ -1244,31 +1245,18 @@ fn teardown_isolated_sync(net: &IsolatedNet) {
         .args(["link", "del", net.host_iface.as_str()])
         .stdin(std::process::Stdio::null())
         .output();
+    let mut cmd2 = if net.use_sudo {
+        let mut c = std::process::Command::new("sudo");
+        c.arg("ip");
+        c
+    } else {
+        std::process::Command::new("ip")
+    };
+    let _ = cmd2
+        .args(["netns", "delete", net.netns_name.as_str()])
+        .stdin(std::process::Stdio::null())
+        .output();
     let _ = std::fs::remove_dir_all(&net.wrapper_dir);
-}
-
-/// Find the wrapper process pid (any process whose cmdline mentions
-/// the wrapper script path) by scanning /proc.
-#[cfg(target_os = "linux")]
-fn find_wrapper_pid(wrapper: &Path) -> Option<u32> {
-    let needle = wrapper.to_string_lossy().into_owned();
-    let self_pid = std::process::id();
-    for entry in std::fs::read_dir("/proc").ok()? {
-        let Ok(entry) = entry else { continue };
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
-            continue;
-        };
-        if pid == self_pid {
-            continue;
-        }
-        if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) {
-            if String::from_utf8_lossy(&cmdline).contains(&needle) {
-                return Some(pid);
-            }
-        }
-    }
-    None
 }
 
 /// Resolve a real Chrome executable for the isolation wrapper:
@@ -1445,10 +1433,15 @@ impl ChromiumCdpRuntime {
         let pid_suffix = std::process::id() % 100_000;
         let host_iface = format!("nyxp{pid_suffix}");
         let peer_iface = format!("nyxns{pid_suffix}");
+        let netns_name = format!("nyx{pid_suffix}");
         let host_ip = "10.99.0.1";
         let peer_ip = "10.99.0.2";
         let mut use_sudo = false;
+        // All-or-nothing setup; the named netns is created first so the
+        // peer can be moved in by name before Chrome ever starts (no
+        // pid-hunting race). `ip netns exec` under sudo enters it.
         for args in [
+            vec!["netns", "add", netns_name.as_str()],
             vec![
                 "link",
                 "add",
@@ -1461,19 +1454,31 @@ impl ChromiumCdpRuntime {
             ],
             vec!["addr", "add", "10.99.0.1/30", "dev", host_iface.as_str()],
             vec!["link", "set", host_iface.as_str(), "up"],
+            vec![
+                "link",
+                "set",
+                peer_iface.as_str(),
+                "netns",
+                netns_name.as_str(),
+            ],
         ] {
             match ip_mutation(&args).await {
                 Ok((_out, sudo)) => use_sudo |= sudo,
                 Err(e) => {
                     let _ = run_ip_cmd(&["link", "del", host_iface.as_str()], use_sudo).await;
+                    let _ = run_ip_cmd(&["netns", "delete", netns_name.as_str()], use_sudo).await;
                     return Err(e);
                 }
             }
         }
+        let teardown = |host: &str, ns: &str, sudo: bool| async move {
+            let _ = run_ip_cmd(&["link", "del", host], sudo).await;
+            let _ = run_ip_cmd(&["netns", "delete", ns], sudo).await;
+        };
         let real_chrome = match resolve_chrome_executable(executable) {
             Ok(p) => p,
             Err(e) => {
-                let _ = run_ip_cmd(&["link", "del", host_iface.as_str()], use_sudo).await;
+                teardown(&host_iface, &netns_name, use_sudo).await;
                 return Err(e);
             }
         };
@@ -1487,10 +1492,10 @@ impl ChromiumCdpRuntime {
         ));
         let net = IsolatedNet {
             host_iface: host_iface.clone(),
+            netns_name: netns_name.clone(),
             wrapper_dir: wrapper_dir.clone(),
             use_sudo,
         };
-        let teardown = |net: &IsolatedNet| teardown_isolated_sync(net);
         // Proxy on the host veth end; browser peer must be 10.99.0.2.
         let grants = cfg.policy.grants.clone();
         let counters = Arc::new(ProxyCounters::default());
@@ -1506,15 +1511,17 @@ impl ChromiumCdpRuntime {
         {
             Ok(v) => v,
             Err(e) => {
-                teardown(&net);
+                teardown_isolated_sync(&net);
                 return Err(e);
             }
         };
-        // Wrapper script (baked peer/real-chrome paths): waits in its
-        // own netns for the peer to be moved in, then execs Chrome.
+        // Wrapper: enter the named netns via sudo ip netns exec, bring
+        // up lo + peer, then exec real Chrome with chromiumoxide's
+        // arguments. No default route exists inside the namespace:
+        // the only reachable non-loopback address is the proxy veth.
         let wrapper_path = wrapper_dir.join("wrap.sh");
         let script = format!(
-            "#!/bin/sh\nset -u\nPEER=\"{peer_iface}\"\nREAL_CHROME=\"{}\"\nif [ -z \"${{NYX_IN_NS:-}}\" ]; then\n  export NYX_IN_NS=1\n  if unshare -n true 2>/dev/null; then exec unshare -n \"$0\" \"$@\"; else exec unshare -Urmn \"$0\" \"$@\"; fi\nfi\nip link set lo up\ni=0\nwhile [ $i -lt 600 ]; do ip link show \"$PEER\" >/dev/null 2>&1 && break; i=$((i+1)); sleep 0.1; done\nif ! ip link show \"$PEER\" >/dev/null 2>&1; then echo \"NYX_NETNS_PEER_MISSING $PEER\" >&2; exit 42; fi\nip addr add 10.99.0.2/30 dev \"$PEER\"\nip link set \"$PEER\" up\nexec \"$REAL_CHROME\" \"$@\"\n",
+            "#!/bin/sh\nset -u\nPEER=\"{peer_iface}\"\nREAL_CHROME=\"{}\"\nif [ -z \"${{NYX_IN_NS:-}}\" ]; then\n  export NYX_IN_NS=1\n  exec sudo -n ip netns exec \"{netns_name}\" \"$0\" \"$@\"\nfi\nip link set lo up\nip addr add 10.99.0.2/30 dev \"$PEER\"\nip link set \"$PEER\" up\nexec \"$REAL_CHROME\" \"$@\"\n",
             real_chrome.display()
         );
         let write_res: Result<(), RenderError> = (|| {
@@ -1532,34 +1539,9 @@ impl ChromiumCdpRuntime {
         })();
         if let Err(e) = write_res {
             proxy_task.abort();
-            teardown(&net);
+            teardown_isolated_sync(&net);
             return Err(e);
         }
-        // Mover: find the wrapper pid and move the peer into its netns.
-        {
-            let peer = peer_iface.clone();
-            let wrapper = wrapper_path.clone();
-            let mover_sudo = use_sudo;
-            tokio::spawn(async move {
-                let deadline = Instant::now() + Duration::from_secs(60);
-                while Instant::now() < deadline {
-                    if let Some(pid) = find_wrapper_pid(&wrapper) {
-                        if ip_mutation(&["link", "set", peer.as_str(), "netns", &pid.to_string()])
-                            .await
-                            .is_ok()
-                        {
-                            let _ = mover_sudo;
-                            break;
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            });
-        }
-        // Build the runtime through the normal inner path but with the
-        // wrapper as the executable and the veth proxy endpoint. We do
-        // this by launching manually here (launch_inner would start its
-        // own loopback proxy), mirroring its builder setup.
         cfg.executable = Some(wrapper_path.clone());
         let mut runtime = match Self::launch_inner_isolated(
             cfg,
@@ -1573,7 +1555,7 @@ impl ChromiumCdpRuntime {
         {
             Ok(rt) => rt,
             Err(e) => {
-                teardown(&net);
+                teardown_isolated_sync(&net);
                 return Err(e);
             }
         };
