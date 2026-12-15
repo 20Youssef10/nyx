@@ -66,6 +66,9 @@ pub mod scopes {
     pub const SESSION_CDP: &str = "session:cdp";
     /// Grant: export a dataset.
     pub const DATASET_EXPORT: &str = "dataset:export";
+    /// Grant: offline-reprocess a dataset (FR-46; documented Batch 3
+    /// addition to the §10 matrix — see security-and-compliance.md §10).
+    pub const DATASET_REPROCESS: &str = "dataset:reprocess";
     /// Grant: register HTTPS webhooks.
     pub const WEBHOOK_REGISTER: &str = "webhook:register";
     /// Grant: install/enable plugins.
@@ -82,7 +85,7 @@ pub mod scopes {
     /// All base scopes.
     pub const BASE: [&str; 7] = [SCRAPE, CRAWL, EXTRACT, SESSION, JOB, DATASET, MONITOR];
     /// All grant scopes (plus `admin`).
-    pub const GRANTS: [&str; 13] = [
+    pub const GRANTS: [&str; 14] = [
         NET_PRIVATE,
         ROBOTS_OVERRIDE,
         CREDENTIAL_USE,
@@ -90,6 +93,7 @@ pub mod scopes {
         SESSION_EVALUATE,
         SESSION_CDP,
         DATASET_EXPORT,
+        DATASET_REPROCESS,
         WEBHOOK_REGISTER,
         PLUGIN_INSTALL,
         LLM_EGRESS,

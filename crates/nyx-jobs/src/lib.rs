@@ -25,6 +25,7 @@ pub const CRATE_NAME: &str = "nyx-jobs";
 
 pub mod export;
 pub mod scrape;
+pub mod webhooks;
 pub use scrape::{
     execute_map, execute_scrape, execute_scrape_no_store, fetch_error_code, host_of_url, JobError,
     MapExecutionOptions, ScrapeExecutionOptions,
@@ -179,12 +180,47 @@ pub fn job_status_from_record(rec: &JobRecord) -> JobStatus {
 pub struct JobService {
     store: Arc<Store>,
     auth: Arc<PrincipalService<Store>>,
+    transport: Arc<dyn webhooks::WebhookTransport>,
+    dispatch_cfg: webhooks::DispatchConfig,
 }
 
 impl JobService {
-    /// Build a service over a shared store + auth service.
+    /// Build a service over a shared store + auth service (production
+    /// reqwest webhook transport, 1/2/4/8s backoff).
     pub fn new(store: Arc<Store>, auth: Arc<PrincipalService<Store>>) -> Self {
-        JobService { store, auth }
+        JobService {
+            store,
+            auth,
+            transport: Arc::new(webhooks::ReqwestTransport),
+            dispatch_cfg: webhooks::DispatchConfig::default(),
+        }
+    }
+
+    /// Build with an injected webhook transport + dispatch config
+    /// (tests use a fake transport with zero backoff).
+    pub fn with_webhook_transport(
+        store: Arc<Store>,
+        auth: Arc<PrincipalService<Store>>,
+        transport: Arc<dyn webhooks::WebhookTransport>,
+        dispatch_cfg: webhooks::DispatchConfig,
+    ) -> Self {
+        JobService {
+            store,
+            auth,
+            transport,
+            dispatch_cfg,
+        }
+    }
+
+    fn emit(&self, event: &'static str, payload: serde_json::Value, now: i64) {
+        webhooks::emit_event_detached(
+            Arc::clone(&self.store),
+            Arc::clone(&self.transport),
+            self.dispatch_cfg.clone(),
+            event,
+            payload,
+            now,
+        );
     }
 
     /// Submit a job. Checks the `job` base scope and the principal's
@@ -284,6 +320,13 @@ impl JobService {
                 now,
             )
             .await?;
+        if canceled {
+            self.emit(
+                "job.canceled",
+                serde_json::json!({"job_id": job_id, "state": "canceled"}),
+                now,
+            );
+        }
         Ok(canceled)
     }
 
@@ -325,6 +368,16 @@ impl JobService {
                     let _ = self.auth.record_usage(pid, pages_done as i64, 1, now).await;
                 }
                 let outcome = if self.store.complete_job(&claim, owner, now).await? {
+                    self.emit(
+                        "job.completed",
+                        serde_json::json!({
+                            "job_id": claim.job_id,
+                            "op": op,
+                            "state": "completed",
+                            "pages": pages_done,
+                        }),
+                        now,
+                    );
                     JobOutcome::Completed {
                         pages_done,
                         pages_failed,
@@ -356,6 +409,16 @@ impl JobService {
                     )
                     .await;
                 let _ = self.store.fail_job(&claim, owner, now).await;
+                self.emit(
+                    "job.failed",
+                    serde_json::json!({
+                        "job_id": claim.job_id,
+                        "op": op,
+                        "state": "failed",
+                        "error_kind": error_kind,
+                    }),
+                    now,
+                );
                 Ok(Some(ExecutedJob {
                     job_id: claim.job_id.clone(),
                     op,
