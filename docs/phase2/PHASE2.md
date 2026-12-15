@@ -885,15 +885,15 @@ from Batch 5 once the trait is stable.
 | **6 — SDKs** | WS6 both clients + launchers + SSE/webhook helpers; `sdks.yml` live-contract job | Live contract suites green vs ephemeral `nyx serve` (py 3.11–3.13, ts build+tests) **✅ Done 15 Dec 2026** — see §Batch 6 status below. |
 | **7 — Studio v0** | WS7 scaffold (Vite+React), four screens, server-mode login/CSRF, embed into `nyx-server`, `ui.yml`. U11 protocol drafted; developer rehearsal | `ui.yml` green (lint/build/serve-smoke); parity drift test; rehearsal < 10 min by a developer (not the scored run) **✅ Done 15 Dec 2026** — see §Batch 7 status below. |
 | **8 — CLI finish** | WS8 remainder (`schedule add` wizard, `auth`, `studio` opener, `plugin ls`, `doctor` extensions); `--profile` wiring (FR-41) | CLI contract suite green incl. exit-code table; embedded-vs-serve parity check green **✅ Done 15 Dec 2026** — see §Batch 8 status below. |
-| **9 — Verification & exit** | WS9 scored runs: full agent-loop pack, cross-surface contract test, MCP-vs-CLI experiment, U11 sessions with non-developer(s); security closeout review; NyxBench regression check; exit arbitration recorded in this file's successor run log | Exit-criteria evidence table (below) complete; residual risks recorded honestly (Phase 1 precedent: met-with-residual where the evidence says so) |
+| **9 — Verification & exit** | WS9 scored runs: full agent-loop pack, cross-surface contract test, MCP-vs-CLI experiment, U11 sessions with non-developer(s); security closeout review; NyxBench regression check; exit arbitration recorded in this file's successor run log | Exit-criteria evidence table (below) complete; residual risks recorded honestly (Phase 1 precedent: met-with-residual where the evidence says so). **Evidence collected 15 Dec 2026** — see §Batch 9 status + `docs/phase2/agent-loop-results.md`; exit arbitration pending (not declared in Batch 9) |
 
 ## Exit-criteria mapping
 
 | Roadmap criterion (verbatim core) | Workstreams/batches | Evidence artefact |
 |---|---|---|
-| 1. U11 completed by a non-developer: form → scheduled crawl → CSV download, < 10 min, zero terminal | WS7 (Batch 7), WS9 protocol + scored runs (Batch 9) | `docs/phase2/u11-protocol.md` + dated run records (times, terminal-use attestation, moderator notes); CI rehearsal transcript as supporting (not substitute) evidence |
-| 2. MCP agent-loop pack green (≥90% task success, tokens/task below budget, budget stops runaway cleanly) | WS5 (Batch 4), WS2 budgets (Batch 1), WS9 pack (skeleton Batch 2, scored Batch 9) | `tests/agent_loop/` results + CI agent-loop job run links; budget-stop scenario transcript; real-client smoke transcript reported separately |
-| 3. Same job via CLI/REST/MCP/SDK/Studio — identical results, one audit trail | WS1–WS8 surface wiring (Batches 1–8), WS9 contract test (Batch 9) | `tests/cross_surface.rs` run + dataset content-hash comparison across the five submissions + audit-chain dump (job→page→snapshot) |
+| 1. U11 completed by a non-developer: form → scheduled crawl → CSV download, < 10 min, zero terminal | WS7 (Batch 7), WS9 protocol + scored runs (Batch 9) | `docs/phase2/u11-protocol.md` + dated run records (times, terminal-use attestation, moderator notes); CI rehearsal transcript as supporting (not substitute) evidence. **Batch 9 (15 Dec 2026): scripted smoke green again ([49676318499](https://github.com/20Youssef10/nyx/actions/runs/49676318499), 1 passed), single dispatch, no rerun. Criterion remains UNMET — no real non-developer run yet (D4); see `docs/phase2/agent-loop-results.md` §4.** |
+| 2. MCP agent-loop pack green (≥90% task success, tokens/task below budget, budget stops runaway cleanly) | WS5 (Batch 4), WS2 budgets (Batch 1), WS9 pack (skeleton Batch 2, scored Batch 9) | `tests/agent_loop/` results + CI agent-loop job run links; budget-stop scenario transcript; real-client smoke transcript reported separately. **Batch 9 (15 Dec 2026): `crates/nyx-mcp/tests/agent_loop.rs` scored pack 10/10 (100%), budget-stop hard gate passed, 6,746 token-bytes total — [49675451579](https://github.com/20Youssef10/nyx/actions/runs/49675451579); table in `docs/phase2/agent-loop-results.md` §1.** |
+| 3. Same job via CLI/REST/MCP/SDK/Studio — identical results, one audit trail | WS1–WS8 surface wiring (Batches 1–8), WS9 contract test (Batch 9) | `tests/cross_surface.rs` run + dataset content-hash comparison across the five submissions + audit-chain dump (job→page→snapshot). **Batch 9 (15 Dec 2026): CLI/REST/MCP legs identical URL sets, per-URL snapshot SHA-256 and terminal stats (pages=3, items=3), REST+MCP `job.submit` audit attribution asserted — [49675451579](https://github.com/20Youssef10/nyx/actions/runs/49675451579); SDK/Studio legs doc-linked to Batch 6/7 evidence runs (49644582934, 49653629793). See `docs/phase2/agent-loop-results.md` §3.** |
 
 Internal gates for every batch (not exit criteria, but merge blockers):
 `just lint` (fmt + clippy `-D warnings` + `scripts/check-deps.py`), `just test`
@@ -1664,5 +1664,32 @@ planner text, this section governs.
   the final code head; intermediate fix commits recorded in git
   log. Push count for the batch: 6 total (one implementation
   commit + four small fix commits + this docs commit).
-- [ ] Batch 9 (Verification & exit) — **not started**, per brief.
-  No exit declared.
+- [x] Batch 9 (Verification & exit evidence) — **evidence collected
+  15 Dec 2026; Phase 2 exit NOT declared here** (user arbitrates
+  after QA/security review). Full results:
+  `docs/phase2/agent-loop-results.md`.
+  - Agent-loop pack (`crates/nyx-mcp/tests/agent_loop.rs`, 10
+    hermetic scenarios, budget-stop hard gate): **10/10**, 6,746
+    token-bytes total — run 49675451579.
+  - MCP-vs-CLI experiment (`nyx-bench agent-experiment`, composite
+    frozen in code before running): **MCP 100.00 vs CLI 38.49**;
+    recorded verdict “MCP advantage ≥20% measured” (D9). One CLI
+    task failed on a diagnosed product gap (embedded crawl never
+    creates the dataset entity, so CLI `dataset export` cannot
+    resolve it) — recorded as a finding, deliberately not fixed
+    under the measurement-only rule. Run 49676310731.
+  - Cross-surface test (`crates/nyx-cli/tests/cross_surface.rs`):
+    CLI subprocess / REST oneshot / MCP duplex — identical URL
+    sets, per-URL snapshot SHA-256, terminal stats; REST+MCP audit
+    attribution asserted. Run 49675451579. SDK/Studio legs
+    doc-linked (Batch 6 run 49644582934; Batch 7 run 49653629793).
+  - U11: single dispatch run 49676318499 green (scripted smoke,
+    supporting evidence only); criterion **UNMET** pending a real
+    non-developer run (D4).
+  - `--profile` residual **implemented** (global flag +
+    `NYX_PROFILE`, `~/.nyx/profiles/<name>.toml`, db default
+    `~/.nyx/profiles/<name>/nyx.db`, tests green).
+  - `Cargo.lock` restored from the CI artefact (run 49675451579)
+    after the Batch 9 bench dependency changes.
+  - Push count for the batch (logical steps): pack 2, experiment 4,
+    cross-surface/profile 3, docs+lock 1 — no step exceeded 6.
