@@ -14,14 +14,12 @@
 //! result text bytes); CLI = sum over subprocesses of (stdout +
 //! stderr bytes). Tokens reported as bytes/4 ("est. tokens").
 //!
-//! composite(surface) =
-//!     success_rate * 50
-//!   + token_efficiency * 25
-//!   + speed * 25
-//! where success_rate = passed/3,
-//!       token_efficiency = clamp(min_tokens / tokens_surface, 0, 1),
-//!       speed = clamp(min_time / time_surface, 0, 1)
-//! (minima taken over the two surfaces; 0-byte/0-time guards → 1.0).
+//! Composite formula (single paragraph, frozen): the composite for a
+//! surface is `success_rate * 50 + token_efficiency * 25 + speed * 25`,
+//! where `success_rate` is passed/3, `token_efficiency` is
+//! `clamp(min_tokens / tokens_surface, 0, 1)`, and `speed` is
+//! `clamp(min_time / time_surface, 0, 1)` — minima taken over the two
+//! surfaces, with 0-byte/0-time guards mapping to 1.0.
 //!
 //! Margin rule (D9, pre-committed 15 Dec 2026): if
 //! cli_composite >= 0.8 * mcp_composite, the verdict recorded is
@@ -477,12 +475,10 @@ async fn run_mcp_surface(fixture: &str) -> Result<SurfaceResult, String> {
 struct CliRun {
     stdout: String,
     stderr: String,
-    millis: u128,
     success: bool,
 }
 
 fn run_cli(binary: &Path, db: &Path, args: &[&str]) -> Result<CliRun, String> {
-    let t0 = Instant::now();
     let out = Command::new(binary)
         .args(args)
         .env("NYX_DB", db)
@@ -491,7 +487,6 @@ fn run_cli(binary: &Path, db: &Path, args: &[&str]) -> Result<CliRun, String> {
     Ok(CliRun {
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        millis: t0.elapsed().as_millis(),
         success: out.status.success(),
     })
 }
