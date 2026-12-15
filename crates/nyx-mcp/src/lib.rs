@@ -2270,7 +2270,7 @@ impl ServerHandler for NyxMcp {
                 )
             })
             .collect();
-        Ok(rmcp::model::ListResourcesResult::new(resources))
+        Ok(rmcp::model::ListResourcesResult::with_all_items(resources))
     }
 
     async fn read_resource(
@@ -2300,14 +2300,17 @@ impl ServerHandler for NyxMcp {
             .await
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         match bytes {
-            Some(bytes) => Ok(rmcp::model::ReadResourceResponse::new(vec![
-                ResourceContents::TextResourceContents {
-                    uri: uri.clone(),
-                    mime_type: Some("text/html".to_string()),
-                    text: String::from_utf8_lossy(&bytes).into_owned(),
-                    meta: None,
-                },
-            ])),
+            Some(bytes) => {
+                Ok(
+                    ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+                        uri: uri.clone(),
+                        mime_type: Some("text/html".to_string()),
+                        text: String::from_utf8_lossy(&bytes).into_owned(),
+                        meta: None,
+                    }])
+                    .into(),
+                )
+            }
             None => Err(ErrorData::new(
                 ErrorCode::RESOURCE_NOT_FOUND,
                 format!("snapshot not found: {snapshot_id}"),
