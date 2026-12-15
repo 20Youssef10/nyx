@@ -13,7 +13,9 @@ license = { text = "Apache-2.0" }
 # PyPI "nyx" is taken by an unrelated package; "nyx-py" verified free.
 # The import name remains `nyx` (src/nyx). Do not publish before the
 # pre-publication trademark clearance gate.
-dependencies = []
+# httpx adopted per Batch 0 probe (D5): BSD-3-Clause, latest 0.29.0
+# verified on PyPI 15 Dec 2026; one sync+async transport.
+dependencies = ["httpx>=0.27,<1"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/nyx"]

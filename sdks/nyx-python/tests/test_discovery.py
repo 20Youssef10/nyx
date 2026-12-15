@@ -31,10 +31,12 @@ class ClientStubTests(unittest.TestCase):
             with self.assertRaises(NyxNotConfiguredError):
                 client.scrape("https://example.com")
 
-    def test_remote_mode_is_honest_stub(self) -> None:
+    def test_remote_mode_constructs_without_binary(self) -> None:
+        # Remote mode talks REST (Batch 6); construction must not
+        # require a local binary. Request-level behaviour is covered
+        # in test_client.py with httpx.MockTransport.
         client = Nyx(url="http://127.0.0.1:7410")
-        with self.assertRaises(NyxNotConfiguredError):
-            client.scrape("https://example.com")
+        self.assertEqual(client.url, "http://127.0.0.1:7410")
 
 
 if __name__ == "__main__":
