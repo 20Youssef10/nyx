@@ -2217,7 +2217,7 @@ mod tests {
     async fn nyx_render_cfg(
         exe: Option<PathBuf>,
         no_sandbox: bool,
-        dir: &PathBuf,
+        dir: &Path,
         good_port: u16,
     ) -> ChromiumCdpRuntime {
         let cfg = super::LaunchConfig {
@@ -2227,7 +2227,7 @@ mod tests {
                 grants: vec![rgrant("http", "127.0.0.1", Some(good_port), "profile leg")],
                 ..super::RenderPolicy::default()
             },
-            user_data_dir: Some(dir.clone()),
+            user_data_dir: Some(dir.to_path_buf()),
             ephemeral_profile: false,
         };
         ChromiumCdpRuntime::launch_config(cfg, capturing_audit().1)
@@ -2725,13 +2725,8 @@ mod tests {
             let udp_thread = Arc::clone(&udp_hits);
             std::thread::spawn(move || {
                 let mut buf = [0u8; 2048];
-                loop {
-                    match listener.recv_from(&mut buf) {
-                        Ok(_) => {
-                            udp_thread.fetch_add(1, Ordering::SeqCst);
-                        }
-                        Err(_) => break,
-                    }
+                while let Ok(_) = listener.recv_from(&mut buf) {
+                    udp_thread.fetch_add(1, Ordering::SeqCst);
                 }
             });
             // Counter sanity: a direct packet must be counted.
