@@ -179,14 +179,14 @@ pub fn job_status_from_record(rec: &JobRecord) -> JobStatus {
 
 /// Job lifecycle + execution + scheduling over any [`StateStore`]
 /// backend (default [`AnyStore`]; tests may instantiate `S = Store`).
-pub struct JobService<S: StateStore + AuthStore + Send + Sync + 'static = AnyStore> {
+pub struct JobService<S: StateStore + AuthStore + Clone + Send + Sync + 'static = AnyStore> {
     store: Arc<S>,
     auth: Arc<PrincipalService<S>>,
     transport: Arc<dyn webhooks::WebhookTransport>,
     dispatch_cfg: webhooks::DispatchConfig,
 }
 
-impl<S: StateStore + AuthStore + Send + Sync + 'static> JobService<S> {
+impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
     /// Build a service over a shared store + auth service (production
     /// reqwest webhook transport, 1/2/4/8s backoff).
     pub fn new(store: Arc<S>, auth: Arc<PrincipalService<S>>) -> Self {
