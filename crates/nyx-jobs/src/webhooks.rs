@@ -255,7 +255,7 @@ pub fn emit_event_detached<S>(
     S: StateStore + Send + Sync + 'static,
 {
     tokio::spawn(async move {
-        let _ = dispatch_event(&store, transport.as_ref(), event, &payload, &cfg, now).await;
+        let _ = dispatch_event(&*store, transport.as_ref(), event, &payload, &cfg, now).await;
     });
 }
 

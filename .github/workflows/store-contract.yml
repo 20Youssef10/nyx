@@ -1,0 +1,105 @@
+name: Store contract (Postgres + S3)
+
+# Backend-parameterised nyx-store contract suite against service
+# containers (Phase 2 Batch 5, D7: dispatch/weekly tier, not per-push).
+# PR CI runs the SQLite+local variant of the same suite in the
+# workspace test job. Postgres is pinned (17); MinIO floats on
+# `latest` until a digest-pinned tag is verified reachable from the
+# planning environment (recorded residual in docs/phase2/PHASE2.md).
+#
+# Bucket creation note: object_store 0.14.2's AmazonS3 exposes no
+# create-bucket API (docs.rs verified 15 Dec 2026), so the bucket is
+# created in the setup step below (aws CLI when present, else the
+# MinIO `mc` client downloaded for the step).
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  contract:
+    name: nyx-store contract (postgres + minio)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: nyx
+          POSTGRES_PASSWORD: nyx-test
+          POSTGRES_DB: nyx_contract
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nyx -d nyx_contract"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+      minio:
+        image: minio/minio:latest
+        env:
+          MINIO_ROOT_USER: nyxaccess
+          MINIO_ROOT_PASSWORD: nyx-secret-test
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd "curl -f http://127.0.0.1:9000/minio/health/live || exit 1"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create MinIO bucket
+        env:
+          AWS_ACCESS_KEY_ID: nyxaccess
+          AWS_SECRET_ACCESS_KEY: nyx-secret-test
+          AWS_DEFAULT_REGION: us-east-1
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fs http://127.0.0.1:9000/minio/health/live >/dev/null 2>&1; then
+              echo "minio healthy after ${i} tries"; break
+            fi
+            sleep 2
+          done
+          if command -v aws >/dev/null 2>&1; then
+            aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://nyx-contract || true
+            aws --endpoint-url http://127.0.0.1:9000 s3 ls s3://nyx-contract
+          else
+            curl -fsSL https://dl.min.io/client/mc/release/linux-amd64/mc -o /tmp/mc
+            chmod +x /tmp/mc
+            /tmp/mc alias set nyx http://127.0.0.1:9000 nyxaccess nyx-secret-test
+            /tmp/mc mb --ignore-existing nyx/nyx-contract
+            /tmp/mc ls nyx/nyx-contract
+          fi
+
+      - name: Contract tests (Postgres + S3)
+        env:
+          NYX_TEST_DATABASE_URL: postgres://nyx:nyx-test@127.0.0.1:5432/nyx_contract
+          NYX_TEST_BLOB_BACKEND: s3
+          NYX_S3_BUCKET: nyx-contract
+          NYX_S3_ENDPOINT: http://127.0.0.1:9000
+          NYX_S3_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: nyxaccess
+          AWS_SECRET_ACCESS_KEY: nyx-secret-test
+          AWS_DEFAULT_REGION: us-east-1
+        run: |
+          # Single-threaded: the suite shares one Postgres database and
+          # the global scheduler-lease singleton (fresh containers per
+          # run keep the claim/lease scenarios deterministic).
+          cargo test -p nyx-store --test contract -- --nocapture --test-threads=1 2>&1 | tee contract-test.log
+
+      - name: Upload test log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: store-contract-test-log
+          path: contract-test.log
+          retention-days: 30

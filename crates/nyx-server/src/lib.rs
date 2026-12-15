@@ -712,7 +712,7 @@ async fn scrape_sync(
         render_reason: (req.render == nyx_iface::RenderMode::Auto)
             .then(|| "auto: http path via REST (render uplift is CLI-only in Batch 2)".to_string()),
     };
-    let mut result = nyx_jobs::execute_scrape(&state.store, &req.url, &exec_opts)
+    let mut result = nyx_jobs::execute_scrape(&*state.store, &req.url, &exec_opts)
         .await
         .map_err(|e| err("scrape", e))?;
     if !req.formats.contains(&nyx_iface::OutputFormat::Markdown) {
@@ -2212,7 +2212,7 @@ async fn serve_state(addr: &str, state: AppState) -> std::io::Result<()> {
                 // dead-letter retention sweep once a minute.
                 let _ = monitors.check_all_due(tick_now).await;
                 if tick_now % 60 == 0 {
-                    let _ = nyx_jobs::webhooks::cleanup_old_deliveries(&store, tick_now).await;
+                    let _ = nyx_jobs::webhooks::cleanup_old_deliveries(&*store, tick_now).await;
                 }
                 tokio::select! {
                     _ = shutdown.notified() => break,

@@ -463,7 +463,7 @@ impl<S: StateStore + AuthStore + Send + Sync + 'static> JobService<S> {
                 if ccfg.max_pages == 0 {
                     ccfg.max_pages = usize::MAX / 4;
                 }
-                let stats = run_crawl(&self.store, &rec.id, &seeds, &ccfg, owner)
+                let stats = run_crawl(&*self.store, &rec.id, &seeds, &ccfg, owner)
                     .await
                     .map_err(ExecutionFailure::driver)?;
                 Ok((stats.pages_done, stats.pages_failed, stats.dataset_items))
@@ -496,7 +496,7 @@ impl<S: StateStore + AuthStore + Send + Sync + 'static> JobService<S> {
                             .to_string(),
                     );
                 }
-                let stats = run_batch(&self.store, &rec.id, &urls, &ccfg, owner)
+                let stats = run_batch(&*self.store, &rec.id, &urls, &ccfg, owner)
                     .await
                     .map_err(ExecutionFailure::driver)?;
                 Ok((stats.pages_done, stats.pages_failed, stats.dataset_items))
@@ -519,7 +519,7 @@ impl<S: StateStore + AuthStore + Send + Sync + 'static> JobService<S> {
                     .unwrap_or("jsonl")
                     .to_string();
                 let outcome = crate::export::execute_export(
-                    &self.store,
+                    &*self.store,
                     &rec.id,
                     &dataset_name,
                     &format,
@@ -603,7 +603,7 @@ impl<S: StateStore + AuthStore + Send + Sync + 'static> JobService<S> {
                     .unwrap_or("auto")
                     .to_string();
                 let request = crate::reprocess::resolve_reprocess_request(
-                    &self.store,
+                    &*self.store,
                     &dataset_name,
                     &entity_id,
                     schema,
@@ -623,7 +623,7 @@ impl<S: StateStore + AuthStore + Send + Sync + 'static> JobService<S> {
                     },
                 })?;
                 let outcome =
-                    crate::reprocess::execute_reprocess(&self.store, &rec.id, request, now_unix())
+                    crate::reprocess::execute_reprocess(&*self.store, &rec.id, request, now_unix())
                         .await
                         .map_err(|e| match e {
                             JobError::InvalidRequest(m) => ExecutionFailure {

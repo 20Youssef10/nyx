@@ -564,7 +564,7 @@ pub struct SqliteStore {
     pool: SqlitePool,
     write_lock: Arc<tokio::sync::Mutex<()>>,
     max_retries: u32,
-    blobs: LocalBlobStore,
+    blobs: AnyBlobStore,
 }
 
 /// Backwards-compatible alias: Phase 1 callers/tests use `Store`;
@@ -926,7 +926,7 @@ impl SqliteStore {
             path,
             busy_timeout_ms,
             max_retries,
-            LocalBlobStore::new(blobs_dir),
+            AnyBlobStore::Local(LocalBlobStore::new(blobs_dir)),
         )
         .await
     }
@@ -938,7 +938,7 @@ impl SqliteStore {
         path: &Path,
         busy_timeout_ms: u64,
         max_retries: u32,
-        blobs: LocalBlobStore,
+        blobs: AnyBlobStore,
     ) -> Result<Self, StoreError> {
         // WAL + synchronous=NORMAL (Batch C2-fix): commits remain atomic
         // and process-crash/kill-9 safe (WAL recovery replays committed
@@ -968,8 +968,8 @@ impl SqliteStore {
         })
     }
 
-    /// Paired local blob handle (same root/lock as this store's blobs).
-    pub fn blob_store(&self) -> LocalBlobStore {
+    /// Paired blob handle (same backend instance as this store's).
+    pub fn blob_store(&self) -> AnyBlobStore {
         self.blobs.clone()
     }
 

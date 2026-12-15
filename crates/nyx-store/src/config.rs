@@ -188,17 +188,11 @@ pub async fn connect_backend(
     };
     let store = match config.database_kind() {
         DatabaseKind::Sqlite => {
-            let local = match &blobs {
-                AnyBlobStore::Local(l) => l.clone(),
-                AnyBlobStore::S3(_) => {
-                    unreachable!("local kind constructed a local handle above")
-                }
-            };
             let sqlite = SqliteStore::connect_with_blobs(
                 &config.sqlite_path,
                 DEFAULT_BUSY_TIMEOUT_MS,
                 DEFAULT_MAX_RETRIES,
-                local,
+                blobs.clone(),
             )
             .await?;
             AnyStore::Sqlite(sqlite)
