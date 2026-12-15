@@ -1,0 +1,163 @@
+name: Studio (UI)
+
+# Batch 7: build the Vite+React Studio, embed it into nyx-server via
+# the fresh dist/ build, and smoke-serve it. The ui-e2e job (dispatch
+# + weekly only, heavy) runs the U11 scripted smoke against a live
+# serve + fixture site.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ui/**"
+      - "crates/nyx-server/**"
+      - ".github/workflows/ui.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "ui/**"
+      - "crates/nyx-server/**"
+      - ".github/workflows/ui.yml"
+  workflow_dispatch:
+  schedule:
+    - cron: "31 6 * * 1" # Mondays 06:31 UTC (ui-e2e only)
+
+permissions:
+  contents: read
+
+jobs:
+  ui:
+    name: ui build + serve smoke
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install, typecheck and build Studio
+        working-directory: ui
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+
+      - name: Build nyx binary (embeds fresh dist)
+        run: cargo build -p nyx-cli
+
+      - name: Serve smoke (embedded Studio)
+        run: |
+          port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+          NYX_DB="$RUNNER_TEMP/nyx-ui-smoke.db" nohup "$PWD/target/debug/nyx" serve \
+            --addr "127.0.0.1:${port}" > "$RUNNER_TEMP/serve.log" 2>&1 &
+          deadline=$((SECONDS + 60))
+          until curl -fs "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::serve did not become healthy"
+              cat "$RUNNER_TEMP/serve.log" || true
+              exit 1
+            fi
+            sleep 1
+          done
+          echo "--- /ui/ ---"
+          curl -fsS "http://127.0.0.1:${port}/ui/" -o "$RUNNER_TEMP/ui-index.html"
+          grep -q "/ui/assets/index-" "$RUNNER_TEMP/ui-index.html" \
+            || { echo "::error::built index does not reference bundled assets"; cat "$RUNNER_TEMP/ui-index.html"; exit 1; }
+          asset=$(grep -o '/ui/assets/[^"]*\.js' "$RUNNER_TEMP/ui-index.html" | head -1)
+          echo "asset: $asset"
+          ctype=$(curl -fsSI "http://127.0.0.1:${port}${asset}" | grep -i '^content-type:' | head -1)
+          echo "asset content-type: $ctype"
+          echo "$ctype" | grep -qi 'javascript' \
+            || { echo "::error::JS asset content-type wrong"; exit 1; }
+          curl -fs "http://127.0.0.1:${port}/healthz" >/dev/null \
+            || { echo "::error::healthz failed"; exit 1; }
+          {
+            echo "## Studio serve smoke"
+            echo "- \`/ui/\` 200 with built asset refs"
+            echo "- JS asset \`$asset\` served as \`$ctype\`"
+            echo "- \`/healthz\` ok"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  ui-e2e:
+    name: ui e2e (U11 scripted smoke)
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Studio deps and build
+        working-directory: ui
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          npx playwright install --with-deps chromium
+
+      - name: Build nyx binary (embeds fresh dist)
+        run: cargo build -p nyx-cli
+
+      - name: Start fixture server
+        run: |
+          nohup python3 bench/fixture-server/server.py \
+            > "$RUNNER_TEMP/fixture.log" 2>&1 &
+          deadline=$((SECONDS + 60))
+          port=""
+          while [ -z "$port" ]; do
+            port=$(grep -oE 'NYX_FIXTURE_PORT=[0-9]+' "$RUNNER_TEMP/fixture.log" 2>/dev/null | head -1 | cut -d= -f2 || true)
+            if [ -z "$port" ] && [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::fixture server did not report a port"
+              cat "$RUNNER_TEMP/fixture.log" || true
+              exit 1
+            fi
+            sleep 1
+          done
+          echo "NYX_FIXTURE_URL=http://127.0.0.1:${port}" >> "$GITHUB_ENV"
+          echo "fixture on port ${port}"
+
+      - name: Start nyx serve
+        run: |
+          port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+          echo "NYX_UI_URL=http://127.0.0.1:${port}" >> "$GITHUB_ENV"
+          NYX_DB="$RUNNER_TEMP/nyx-ui-e2e.db" nohup "$PWD/target/debug/nyx" serve \
+            --addr "127.0.0.1:${port}" > "$RUNNER_TEMP/serve.log" 2>&1 &
+          deadline=$((SECONDS + 60))
+          until curl -fs "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::serve did not become healthy"
+              cat "$RUNNER_TEMP/serve.log" || true
+              exit 1
+            fi
+            sleep 1
+          done
+          echo "serve healthy on ${port}"
+
+      - name: Playwright U11 smoke
+        working-directory: ui
+        run: npx playwright test
+
+      - name: Dump logs to summary on failure
+        if: failure()
+        run: |
+          {
+            echo "## nyx serve log (tail)"
+            tail -100 "$RUNNER_TEMP/serve.log" || true
+            echo
+            echo "## fixture log (tail)"
+            tail -50 "$RUNNER_TEMP/fixture.log" || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Playwright artefacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-e2e-artefacts
+          path: ui/test-results/
+          retention-days: 30
+          if-no-files-found: ignore
