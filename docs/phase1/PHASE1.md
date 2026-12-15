@@ -33,7 +33,9 @@ S4 (render settle thresholds) and S5 (memory profile → NFR-5 target) run
    WebSocket vectors); S1/S3 decisions recorded; S4 thresholds measured;
    S5 memory profile published and NFR-5 numeric target set from it.
 
-### Exit-evidence table (Batch C2, 14 Dec 2026 — for arbitration, not a declaration)
+**Phase 1 exit declared 15 Dec 2026** by orchestrator arbitration on the evidence table below (criteria: 1 met; 2 met-with-residual; 3 met; 4 met-with-residual; 5 met-with-residual), following security Gate B closeout (criterion 5 green as scoped; UDP residual accepted with documentation) and QA Phase 1 closeout sign-offs.
+
+### Exit-evidence table (Batch C2, 14 Dec 2026)
 
 Evidence runs: bench-exit
 [49360512047](https://github.com/20Youssef10/nyx/actions/runs/49360512047)
@@ -314,3 +316,19 @@ C2-fix dispatches; WSL2 mechanism proven in final dispatch).
   profile measured and NFR-5 numeric bound set (product-spec
   §6.1; `spike-s5-memory.md`). Phase 1 exit is **not** declared
   pending arbitration.
+
+- 15 Dec 2026: **Final hardening** — Gate B closeout residuals
+  fixed (audit single-write/rotation accounting, retained bounded
+  fallback with truthful dropped counter, Allow grant attribution,
+  exact CLI→render grant narrowing, overall navigation deadline
+  incl. settle budget, distinct `BudgetExceeded` surfacing,
+  synchronous ephemeral-profile cleanup) and QA items landed
+  (popup/iframe attempt-evidence legs, editorial fixes, adopted
+  verdict wordings above). Final verification spike
+  [49445434849](https://github.com/20Youssef10/nyx/actions/runs/49445434849):
+  **red-on-UDP-only by design** — all other legs pass (Gate A
+  segments, settle 485/472/471 ms, popup/iframe attempt-evidenced,
+  hostname, actions, profile PASS; SW recorded UNPROBED this run,
+  PASS in 49432366189/49433042170); counting-UDP hard-fails with
+  6 direct packets (unchanged assert); sandbox-on exit 101
+  (container finding). Exit declared above on this evidence.
