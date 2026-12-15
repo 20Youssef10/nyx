@@ -430,6 +430,57 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
         }
     }
 
+    /// Fetch options for one execution: the worker's base options plus,
+    /// when the submitting principal holds the `net:private` grant
+    /// scope, per-host private grants for the job's targets (audited
+    /// pre-execution, mirroring the sync scrape/map paths — without
+    /// this, async jobs silently lost the submitter's grants and
+    /// loopback/private targets failed SSRF at fetch time).
+    async fn grant_fetch(
+        &self,
+        rec: &JobRecord,
+        base: &FetchOptions,
+        urls: &[String],
+    ) -> FetchOptions {
+        let mut out = base.clone();
+        let Some(pid) = rec.submitted_by.as_deref().filter(|x| !x.is_empty()) else {
+            return out;
+        };
+        let Ok(Some(record)) = self.store.get_principal(pid).await else {
+            return out;
+        };
+        let principal = nyx_auth::principal_from_record(&record);
+        if require_scope(&principal, scopes::NET_PRIVATE).is_err() {
+            return out;
+        }
+        let mut hosts: Vec<String> = Vec::new();
+        for u in urls {
+            let h = crate::host_of_url(u);
+            if !h.is_empty() && !hosts.contains(&h) {
+                hosts.push(h);
+            }
+        }
+        if hosts.is_empty() {
+            return out;
+        }
+        let _ = self
+            .auth
+            .audit(
+                pid,
+                "job.net_private_grant",
+                &rec.id,
+                "allow",
+                &format!("{{\"hosts\":{hosts:?}}}"),
+                now_unix(),
+            )
+            .await;
+        out.private_grants.push(nyx_fetch::PrivateHostGrant {
+            hosts,
+            reason: format!("job execution for principal {pid} (net:private grant)"),
+        });
+        out
+    }
+
     /// Dispatch one claimed job. Returns driver counters on success or a
     /// recorded-failure description (never a panic on bad specs/ops).
     async fn execute(
@@ -457,7 +508,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                     lease_ttl_secs: cfg.lease_ttl_secs,
                     workers: cfg.workers,
                     dataset: dataset.clone(),
-                    fetch: cfg.fetch.clone(),
+                    fetch: self.grant_fetch(rec, &cfg.fetch, &seeds).await,
                     ..CrawlConfig::default()
                 };
                 if ccfg.max_pages == 0 {
@@ -477,7 +528,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                     lease_ttl_secs: cfg.lease_ttl_secs,
                     workers: cfg.workers,
                     dataset: dataset.clone().or_else(|| Some(rec.id.clone())),
-                    fetch: cfg.fetch.clone(),
+                    fetch: self.grant_fetch(rec, &cfg.fetch, &urls).await,
                     ..CrawlConfig::default()
                 };
                 if rec.op == "extract.batch" {
