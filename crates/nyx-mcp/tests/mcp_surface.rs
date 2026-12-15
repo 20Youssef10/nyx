@@ -12,7 +12,7 @@ use nyx_auth::PrincipalService;
 use nyx_fetch::FetchOptions;
 use nyx_iface::{Budget, CreatePrincipalRequest, Principal, PrincipalKind};
 use nyx_mcp::{McpServices, NyxMcp};
-use nyx_store::Store;
+use nyx_store::{AnyStore, StateStore};
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, ElicitRequestParams,
     ElicitResult, ElicitationAction, Implementation, ProtocolVersion, ReadResourceRequestParams,
@@ -133,7 +133,7 @@ fn cleanup(db: &Path) {
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
-async fn make_agent(auth: &PrincipalService<Store>, name: &str, scopes: &[&str]) -> Principal {
+async fn make_agent(auth: &PrincipalService<AnyStore>, name: &str, scopes: &[&str]) -> Principal {
     let owner = auth.bootstrap_owner(T0).await.unwrap();
     let created = auth
         .create_principal(

@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use nyx_fetch::{fetch_url_with_cache, FetchOptions, RobotsCache};
 use nyx_jobs::webhooks::{DispatchConfig, WebhookTransport};
-use nyx_store::{now_unix, DiffRecord, MonitorRecord, StateStore, Store, StoreError};
+use nyx_store::{now_unix, AnyStore, DiffRecord, MonitorRecord, StateStore, StoreError};
 
 /// Crate name, for diagnostics wiring.
 pub const CRATE_NAME: &str = "nyx-monitors";
@@ -89,8 +89,8 @@ fn random_hex(bytes: usize) -> String {
 }
 
 /// Monitor checking service over any [`StateStore`] backend
-/// (default SQLite; `serve` wires [`nyx_store::AnyStore`]).
-pub struct MonitorService<S: StateStore + Send + Sync + 'static = Store> {
+/// (default [`AnyStore`]).
+pub struct MonitorService<S: StateStore + Send + Sync + 'static = AnyStore> {
     store: Arc<S>,
     transport: Arc<dyn WebhookTransport>,
     dispatch_cfg: DispatchConfig,

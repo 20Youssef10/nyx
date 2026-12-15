@@ -126,7 +126,7 @@ async fn call(
 }
 
 async fn make_agent(
-    auth: &PrincipalService<Store>,
+    auth: &PrincipalService<nyx_store::AnyStore>,
     name: &str,
     scopes: &[&str],
     now: i64,

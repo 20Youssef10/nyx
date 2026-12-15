@@ -101,7 +101,7 @@ async fn setup(
 ) -> (
     Arc<Store>,
     Arc<PrincipalService<Store>>,
-    JobService,
+    JobService<Store>,
     PathBuf,
 ) {
     let db = temp_db(tag);

@@ -40,7 +40,7 @@ use nyx_iface::{
 use nyx_jobs::webhooks::validate_webhook_target;
 use nyx_jobs::{host_of_url, JobError, JobService};
 use nyx_monitors::MonitorService;
-use nyx_store::{now_unix, Store};
+use nyx_store::{now_unix, AnyStore, BackendConfig, StateStore};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitRequest,
@@ -64,14 +64,14 @@ pub const CRATE_NAME: &str = "nyx-mcp";
 /// Shared platform services behind MCP (constructed identically for
 /// stdio and for `nyx serve`'s `/mcp`; REST holds the same Arcs).
 pub struct McpServices {
-    /// SQLite store.
-    pub store: Arc<Store>,
+    /// State backend (SQLite default; Postgres via backend config).
+    pub store: Arc<AnyStore>,
     /// Job lifecycle/executor.
-    pub jobs: Arc<JobService>,
+    pub jobs: Arc<JobService<AnyStore>>,
     /// Principal/budget/audit service.
-    pub auth: Arc<PrincipalService<Store>>,
+    pub auth: Arc<PrincipalService<AnyStore>>,
     /// Monitor checking service.
-    pub monitors: Arc<MonitorService>,
+    pub monitors: Arc<MonitorService<AnyStore>>,
     /// Base fetch options for sync execution (scoped grants are added
     /// per-call from the principal's scopes, audited).
     pub fetch_options: FetchOptions,
@@ -126,7 +126,18 @@ impl McpServices {
         db_path: &std::path::Path,
         fetch_options: FetchOptions,
     ) -> Result<Arc<McpServices>, McpServiceError> {
-        let store = Arc::new(Store::connect(db_path).await?);
+        Self::services_for_backend(&BackendConfig::sqlite(db_path.to_path_buf()), fetch_options)
+            .await
+    }
+
+    /// Open services over an explicitly configured backend pair
+    /// (`NYX_DATABASE_URL` / `NYX_BLOB_BACKEND` via [`BackendConfig`]).
+    pub async fn services_for_backend(
+        config: &BackendConfig,
+        fetch_options: FetchOptions,
+    ) -> Result<Arc<McpServices>, McpServiceError> {
+        let (store_any, _blobs) = nyx_store::connect_backend(config).await?;
+        let store = Arc::new(store_any);
         store.init_schema().await?;
         let auth = Arc::new(PrincipalService::new(Arc::clone(&store)));
         let jobs = Arc::new(JobService::new(Arc::clone(&store), Arc::clone(&auth)));
@@ -150,10 +161,10 @@ impl McpServices {
     /// Build from existing service Arcs (nyx-server `serve` shares its
     /// store/jobs/auth/monitors with the MCP surface this way).
     pub fn from_parts(
-        store: Arc<Store>,
-        jobs: Arc<JobService>,
-        auth: Arc<PrincipalService<Store>>,
-        monitors: Arc<MonitorService>,
+        store: Arc<AnyStore>,
+        jobs: Arc<JobService<AnyStore>>,
+        auth: Arc<PrincipalService<AnyStore>>,
+        monitors: Arc<MonitorService<AnyStore>>,
         fetch_options: FetchOptions,
     ) -> Arc<McpServices> {
         Arc::new(McpServices {
@@ -2374,6 +2385,23 @@ impl ServerHandler for NyxMcp {
             )),
         }
     }
+}
+
+/// Serve the full MCP surface over stdio over prebuilt services
+/// (backend selected by the caller via [`McpServices::services_for_backend`]).
+pub async fn serve_stdio_with_services(
+    services: Arc<McpServices>,
+    principal: Principal,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let service = NyxMcp::new(services, principal)
+        .serve(rmcp::transport::stdio())
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+    service
+        .waiting()
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+    Ok(())
 }
 
 /// Serve the full MCP surface over stdio for a fixed principal (the

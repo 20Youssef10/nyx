@@ -293,7 +293,7 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.database_kind(), DatabaseKind::Postgres);
         assert_eq!(cfg.sqlite_path, PathBuf::from("/tmp/nyx/nyx.db"));
-        let s3 = cfg.s3.expect("s3 config");
+        let s3 = cfg.s3.clone().expect("s3 config");
         assert_eq!(s3.bucket, "nyx-blobs");
         assert!(s3.force_path_style, "custom endpoint forces path style");
         assert_eq!(cfg.describe(), "postgres+s3");

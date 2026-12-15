@@ -17,7 +17,7 @@ use nyx_auth::{require_scope, scopes, AuthError, PrincipalService};
 use nyx_crawl::driver::{run_batch, run_crawl, CrawlConfig};
 use nyx_fetch::FetchOptions;
 use nyx_iface::{JobState, JobStats, JobStatus, Principal};
-use nyx_store::{now_unix, AuthStore, JobRecord, ScheduleRecord, StateStore, Store, StoreError};
+use nyx_store::{now_unix, AnyStore, AuthStore, JobRecord, ScheduleRecord, StateStore, StoreError};
 use serde_json::Value;
 
 /// Crate name, for diagnostics wiring.
@@ -178,8 +178,8 @@ pub fn job_status_from_record(rec: &JobRecord) -> JobStatus {
 }
 
 /// Job lifecycle + execution + scheduling over any [`StateStore`]
-/// backend (default SQLite; `serve` wires [`nyx_store::AnyStore`]).
-pub struct JobService<S: StateStore + AuthStore + Send + Sync + 'static = Store> {
+/// backend (default [`AnyStore`]; tests may instantiate `S = Store`).
+pub struct JobService<S: StateStore + AuthStore + Send + Sync + 'static = AnyStore> {
     store: Arc<S>,
     auth: Arc<PrincipalService<S>>,
     transport: Arc<dyn webhooks::WebhookTransport>,

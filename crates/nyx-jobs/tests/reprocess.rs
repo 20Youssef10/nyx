@@ -33,7 +33,7 @@ fn page(title: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-async fn setup() -> (Arc<Store>, JobService, nyx_iface::Principal, PathBuf) {
+async fn setup() -> (Arc<Store>, JobService<Store>, nyx_iface::Principal, PathBuf) {
     let db = temp_db("run");
     let store = Arc::new(Store::connect(&db).await.unwrap());
     store.init_schema().await.unwrap();
@@ -99,7 +99,7 @@ fn schema() -> serde_json::Value {
 }
 
 async fn run_reprocess(
-    jobs: &JobService,
+    jobs: &JobService<Store>,
     agent: &nyx_iface::Principal,
     strategy: &str,
 ) -> nyx_jobs::ExecutedJob {

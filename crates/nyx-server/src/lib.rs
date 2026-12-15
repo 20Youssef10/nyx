@@ -341,7 +341,9 @@ use nyx_iface::{
     ExtractRequest, ExtractResult, MapRequest, Principal, Provenance as IfaceProvenance,
 };
 use nyx_jobs::{host_of_url, JobError, JobService, WorkerConfig};
-use nyx_store::{now_unix, JobRecord, SqliteStore, StoreError};
+use nyx_store::{
+    now_unix, AnyStore, BackendConfig, JobRecord, SqliteStore, StateStore, StoreError,
+};
 use serde::Deserialize;
 
 /// In-memory Prometheus counters (updated by handlers + serve loops).
@@ -401,12 +403,12 @@ impl Metrics {
 /// Shared application state for the real router.
 #[derive(Clone)]
 pub struct AppState {
-    /// SQLite store (alias `Store`).
-    pub store: Arc<SqliteStore>,
+    /// State backend (SQLite default; Postgres via backend config).
+    pub store: Arc<AnyStore>,
     /// Job lifecycle/executor service.
-    pub jobs: Arc<JobService>,
+    pub jobs: Arc<JobService<AnyStore>>,
     /// Principal/budget/audit service.
-    pub auth: Arc<PrincipalService<SqliteStore>>,
+    pub auth: Arc<PrincipalService<AnyStore>>,
     /// Prometheus counters.
     pub metrics: Arc<Metrics>,
     /// When true, requests without a bearer key act as the implicit
@@ -415,7 +417,7 @@ pub struct AppState {
     /// per-request.
     pub allow_implicit_owner: bool,
     /// Monitor checking service (serve scheduler drives due checks).
-    pub monitors: Arc<nyx_monitors::MonitorService>,
+    pub monitors: Arc<nyx_monitors::MonitorService<AnyStore>>,
     /// Base fetch options for sync execution (tests inject loopback
     /// grants here; production serve uses defaults + scoped grants).
     pub fetch_options: FetchOptions,
@@ -460,7 +462,26 @@ pub async fn state_for_with_options(
     allow_implicit_owner: bool,
     fetch_options: FetchOptions,
 ) -> Result<AppState, StateError> {
-    let store = Arc::new(SqliteStore::connect(db_path).await?);
+    let store = Arc::new(AnyStore::Sqlite(SqliteStore::connect(db_path).await?));
+    build_state(store, allow_implicit_owner, fetch_options).await
+}
+
+/// Build state over an explicitly configured backend pair
+/// (`NYX_DATABASE_URL` / `NYX_BLOB_BACKEND` via [`BackendConfig`]).
+pub async fn state_for_backend(
+    config: &BackendConfig,
+    allow_implicit_owner: bool,
+    fetch_options: FetchOptions,
+) -> Result<AppState, StateError> {
+    let (store, _blobs) = nyx_store::connect_backend(config).await?;
+    build_state(Arc::new(store), allow_implicit_owner, fetch_options).await
+}
+
+async fn build_state(
+    store: Arc<AnyStore>,
+    allow_implicit_owner: bool,
+    fetch_options: FetchOptions,
+) -> Result<AppState, StateError> {
     store.init_schema().await?;
     let auth = Arc::new(PrincipalService::new(Arc::clone(&store)));
     let jobs = Arc::new(JobService::new(Arc::clone(&store), Arc::clone(&auth)));
@@ -1137,7 +1158,7 @@ async fn job_events_stream(
         return Err(not_found("job.events", "job"));
     }
     struct Tail {
-        store: Arc<SqliteStore>,
+        store: Arc<AnyStore>,
         job_id: String,
         after: i64,
         done: bool,
@@ -2152,6 +2173,20 @@ pub async fn serve_with_db(addr: &str, db_path: &StdPath) -> std::io::Result<()>
     let state = state_for(db_path, implicit_owner)
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))?;
+    serve_state(addr, state).await
+}
+
+/// Bind `addr` and serve over an explicitly configured backend pair
+/// (Postgres/S3 via [`BackendConfig::from_env`]).
+pub async fn serve_with_backend(addr: &str, config: &BackendConfig) -> std::io::Result<()> {
+    let implicit_owner = is_loopback_bind(addr);
+    let state = state_for_backend(config, implicit_owner, FetchOptions::default())
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    serve_state(addr, state).await
+}
+
+async fn serve_state(addr: &str, state: AppState) -> std::io::Result<()> {
     let shutdown = Arc::new(tokio::sync::Notify::new());
     let cfg = Arc::new(WorkerConfig::default());
     let mut handles = Vec::new();

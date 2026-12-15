@@ -793,6 +793,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "storage: {} ({})",
                         report.storage.path, report.storage.status
                     );
+                    println!("storage backend: {}", report.storage_backend);
                     println!(
                         "browser (managed): {}",
                         join_or(&report.browser_managed, "none installed")
@@ -1242,11 +1243,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Command::Serve { addr }) => {
             let db_path = nyx_cli::default_db_path();
+            let config =
+                nyx_store::BackendConfig::from_env(|k| std::env::var(k).ok(), db_path.clone())
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
             eprintln!(
-                "nyx serve: REST + executor/scheduler on {addr} (db: {})",
-                db_path.display()
+                "nyx serve: REST + executor/scheduler on {addr} (backend: {})",
+                config.describe()
             );
-            nyx_server::serve_with_db(&addr, &db_path).await?;
+            nyx_server::serve_with_backend(&addr, &config).await?;
             Ok(())
         }
         Some(Command::Mcp { agent, as_owner }) => {
@@ -1259,7 +1263,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(platform_exit(&e));
                 }
             };
-            nyx_mcp::serve_stdio_for(&db_path, principal).await?;
+            let config = nyx_store::BackendConfig::from_env(|k| std::env::var(k).ok(), db_path)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let services = nyx_mcp::McpServices::services_for_backend(&config, Default::default())
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            nyx_mcp::serve_stdio_with_services(services, principal).await?;
             Ok(())
         }
     }

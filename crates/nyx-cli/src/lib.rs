@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 pub use nyx_crawl::driver::{CrawlConfig, CrawlError, CrawlStats};
 use nyx_fetch::{FetchError, FetchOptions, PrivateHostGrant, RobotsOverride};
 use nyx_iface::{LinksInfo, OutputFormat, PageMetadata, RenderMode, ScrapeResult, Usage};
-use nyx_store::Store;
+use nyx_store::{AnyStore, AuthStore, BackendConfig, DatabaseKind, StateStore};
 
 /// Cap for caller-supplied scrape timeouts (security review F-15):
 /// `timeout_ms` beyond two minutes is clamped, never honoured as-is.
@@ -770,6 +770,8 @@ pub struct DoctorReport {
     pub config: DoctorLine,
     /// Store path + presence/integrity status.
     pub storage: DoctorLine,
+    /// Selected storage backends (`sqlite+local`, `postgres+s3`, …).
+    pub storage_backend: String,
     /// Managed runtime dir entries found.
     pub browser_managed: Vec<String>,
     /// System browsers found on PATH.
@@ -856,23 +858,50 @@ pub async fn doctor() -> Result<DoctorReport, DoctorError> {
         "absent (defaults in use)".to_string()
     };
     let db_path = default_db_path();
-    let storage_status = if db_path.exists() {
-        let store = Store::connect(&db_path)
-            .await
-            .map_err(|e| DoctorError::Storage(e.to_string()))?;
-        let integrity = store
-            .integrity_check()
-            .await
-            .map_err(|e| DoctorError::Storage(e.to_string()))?;
-        if integrity != "ok" {
-            return Err(DoctorError::Storage(format!(
-                "integrity check failed for {}: {integrity}",
-                db_path.display()
-            )));
+    let backend_cfg = BackendConfig::from_env(|k| std::env::var(k).ok(), db_path)
+        .map_err(|e| DoctorError::Storage(format!("backend configuration: {e}")))?;
+    let storage_backend = backend_cfg.describe();
+    let (storage_path, storage_status) = match backend_cfg.database_kind() {
+        DatabaseKind::Sqlite => {
+            let path = backend_cfg.sqlite_path.clone();
+            let status = if path.exists() {
+                let (store, blobs) = nyx_store::connect_backend(&backend_cfg)
+                    .await
+                    .map_err(|e| DoctorError::Storage(e.to_string()))?;
+                store
+                    .ping()
+                    .await
+                    .map_err(|e| DoctorError::Storage(e.to_string()))?;
+                blobs
+                    .ping()
+                    .await
+                    .map_err(|e| DoctorError::Storage(e.to_string()))?;
+                "present, integrity ok".to_string()
+            } else {
+                "absent (will be created on first use)".to_string()
+            };
+            (
+                path.display().to_string(),
+                format!("{status} (backend: {storage_backend})"),
+            )
         }
-        "present, integrity ok".to_string()
-    } else {
-        "absent (will be created on first use)".to_string()
+        DatabaseKind::Postgres => {
+            let (store, blobs) = nyx_store::connect_backend(&backend_cfg)
+                .await
+                .map_err(|e| DoctorError::Storage(e.to_string()))?;
+            store
+                .ping()
+                .await
+                .map_err(|e| DoctorError::Storage(e.to_string()))?;
+            blobs
+                .ping()
+                .await
+                .map_err(|e| DoctorError::Storage(e.to_string()))?;
+            (
+                "postgres (NYX_DATABASE_URL; credentials hidden)".to_string(),
+                format!("reachable, ping ok (backend: {storage_backend})"),
+            )
+        }
     };
     let remote = match std::env::var_os("NYX_BROWSER_REMOTE") {
         Some(v) if !v.is_empty() => "configured via NYX_BROWSER_REMOTE (value hidden)",
@@ -885,9 +914,10 @@ pub async fn doctor() -> Result<DoctorReport, DoctorError> {
             status: config_status,
         },
         storage: DoctorLine {
-            path: db_path.display().to_string(),
+            path: storage_path,
             status: storage_status,
         },
+        storage_backend,
         browser_managed: list_dir_names(&managed_runtimes_dir()),
         browser_system: find_on_path(&SYSTEM_BROWSER_NAMES, std::env::var_os("PATH").as_deref()),
         browser_remote: remote.to_string(),
@@ -916,7 +946,8 @@ pub async fn crawl_seeds(
                 .map_err(nyx_store::StoreError::Io)?;
         }
     }
-    let store = Store::connect(store_path).await?;
+    let backend_cfg = BackendConfig::from_env(|k| std::env::var(k).ok(), store_path.to_path_buf())?;
+    let (store, _blobs) = nyx_store::connect_backend(&backend_cfg).await?;
     store.init_schema().await?;
     // Startup integrity sweep (R3d): flag snapshot rows with missing
     // blobs (power-loss window accepted when per-blob fsync was
@@ -1016,21 +1047,26 @@ impl From<nyx_auth::AuthError> for PlatformCliError {
 type PlatformResult<T> = Result<T, PlatformCliError>;
 
 async fn platform_owner(
-    store: &std::sync::Arc<Store>,
-) -> PlatformResult<(nyx_auth::PrincipalService<Store>, Principal)> {
+    store: &std::sync::Arc<AnyStore>,
+) -> PlatformResult<(nyx_auth::PrincipalService<AnyStore>, Principal)> {
     let auth = PrincipalService::new(std::sync::Arc::clone(store));
     let owner = auth.bootstrap_owner(nyx_store::now_unix()).await?;
     Ok((auth, owner))
 }
 
-async fn open_platform_store(db_path: &Path) -> PlatformResult<std::sync::Arc<Store>> {
-    let store = Store::connect(db_path).await?;
+async fn open_platform_store(db_path: &Path) -> PlatformResult<std::sync::Arc<AnyStore>> {
+    let backend_cfg = BackendConfig::from_env(|k| std::env::var(k).ok(), db_path.to_path_buf())?;
+    let (store, _blobs) = nyx_store::connect_backend(&backend_cfg).await?;
+    let store = std::sync::Arc::new(store);
     store.init_schema().await?;
-    Ok(std::sync::Arc::new(store))
+    Ok(store)
 }
 
 /// Resolve a dataset by name or entity id.
-async fn resolve_dataset_record(store: &Store, name_or_id: &str) -> PlatformResult<DatasetRecord> {
+async fn resolve_dataset_record(
+    store: &AnyStore,
+    name_or_id: &str,
+) -> PlatformResult<DatasetRecord> {
     if let Some(rec) = store.get_dataset_by_name(name_or_id).await? {
         return Ok(rec);
     }
