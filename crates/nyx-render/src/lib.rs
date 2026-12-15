@@ -1230,18 +1230,19 @@ impl ChromiumCdpRuntime {
         builder = builder.args(vec![
             format!("proxy-server=http://{proxy_host}:{proxy_port}"),
             "proxy-bypass-list=<-loopback>".to_string(),
-            "disable-features=DnsOverHttps,AsyncDns,BuiltInDnsClient,WebTransport,Quic".to_string(),
+            "disable-features=DnsOverHttps,AsyncDns,BuiltInDnsClient,WebTransport,Quic,WebRtcAllowDataChannelRecordingInWebrtcInternals,WebRtcAllowH265Receive,WebRtcAllowH265Send,WebRtcAllowInputVolumeAdjustment,WebRtcAllowWgcUsingTexture,WebRtcApmDownmixCaptureAudioMethod,WebRtcAudioNeuralResidualEchoEstimation,WebRtcAV1HWEncode,WebRTCColorAccuracy,WebRtcEncodedTransformRememberMetadata,WebRtcEncodedTransformRememberVideoFrameType,WebRtcEncryptedRtpHeaderExtensions,WebRtcGenerateRemoteTrackIds,WebRtcH265L1T2,WebRtcH265L1T3,WebRTCHardwareVideoEncoderFrameDrop,WebRtcHideLocalIpsWithMdns,WebRtcHWDecoding,WebRtcHWEncoding,WebRtcIgnoreUnspecifiedColorSpace,WebRtcImplicitRollbackClearsPendingRemoteDescription,WebRtcLogCapturePipeline,WebRtcMacSharedImageEncode,WebrtcMediaCapabilitiesParameters,WebRtcNeuralResidualEchoEstimationAsyncInit,WebRtcOperationsChainTracksUnsettledPromises,WebRtcPipeWireCamera,WebRtcPqcForDtls,WebRtcRtpScriptTransformerFrameRestrictions,WebRtcSuppressDtlsStateChangeOnClose,WebRtcSuspendInhibition,WebRtcUseCaptureBeginTimestamp,WebRtcUseMinMaxVEADimensions,WebRtcVoiceIsolationDenoiser,WebRtcVoiceIsolationProcessingFifo,WebRtcWgcRequireBorder,WebRtcWgcWindowCroppingFallback".to_string(),
             "disable-dns-over-https".to_string(),
-            // M-K: restrict WebRTC ICE gathering to public interfaces
-            // (switch verified in Chromium content_switches.cc as
+            // M-K: WebRTC IP handling policy (switch verified in
+            // Chromium content_switches.cc as
             // kForceWebRtcIPHandlingPolicy). Counting-UDP spike
-            // evidence (Batch D): `disable_non_proxied_udp` was present
-            // on the cmdline yet Chrome 159 still sent 6 direct STUN
-            // UDP packets to a loopback STUN listener; the public-only
-            // policy is the next candidate (private/loopback STUN
-            // gathering is filtered under it). Public-destination UDP
-            // egress is NOT thereby contained — see spike inventory.
-            "force-webrtc-ip-handling-policy=default_public_interface_only".to_string(),
+            // evidence: BOTH `disable_non_proxied_udp` and
+            // `default_public_interface_only` were present on the
+            // cmdline yet Chrome 159 still sent 6 direct STUN UDP
+            // packets to a loopback STUN listener (runs 49433042170,
+            // 49435207166). The WebRtc* feature family (merged into
+            // --disable-features above) is the remaining switch-level
+            // candidate; see spike inventory for the disposition.
+            "force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
         ]);
         // Profile: explicit user_data_dir wins (persistent, never
         // cleaned); otherwise an ephemeral per-launch temp dir
