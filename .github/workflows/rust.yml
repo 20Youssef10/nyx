@@ -320,6 +320,10 @@ jobs:
             . "$HOME/.cargo/env"
           fi
           cargo --version || { echo "WSL2-SMOKE-BLOCKED: cargo unavailable after bootstrap"; exit 1; }
+          if ! command -v cc >/dev/null 2>&1; then
+            echo "WSL2-SMOKE: installing build-essential (cc linker)"
+            apt-get update -qq && apt-get install -y -qq build-essential || { echo "WSL2-SMOKE-BLOCKED: apt build-essential failed"; exit 1; }
+          fi
           cargo build -p nyx-cli || { echo "WSL2-SMOKE-BLOCKED: cargo build failed"; exit 1; }
           PY=""
           for c in python3 python; do
