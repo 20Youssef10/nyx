@@ -75,7 +75,7 @@ async fn json_call(
     )
 }
 
-async fn agent_key(state: &AppState, name: &str, scopes: &[&str]) -> String {
+async fn agent_key(state: &AppState, name: &str, scopes: &[&str], _now: i64) -> String {
     let owner = state.auth.bootstrap_owner(T0).await.unwrap();
     let created = state
         .auth
