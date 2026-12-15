@@ -37,6 +37,12 @@ pub enum ExportError {
     },
 }
 
+impl From<nyx_store::StoreError> for ExportError {
+    fn from(e: nyx_store::StoreError) -> Self {
+        ExportError::Job(JobError::Store(e))
+    }
+}
+
 impl From<JobError> for ExportError {
     fn from(e: JobError) -> Self {
         ExportError::Job(e)
@@ -259,10 +265,10 @@ async fn write_delimited(
 }
 
 fn parquet_schema() -> Result<parquet::schema::types::Type, Box<dyn std::error::Error>> {
-    use parquet::basic::{LogicalType, PhysicalType, Repetition};
-    use parquet::schema::types::{Type, TypeBuilder};
+    use parquet::basic::{LogicalType, Repetition, Type as PhysicalType};
+    use parquet::schema::types::{PrimitiveTypeBuilder, Type};
     let field = |name: &'static str| {
-        Type::primitive_type_builder(name, PhysicalType::BYTE_ARRAY)
+        PrimitiveTypeBuilder::new(name, PhysicalType::BYTE_ARRAY)
             .with_logical_type(Some(LogicalType::String))
             .with_repetition(Repetition::REQUIRED)
             .build()
@@ -309,13 +315,13 @@ async fn write_parquet(
         let rep: Vec<i16> = vec![0; n];
         let columns: [Vec<ByteArray>; 3] = [
             page.iter()
-                .map(|i| ByteArray::from_slice(i.url_key.as_bytes()))
+                .map(|i| ByteArray::from(i.url_key.as_str()))
                 .collect(),
             page.iter()
-                .map(|i| ByteArray::from_slice(i.snapshot_id.as_bytes()))
+                .map(|i| ByteArray::from(i.snapshot_id.as_str()))
                 .collect(),
             page.iter()
-                .map(|i| ByteArray::from_slice(i.payload.as_deref().unwrap_or("").as_bytes()))
+                .map(|i| ByteArray::from(i.payload.as_deref().unwrap_or("")))
                 .collect(),
         ];
         let mut row_group = writer
