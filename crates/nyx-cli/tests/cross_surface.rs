@@ -435,6 +435,7 @@ async fn mcp_leg(fixture: &str, db: &Path) -> Result<LegResult, String> {
         .await
         .map_err(|e| e.to_string())?;
 
+    let principal_id = principal.id.clone();
     let (server_io, client_io) = tokio::io::duplex(8192);
     let svc = Arc::clone(&services);
     tokio::spawn(async move {
@@ -476,11 +477,11 @@ async fn mcp_leg(fixture: &str, db: &Path) -> Result<LegResult, String> {
         .map_err(|e| e.to_string())?;
     let attributed = audit
         .iter()
-        .any(|r| r.action == "job.submit" && r.principal_id == principal.id && r.target == job_id);
+        .any(|r| r.action == "job.submit" && r.principal_id == principal_id && r.target == job_id);
     if !attributed {
         return Err(format!(
             "MCP audit attribution missing for principal {} job {}",
-            principal.id, job_id
+            principal_id, job_id
         ));
     }
 
