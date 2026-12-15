@@ -15,7 +15,7 @@ use axum::{
     extract::Path,
     http::header::CONTENT_TYPE,
     response::sse::{Event, Sse},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use nyx_iface::{
@@ -62,6 +62,18 @@ const STUB_TIMESTAMP: &str = "2026-12-13T00:00:00Z";
         job_cancel,
         metrics_handler,
         openapi_json_auth,
+        datasets_list,
+        dataset_get,
+        dataset_items,
+        dataset_export_submit,
+        dataset_reprocess_submit,
+        job_artifact,
+        monitors_create,
+        monitors_list,
+        monitor_diffs,
+        webhooks_create,
+        webhooks_list,
+        webhooks_delete,
         screenshot
     ),
     components(schemas(
@@ -90,7 +102,16 @@ const STUB_TIMESTAMP: &str = "2026-12-13T00:00:00Z";
         nyx_iface::ExtractSpec,
         nyx_iface::PageAction,
         ExtractRequest,
-        ExtractResult
+        ExtractResult,
+        nyx_iface::Dataset,
+        nyx_iface::DatasetExportRequest,
+        nyx_iface::DatasetExportFormat,
+        nyx_iface::ReprocessRequest,
+        nyx_iface::Monitor,
+        nyx_iface::CreateMonitorRequest,
+        nyx_iface::DiffEvent,
+        nyx_iface::WebhookRegistration,
+        nyx_iface::CreateWebhookRequest
     )),
     tags((name = "nyx", description = "Nyx operations (projections of nyx-iface)"))
 )]
@@ -393,6 +414,8 @@ pub struct AppState {
     /// tests / CLI serve on loopback); never ambient, never settable
     /// per-request.
     pub allow_implicit_owner: bool,
+    /// Monitor checking service (serve scheduler drives due checks).
+    pub monitors: Arc<nyx_monitors::MonitorService>,
     /// Base fetch options for sync execution (tests inject loopback
     /// grants here; production serve uses defaults + scoped grants).
     pub fetch_options: FetchOptions,
@@ -441,9 +464,11 @@ pub async fn state_for_with_options(
     store.init_schema().await?;
     let auth = Arc::new(PrincipalService::new(Arc::clone(&store)));
     let jobs = Arc::new(JobService::new(Arc::clone(&store), Arc::clone(&auth)));
+    let monitors = Arc::new(nyx_monitors::MonitorService::new(Arc::clone(&store)));
     Ok(AppState {
         store,
         jobs,
+        monitors,
         auth,
         metrics: Arc::new(Metrics::default()),
         allow_implicit_owner,
@@ -1234,6 +1259,795 @@ async fn openapi_json_auth(
     Ok(Json(value))
 }
 
+// ---------------------------------------------------------------------------
+// Batch 3 platform endpoints: datasets, export/artifact, monitors,
+// webhooks, reprocess (FR-28..33, FR-46; api-spec §3.5).
+// ---------------------------------------------------------------------------
+
+fn rand_hex_id(prefix: &str) -> String {
+    let mut buf = [0u8; 8];
+    rand::fill(&mut buf);
+    let mut out = format!("{prefix}_");
+    for b in buf.iter() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn dataset_iface(rec: &nyx_store::DatasetRecord) -> nyx_iface::Dataset {
+    nyx_iface::Dataset {
+        id: rec.id.clone(),
+        name: rec.name.clone(),
+        item_count: rec.item_count.max(0) as u64,
+        created_at: nyx_auth::rfc3339(rec.created_at),
+        updated_at: nyx_auth::rfc3339(rec.updated_at),
+    }
+}
+
+async fn resolve_dataset(
+    state: &AppState,
+    id_or_name: &str,
+    op: &str,
+) -> ApiResult<nyx_store::DatasetRecord> {
+    if let Some(rec) = state
+        .store
+        .get_dataset_by_name(id_or_name)
+        .await
+        .map_err(|e| err(op, JobError::from(e)))?
+    {
+        return Ok(rec);
+    }
+    if let Some(rec) = state
+        .store
+        .get_dataset_by_id(id_or_name)
+        .await
+        .map_err(|e| err(op, JobError::from(e)))?
+    {
+        return Ok(rec);
+    }
+    Err(not_found(op, "dataset"))
+}
+
+/// `GET /v1/datasets` (scope `dataset`).
+#[utoipa::path(
+    get,
+    path = "/v1/datasets",
+    responses(
+        (status = 200, description = "Dataset list"),
+        (status = 401, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody)
+    )
+)]
+async fn datasets_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    authorize(&state, &headers, scopes::DATASET)
+        .await
+        .map_err(|e| err("dataset.list", e))?;
+    let rows = state
+        .store
+        .list_datasets()
+        .await
+        .map_err(|e| err("dataset.list", JobError::from(e)))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(json!(rows
+        .iter()
+        .map(dataset_iface)
+        .collect::<Vec<_>>())))
+}
+
+/// `GET /v1/datasets/{id}` (scope `dataset`; id or name resolves).
+#[utoipa::path(
+    get,
+    path = "/v1/datasets/{id}",
+    params(("id" = String, Path, description = "Dataset id or name")),
+    responses(
+        (status = 200, description = "Dataset", body = nyx_iface::Dataset),
+        (status = 401, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody),
+        (status = 404, description = "Error", body = ErrorBody)
+    )
+)]
+async fn dataset_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<nyx_iface::Dataset>> {
+    authorize(&state, &headers, scopes::DATASET)
+        .await
+        .map_err(|e| err("dataset.get", e))?;
+    let rec = resolve_dataset(&state, &id, "dataset.get").await?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(dataset_iface(&rec)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ItemsQuery {
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+fn encode_items_cursor(created_at: i64, seq: i64, url_key: &str) -> String {
+    format!("{created_at}:{seq}:{url_key}")
+}
+
+fn decode_items_cursor(s: &str) -> Option<(i64, i64, String)> {
+    let mut parts = s.splitn(3, ':');
+    let created: i64 = parts.next()?.parse().ok()?;
+    let seq: i64 = parts.next()?.parse().ok()?;
+    let url = parts.next()?.to_string();
+    if url.is_empty() {
+        return None;
+    }
+    Some((created, seq, url))
+}
+
+/// `GET /v1/datasets/{id}/items` (scope `dataset`): NDJSON page, one
+/// item per line `{url, snapshot_id, payload?, seq}`; `X-Next-Cursor`
+/// header carries the opaque cursor when more remain.
+#[utoipa::path(
+    get,
+    path = "/v1/datasets/{id}/items",
+    params(
+        ("id" = String, Path, description = "Dataset id or name"),
+        ("cursor" = Option<String>, Query, description = "Opaque cursor (X-Next-Cursor)"),
+        ("limit" = Option<usize>, Query, description = "Page size (default 100, max 500)")
+    ),
+    responses(
+        (status = 200, description = "NDJSON item page", content_type = "application/x-ndjson"),
+        (status = 400, description = "Error", body = ErrorBody),
+        (status = 401, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody),
+        (status = 404, description = "Error", body = ErrorBody)
+    )
+)]
+async fn dataset_items(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<ItemsQuery>,
+) -> ApiResult<axum::response::Response> {
+    authorize(&state, &headers, scopes::DATASET)
+        .await
+        .map_err(|e| err("dataset.items", e))?;
+    let rec = resolve_dataset(&state, &id, "dataset.items").await?;
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let after = match &q.cursor {
+        Some(c) => Some(decode_items_cursor(c).ok_or_else(|| {
+            err(
+                "dataset.items",
+                JobError::InvalidRequest("malformed cursor".into()),
+            )
+        })?),
+        None => None,
+    };
+    let mut rows = state
+        .store
+        .list_dataset_items_page(&rec.name, after, limit + 1)
+        .await
+        .map_err(|e| err("dataset.items", JobError::from(e)))?;
+    let next_cursor = if rows.len() > limit {
+        rows.truncate(limit);
+        rows.last()
+            .map(|r| encode_items_cursor(r.created_at, r.seq, &r.url_key))
+    } else {
+        None
+    };
+    let mut body = String::new();
+    for item in &rows {
+        let payload_value: Value = item
+            .payload
+            .as_deref()
+            .and_then(|p| serde_json::from_str(p).ok())
+            .unwrap_or(Value::Null);
+        body.push_str(
+            &json!({
+                "url": item.url_key,
+                "snapshot_id": item.snapshot_id,
+                "payload": payload_value,
+                "seq": item.seq,
+            })
+            .to_string(),
+        );
+        body.push('\n');
+    }
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    let mut response = axum::response::Response::new(axum::body::Body::from(body));
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/x-ndjson"),
+    );
+    if let Some(cursor) = next_cursor {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&cursor) {
+            response.headers_mut().insert("x-next-cursor", value);
+        }
+    }
+    Ok(response)
+}
+
+async fn submit_job_scoped(
+    state: &AppState,
+    headers: &HeaderMap,
+    op_name: &str,
+    op: &str,
+    spec: Value,
+    scope: &str,
+) -> Result<JobStatus, JobError> {
+    let principal = authorize(state, headers, scope).await?;
+    let dataset = spec
+        .get("dataset")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let idem = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let status = state
+        .jobs
+        .submit(
+            op,
+            spec,
+            idem.as_deref(),
+            &principal,
+            dataset.as_deref(),
+            now_unix(),
+        )
+        .await
+        .map_err(jobs_err)?;
+    state.metrics.submitted.fetch_add(1, Ordering::Relaxed);
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    let _ = op_name;
+    Ok(status)
+}
+
+/// `POST /v1/datasets/{id}/export` (scope `dataset:export`; job submit
+/// additionally requires the `job` base scope, enforced by JobService).
+#[utoipa::path(
+    post,
+    path = "/v1/datasets/{id}/export",
+    params(("id" = String, Path, description = "Dataset id or name")),
+    request_body = nyx_iface::DatasetExportRequest,
+    responses(
+        (status = 202, description = "Export accepted", body = CrawlStarted),
+        (status = 400, description = "Error", body = ErrorBody),
+        (status = 401, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody),
+        (status = 404, description = "Error", body = ErrorBody),
+        (status = 429, description = "Error", body = ErrorBody)
+    )
+)]
+async fn dataset_export_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<nyx_iface::DatasetExportRequest>,
+) -> ApiResult<(StatusCode, Json<CrawlStarted>)> {
+    let rec = resolve_dataset(&state, &id, "dataset.export").await?;
+    let format = match req.format {
+        nyx_iface::DatasetExportFormat::Jsonl => "jsonl",
+        nyx_iface::DatasetExportFormat::Csv => "csv",
+        nyx_iface::DatasetExportFormat::Parquet => "parquet",
+    };
+    let spec = json!({"dataset": rec.name, "format": format});
+    let job = submit_job_scoped(
+        &state,
+        &headers,
+        "dataset.export",
+        "dataset.export",
+        spec,
+        scopes::DATASET_EXPORT,
+    )
+    .await
+    .map_err(|e| err("dataset.export", e))?;
+    Ok((StatusCode::ACCEPTED, Json(CrawlStarted { job })))
+}
+
+/// `POST /v1/datasets/{id}/reprocess` (scope `dataset:reprocess`).
+#[utoipa::path(
+    post,
+    path = "/v1/datasets/{id}/reprocess",
+    params(("id" = String, Path, description = "Dataset id or name")),
+    request_body = nyx_iface::ReprocessRequest,
+    responses(
+        (status = 202, description = "Reprocess accepted", body = CrawlStarted),
+        (status = 401, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody),
+        (status = 404, description = "Error", body = ErrorBody),
+        (status = 429, description = "Error", body = ErrorBody)
+    )
+)]
+async fn dataset_reprocess_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<nyx_iface::ReprocessRequest>,
+) -> ApiResult<(StatusCode, Json<CrawlStarted>)> {
+    let rec = resolve_dataset(&state, &id, "dataset.reprocess").await?;
+    let mut spec = json!({
+        "dataset": rec.name,
+        "strategy": req.strategy,
+    });
+    if let Some(schema) = &req.schema {
+        spec["schema"] = schema.clone();
+    }
+    if let Some(recipe_id) = &req.recipe_id {
+        spec["recipe_id"] = json!(recipe_id);
+    }
+    if let Some(pipeline_version) = &req.pipeline_version {
+        spec["pipeline_version"] = json!(pipeline_version);
+    }
+    let job = submit_job_scoped(
+        &state,
+        &headers,
+        "dataset.reprocess",
+        "dataset.reprocess",
+        spec,
+        scopes::DATASET_REPROCESS,
+    )
+    .await
+    .map_err(|e| err("dataset.reprocess", e))?;
+    Ok((StatusCode::ACCEPTED, Json(CrawlStarted { job })))
+}
+
+/// `GET /v1/jobs/{id}/artifact` (scope `dataset:export`): download the
+/// artefact of a **completed export job** (route added Batch 3,
+/// documented in api-spec §3.5). Non-export jobs → 404; export jobs not
+/// yet completed → 409 `conflict`.
+#[utoipa::path(
+    get,
+    path = "/v1/jobs/{id}/artifact",
+    params(("id" = String, Path, description = "Export job identifier")),
+    responses(
+        (status = 200, description = "Export artefact bytes", content_type = "application/octet-stream"),
+        (status = 401, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody),
+        (status = 404, description = "Error", body = ErrorBody),
+        (status = 409, description = "Error", body = ErrorBody)
+    )
+)]
+async fn job_artifact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<axum::response::Response> {
+    authorize(&state, &headers, scopes::DATASET_EXPORT)
+        .await
+        .map_err(|e| err("job.artifact", e))?;
+    let rec = state
+        .store
+        .get_job(&id)
+        .await
+        .map_err(|e| err("job.artifact", JobError::from(e)))?
+        .ok_or_else(|| not_found("job.artifact", "job"))?;
+    if rec.op != "dataset.export" {
+        return Err(not_found("job.artifact", "export artefact"));
+    }
+    if rec.state != "completed" {
+        let mut detail = nyx_iface::ErrorDetail::new(
+            "conflict",
+            &format!("job {id} is {}, not completed", rec.state),
+            409,
+        );
+        detail.op = Some("job.artifact".to_string());
+        return Err(ApiErrorResponse(Box::new((
+            StatusCode::CONFLICT,
+            Json(ErrorBody::new(detail)),
+        ))));
+    }
+    let events = state
+        .store
+        .list_job_events(&id, 0, 100)
+        .await
+        .map_err(|e| err("job.artifact", JobError::from(e)))?;
+    let export_event = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "export")
+        .ok_or_else(|| not_found("job.artifact", "export artefact"))?;
+    let payload: Value = serde_json::from_str(&export_event.payload).unwrap_or(Value::Null);
+    let snapshot_id = payload["artifact_snapshot_id"]
+        .as_str()
+        .ok_or_else(|| not_found("job.artifact", "export artefact"))?
+        .to_string();
+    let format = payload["format"].as_str().unwrap_or("jsonl").to_string();
+    let bytes = state
+        .store
+        .get_snapshot_body(&snapshot_id)
+        .await
+        .map_err(|e| err("job.artifact", JobError::from(e)))?
+        .ok_or_else(|| not_found("job.artifact", "export artefact"))?;
+    let content_type = state
+        .store
+        .get_snapshot(&snapshot_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.content_type)
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    let mut response = axum::response::Response::new(axum::body::Body::from(bytes));
+    let headers_mut = response.headers_mut();
+    headers_mut.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_str(&content_type)
+            .unwrap_or_else(|_| axum::http::HeaderValue::from_static("application/octet-stream")),
+    );
+    let disposition = format!("attachment; filename=\"nyx-export-{id}.{format}\"");
+    if let Ok(value) = axum::http::HeaderValue::from_str(&disposition) {
+        headers_mut.insert(axum::http::header::CONTENT_DISPOSITION, value);
+    }
+    Ok(response)
+}
+
+fn monitor_iface(rec: &nyx_store::MonitorRecord) -> nyx_iface::Monitor {
+    nyx_iface::Monitor {
+        id: rec.id.clone(),
+        targets: rec.targets.clone(),
+        threshold: rec.threshold,
+        webhook_id: rec.webhook_id.clone(),
+        enabled: rec.enabled,
+        created_at: nyx_auth::rfc3339(rec.created_at),
+    }
+}
+
+fn diff_iface(rec: &nyx_store::DiffRecord) -> nyx_iface::DiffEvent {
+    nyx_iface::DiffEvent {
+        id: rec.id.clone(),
+        monitor_id: rec.monitor_id.clone(),
+        url: rec.url.clone(),
+        snapshot_before: rec.snapshot_before.clone(),
+        snapshot_after: rec.snapshot_after.clone(),
+        simhash_distance: rec.simhash_distance,
+        created_at: nyx_auth::rfc3339(rec.created_at),
+    }
+}
+
+/// `POST /v1/monitors` (scope `monitor`).
+#[utoipa::path(
+    post,
+    path = "/v1/monitors",
+    request_body = nyx_iface::CreateMonitorRequest,
+    responses(
+        (status = 201, description = "Monitor created", body = nyx_iface::Monitor),
+        (status = 400, description = "Error", body = ErrorBody),
+        (status = 401, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody)
+    )
+)]
+async fn monitors_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<nyx_iface::CreateMonitorRequest>,
+) -> ApiResult<(StatusCode, Json<nyx_iface::Monitor>)> {
+    let principal = authorize(&state, &headers, scopes::MONITOR)
+        .await
+        .map_err(|e| err("monitor.create", e))?;
+    if req.targets.is_empty() {
+        return Err(err(
+            "monitor.create",
+            JobError::InvalidRequest("monitor requires at least one target".into()),
+        ));
+    }
+    if let Some(wh) = &req.webhook_id {
+        let exists = state
+            .store
+            .list_webhooks()
+            .await
+            .map_err(|e| err("monitor.create", JobError::from(e)))?
+            .iter()
+            .any(|w| &w.id == wh);
+        if !exists {
+            return Err(err(
+                "monitor.create",
+                JobError::InvalidRequest(format!("webhook {wh} not found")),
+            ));
+        }
+    }
+    let rec = nyx_store::MonitorRecord {
+        id: rand_hex_id("mon"),
+        targets: req.targets.clone(),
+        threshold: req.threshold,
+        webhook_id: req.webhook_id.clone(),
+        enabled: true,
+        created_at: now_unix(),
+        check_interval_secs: 3600,
+        last_checked_at: None,
+        last_error: None,
+    };
+    state
+        .store
+        .create_monitor(&rec)
+        .await
+        .map_err(|e| err("monitor.create", JobError::from(e)))?;
+    state
+        .auth
+        .audit(
+            &principal.id,
+            "monitor.create",
+            &rec.id,
+            "allow",
+            "{}",
+            now_unix(),
+        )
+        .await
+        .map_err(|e| err("monitor.create", JobError::from(e)))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok((StatusCode::CREATED, Json(monitor_iface(&rec))))
+}
+
+/// `GET /v1/monitors` (scope `monitor`).
+#[utoipa::path(
+    get,
+    path = "/v1/monitors",
+    responses(
+        (status = 200, description = "Monitor list"),
+        (status = 401, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody)
+    )
+)]
+async fn monitors_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    authorize(&state, &headers, scopes::MONITOR)
+        .await
+        .map_err(|e| err("monitor.list", e))?;
+    let rows = state
+        .store
+        .list_monitors()
+        .await
+        .map_err(|e| err("monitor.list", JobError::from(e)))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(json!(rows
+        .iter()
+        .map(monitor_iface)
+        .collect::<Vec<_>>())))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct DiffsQuery {
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+/// `GET /v1/monitors/{id}/diffs` (scope `monitor`; keyset cursor).
+#[utoipa::path(
+    get,
+    path = "/v1/monitors/{id}/diffs",
+    params(
+        ("id" = String, Path, description = "Monitor identifier"),
+        ("cursor" = Option<String>, Query, description = "Opaque cursor"),
+        ("limit" = Option<usize>, Query, description = "Page size (default 50, max 200)")
+    ),
+    responses(
+        (status = 200, description = "Diff page {data, next_cursor}"),
+        (status = 400, description = "Error", body = ErrorBody),
+        (status = 401, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody),
+        (status = 404, description = "Error", body = ErrorBody)
+    )
+)]
+async fn monitor_diffs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<DiffsQuery>,
+) -> ApiResult<Json<Value>> {
+    authorize(&state, &headers, scopes::MONITOR)
+        .await
+        .map_err(|e| err("monitor.diffs", e))?;
+    if state
+        .store
+        .get_monitor(&id)
+        .await
+        .map_err(|e| err("monitor.diffs", JobError::from(e)))?
+        .is_none()
+    {
+        return Err(not_found("monitor.diffs", "monitor"));
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let after = match &q.cursor {
+        Some(c) => {
+            let (at, did) = c.split_once(':').ok_or_else(|| {
+                err(
+                    "monitor.diffs",
+                    JobError::InvalidRequest("malformed cursor".into()),
+                )
+            })?;
+            let at: i64 = at.parse().map_err(|_| {
+                err(
+                    "monitor.diffs",
+                    JobError::InvalidRequest("malformed cursor".into()),
+                )
+            })?;
+            Some((at, did.to_string()))
+        }
+        None => None,
+    };
+    let mut rows = state
+        .store
+        .list_diffs_page(&id, after, limit + 1)
+        .await
+        .map_err(|e| err("monitor.diffs", JobError::from(e)))?;
+    let next_cursor = if rows.len() > limit {
+        rows.truncate(limit);
+        rows.last().map(|r| format!("{}:{}", r.created_at, r.id))
+    } else {
+        None
+    };
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(json!({
+        "data": rows.iter().map(diff_iface).collect::<Vec<_>>(),
+        "next_cursor": next_cursor,
+    })))
+}
+
+fn webhook_iface(rec: &nyx_store::WebhookRecord) -> nyx_iface::WebhookRegistration {
+    nyx_iface::WebhookRegistration {
+        id: rec.id.clone(),
+        url: rec.url.clone(),
+        events: rec.events.clone(),
+        created_at: nyx_auth::rfc3339(rec.created_at),
+        enabled: rec.enabled,
+    }
+}
+
+/// `POST /v1/webhooks` (scope `webhook:register`; HTTPS-only, secret
+/// ≥16 chars, never returned).
+#[utoipa::path(
+    post,
+    path = "/v1/webhooks",
+    request_body = nyx_iface::CreateWebhookRequest,
+    responses(
+        (status = 201, description = "Webhook registered", body = nyx_iface::WebhookRegistration),
+        (status = 400, description = "Error", body = ErrorBody),
+        (status = 401, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody)
+    )
+)]
+async fn webhooks_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<nyx_iface::CreateWebhookRequest>,
+) -> ApiResult<(StatusCode, Json<nyx_iface::WebhookRegistration>)> {
+    let principal = authorize(&state, &headers, scopes::WEBHOOK_REGISTER)
+        .await
+        .map_err(|e| err("webhook.register", e))?;
+    if req.secret.chars().count() < 16 {
+        return Err(err(
+            "webhook.register",
+            JobError::InvalidRequest("webhook secret must be at least 16 characters".into()),
+        ));
+    }
+    let allow_private = require_scope(&principal, scopes::NET_PRIVATE).is_ok();
+    nyx_jobs::webhooks::validate_webhook_target(&req.url, allow_private)
+        .await
+        .map_err(|e| err("webhook.register", JobError::InvalidRequest(e)))?;
+    let fingerprint = {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(req.secret.as_bytes());
+        let mut out = String::with_capacity(64);
+        for b in digest.iter() {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out
+    };
+    let rec = nyx_store::WebhookRecord {
+        id: rand_hex_id("wh"),
+        url: req.url.clone(),
+        events: req.events.clone(),
+        secret_hash: fingerprint,
+        secret: req.secret.clone(),
+        allow_private,
+        enabled: true,
+        created_at: now_unix(),
+    };
+    state
+        .store
+        .create_webhook(&rec)
+        .await
+        .map_err(|e| err("webhook.register", JobError::from(e)))?;
+    state
+        .auth
+        .audit(
+            &principal.id,
+            "webhook.register",
+            &rec.id,
+            "allow",
+            &json!({"events": rec.events}).to_string(),
+            now_unix(),
+        )
+        .await
+        .map_err(|e| err("webhook.register", JobError::from(e)))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok((StatusCode::CREATED, Json(webhook_iface(&rec))))
+}
+
+/// `GET /v1/webhooks` (scope `webhook:register`; enabled only, no secrets).
+#[utoipa::path(
+    get,
+    path = "/v1/webhooks",
+    responses(
+        (status = 200, description = "Webhook list"),
+        (status = 401, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody)
+    )
+)]
+async fn webhooks_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    authorize(&state, &headers, scopes::WEBHOOK_REGISTER)
+        .await
+        .map_err(|e| err("webhook.list", e))?;
+    let rows = state
+        .store
+        .list_webhooks()
+        .await
+        .map_err(|e| err("webhook.list", JobError::from(e)))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(json!(rows
+        .iter()
+        .filter(|r| r.enabled)
+        .map(webhook_iface)
+        .collect::<Vec<_>>())))
+}
+
+/// `DELETE /v1/webhooks/{id}` (scope `webhook:register`; revoke:
+/// hard-delete or disable when delivery history exists).
+#[utoipa::path(
+    delete,
+    path = "/v1/webhooks/{id}",
+    params(("id" = String, Path, description = "Webhook identifier")),
+    responses(
+        (status = 200, description = "Webhook revoked"),
+        (status = 401, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody),
+        (status = 404, description = "Error", body = ErrorBody)
+    )
+)]
+async fn webhooks_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    let principal = authorize(&state, &headers, scopes::WEBHOOK_REGISTER)
+        .await
+        .map_err(|e| err("webhook.revoke", e))?;
+    let exists = state
+        .store
+        .list_webhooks()
+        .await
+        .map_err(|e| err("webhook.revoke", JobError::from(e)))?
+        .iter()
+        .any(|w| w.id == id);
+    if !exists {
+        return Err(not_found("webhook.revoke", "webhook"));
+    }
+    state
+        .store
+        .delete_webhook(&id)
+        .await
+        .map_err(|e| err("webhook.revoke", JobError::from(e)))?;
+    state
+        .auth
+        .audit(
+            &principal.id,
+            "webhook.revoke",
+            &id,
+            "allow",
+            "{}",
+            now_unix(),
+        )
+        .await
+        .map_err(|e| err("webhook.revoke", JobError::from(e)))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(json!({"id": id, "revoked": true})))
+}
+
 /// Build the production router over explicit [`AppState`].
 pub fn router_with_state(state: AppState) -> Router {
     Router::new()
@@ -1248,6 +2062,21 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/v1/jobs/{id}", get(job_status_get))
         .route("/v1/jobs/{id}/events", get(job_events_stream))
         .route("/v1/jobs/{id}/cancel", post(job_cancel))
+        .route("/v1/datasets", get(datasets_list))
+        .route("/v1/datasets/{id}", get(dataset_get))
+        .route("/v1/datasets/{id}/items", get(dataset_items))
+        .route("/v1/datasets/{id}/export", post(dataset_export_submit))
+        .route(
+            "/v1/datasets/{id}/reprocess",
+            post(dataset_reprocess_submit),
+        )
+        .route("/v1/jobs/{id}/artifact", get(job_artifact))
+        .route("/v1/monitors", post(monitors_create))
+        .route("/v1/monitors", get(monitors_list))
+        .route("/v1/monitors/{id}/diffs", get(monitor_diffs))
+        .route("/v1/webhooks", post(webhooks_create))
+        .route("/v1/webhooks", get(webhooks_list))
+        .route("/v1/webhooks/{id}", delete(webhooks_delete))
         .route("/metrics", get(metrics_handler))
         .route("/openapi.json", get(openapi_json_auth))
         .with_state(state)
@@ -1278,6 +2107,8 @@ pub async fn serve_with_db(addr: &str, db_path: &StdPath) -> std::io::Result<()>
     let mut handles = Vec::new();
     {
         let jobs = Arc::clone(&state.jobs);
+        let monitors = Arc::clone(&state.monitors);
+        let store = Arc::clone(&state.store);
         let cfg = Arc::clone(&cfg);
         let shutdown = Arc::clone(&shutdown);
         let metrics = Arc::clone(&state.metrics);
@@ -1289,7 +2120,15 @@ pub async fn serve_with_db(addr: &str, db_path: &StdPath) -> std::io::Result<()>
                 {
                     break;
                 }
-                let _ = jobs.tick("serve-scheduler", &cfg, now_unix()).await;
+                let tick_now = now_unix();
+                let _ = jobs.tick("serve-scheduler", &cfg, tick_now).await;
+                // Batch 3: due monitor checks inline in the scheduler
+                // tick (due-gated by each monitor's interval) +
+                // dead-letter retention sweep once a minute.
+                let _ = monitors.check_all_due(tick_now).await;
+                if tick_now % 60 == 0 {
+                    let _ = nyx_jobs::webhooks::cleanup_old_deliveries(&store, tick_now).await;
+                }
                 tokio::select! {
                     _ = shutdown.notified() => break,
                     _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}

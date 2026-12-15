@@ -3039,6 +3039,44 @@ impl SqliteStore {
             .collect())
     }
 
+    /// Keyset page of diffs for one monitor, newest first;
+    /// `after` is the last row's `(created_at, id)` cursor key.
+    pub async fn list_diffs_page(
+        &self,
+        monitor_id: &str,
+        after: Option<(i64, String)>,
+        limit: usize,
+    ) -> Result<Vec<DiffRecord>, StoreError> {
+        let (a_created, a_id) = match &after {
+            Some((c, id)) => (Some(*c), Some(id.clone())),
+            None => (None, None),
+        };
+        let rows = sqlx::query(
+            "SELECT * FROM diffs \
+             WHERE monitor_id = ?1 \
+               AND (?2 IS NULL OR (created_at, id) < (?2, ?3)) \
+             ORDER BY created_at DESC, id DESC LIMIT ?4",
+        )
+        .bind(monitor_id)
+        .bind(a_created)
+        .bind(a_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| DiffRecord {
+                id: r.get("id"),
+                monitor_id: r.get("monitor_id"),
+                url: r.get("url"),
+                snapshot_before: r.get("snapshot_before"),
+                snapshot_after: r.get("snapshot_after"),
+                simhash_distance: r.get::<i64, _>("simhash_distance") as u32,
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
     /// Insert a webhook registration row (`secret_hash` is the stored
     /// verifier — never plaintext; Batch 3 reconciles delivery signing).
     pub async fn create_webhook(&self, rec: &WebhookRecord) -> Result<(), StoreError> {
@@ -3077,7 +3115,10 @@ impl SqliteStore {
         Ok(rows.iter().map(webhook_row).collect())
     }
 
-    /// Delete a webhook registration. `Ok(false)` when absent.
+    /// Revoke a webhook: hard-delete the row when no delivery history
+    /// exists; otherwise disable it (`enabled = 0`) so retained
+    /// deliveries keep resolving their FK (Batch 3 retention rule).
+    /// `Ok(false)` when the webhook is absent.
     pub async fn delete_webhook(&self, id: &str) -> Result<bool, StoreError> {
         let _guard = self.write_lock.lock().await;
         let pool = self.pool.clone();
@@ -3087,10 +3128,22 @@ impl SqliteStore {
                 let pool = pool.clone();
                 let id = id.clone();
                 async move {
-                    let res = sqlx::query("DELETE FROM webhooks WHERE id = ?1")
-                        .bind(&id)
-                        .execute(&pool)
-                        .await?;
+                    let count: i64 =
+                        sqlx::query_scalar("SELECT COUNT(*) FROM deliveries WHERE webhook_id = ?1")
+                            .bind(&id)
+                            .fetch_one(&pool)
+                            .await?;
+                    let res = if count > 0 {
+                        sqlx::query("UPDATE webhooks SET enabled = 0 WHERE id = ?1")
+                            .bind(&id)
+                            .execute(&pool)
+                            .await?
+                    } else {
+                        sqlx::query("DELETE FROM webhooks WHERE id = ?1")
+                            .bind(&id)
+                            .execute(&pool)
+                            .await?
+                    };
                     Ok::<u64, sqlx::Error>(res.rows_affected())
                 }
             })
@@ -3142,6 +3195,19 @@ impl SqliteStore {
              FROM datasets d WHERE d.name = ?1",
         )
         .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| dataset_row(&r)))
+    }
+
+    /// Fetch a dataset entity by id (with live item count).
+    pub async fn get_dataset_by_id(&self, id: &str) -> Result<Option<DatasetRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT d.id, d.name, d.created_at, d.updated_at, \
+                    (SELECT COUNT(*) FROM dataset_items i WHERE i.dataset = d.name) AS item_count \
+             FROM datasets d WHERE d.id = ?1",
+        )
+        .bind(id)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|r| dataset_row(&r)))
@@ -3730,6 +3796,13 @@ pub trait StateStore: Send + Sync {
     async fn list_monitors(&self) -> Result<Vec<MonitorRecord>, StoreError>;
     /// Append a diff event.
     async fn append_diff(&self, rec: &DiffRecord) -> Result<(), StoreError>;
+    /// Keyset page of a monitor's diffs.
+    async fn list_diffs_page(
+        &self,
+        monitor_id: &str,
+        after: Option<(i64, String)>,
+        limit: usize,
+    ) -> Result<Vec<DiffRecord>, StoreError>;
     /// List a monitor's diffs.
     async fn list_diffs(
         &self,
@@ -3745,6 +3818,7 @@ pub trait StateStore: Send + Sync {
     /// Create-if-absent dataset entity; returns its id.
     async fn create_dataset(&self, id: &str, name: &str, now: i64) -> Result<String, StoreError>;
     /// Fetch a dataset entity by name.
+    async fn get_dataset_by_id(&self, id: &str) -> Result<Option<DatasetRecord>, StoreError>;
     async fn get_dataset_by_name(&self, name: &str) -> Result<Option<DatasetRecord>, StoreError>;
     /// List dataset entities.
     async fn list_datasets(&self) -> Result<Vec<DatasetRecord>, StoreError>;
@@ -4021,6 +4095,14 @@ impl StateStore for SqliteStore {
     async fn append_diff(&self, rec: &DiffRecord) -> Result<(), StoreError> {
         SqliteStore::append_diff(self, rec).await
     }
+    async fn list_diffs_page(
+        &self,
+        monitor_id: &str,
+        after: Option<(i64, String)>,
+        limit: usize,
+    ) -> Result<Vec<DiffRecord>, StoreError> {
+        SqliteStore::list_diffs_page(self, monitor_id, after, limit).await
+    }
     async fn list_diffs(
         &self,
         monitor_id: &str,
@@ -4039,6 +4121,9 @@ impl StateStore for SqliteStore {
     }
     async fn create_dataset(&self, id: &str, name: &str, now: i64) -> Result<String, StoreError> {
         SqliteStore::create_dataset(self, id, name, now).await
+    }
+    async fn get_dataset_by_id(&self, id: &str) -> Result<Option<DatasetRecord>, StoreError> {
+        SqliteStore::get_dataset_by_id(self, id).await
     }
     async fn get_dataset_by_name(&self, name: &str) -> Result<Option<DatasetRecord>, StoreError> {
         SqliteStore::get_dataset_by_name(self, name).await

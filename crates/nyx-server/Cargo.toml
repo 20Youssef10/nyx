@@ -15,6 +15,9 @@ nyx-jobs = { path = "../nyx-jobs" }
 nyx-auth = { path = "../nyx-auth" }
 nyx-fetch = { path = "../nyx-fetch" }
 nyx-extract = { path = "../nyx-extract" }
+nyx-monitors = { path = "../nyx-monitors" }
+rand.workspace = true
+sha2.workspace = true
 axum.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
