@@ -874,21 +874,36 @@ impl SqliteStore {
                 .fetch_all(&pool)
                 .await?;
                 if !sched_cols.iter().any(|c| c == "cron_expr") {
+                    // Transactional rebuild on ONE pooled connection:
+                    // DDL is transactional in SQLite, so a busy-retry
+                    // re-runs from a clean state (no half-renamed
+                    // schedules_v4 residue), and DROP+RENAME cannot race
+                    // a stale schema cache on another connection.
+                    let mut tx = pool.begin().await?;
+                    sqlx::query("DROP TABLE IF EXISTS schedules_v4")
+                        .execute(&mut *tx)
+                        .await?;
                     sqlx::query(
-                        "CREATE TABLE schedules_v4 (                             id TEXT PRIMARY KEY, op TEXT NOT NULL,                              spec TEXT NOT NULL DEFAULT '{}',                              cron_expr TEXT, every_seconds INTEGER,                              dataset TEXT, next_due INTEGER NOT NULL,                              enabled INTEGER NOT NULL DEFAULT 1,                              created_at INTEGER NOT NULL DEFAULT 0)",
+                        "CREATE TABLE schedules_v4 (                             id TEXT PRIMARY KEY, op TEXT NOT NULL, \
+                             spec TEXT NOT NULL DEFAULT '{}', \
+                             cron_expr TEXT, every_seconds INTEGER, \
+                             dataset TEXT, next_due INTEGER NOT NULL, \
+                             enabled INTEGER NOT NULL DEFAULT 1, \
+                             created_at INTEGER NOT NULL DEFAULT 0)",
                     )
-                    .execute(&pool)
+                    .execute(&mut *tx)
                     .await?;
                     sqlx::query(
                         "INSERT INTO schedules_v4(id, op, spec, every_seconds, next_due, enabled) \
                          SELECT id, op, spec, every_seconds, next_due, enabled FROM schedules",
                     )
-                    .execute(&pool)
+                    .execute(&mut *tx)
                     .await?;
-                    sqlx::query("DROP TABLE schedules").execute(&pool).await?;
+                    sqlx::query("DROP TABLE schedules").execute(&mut *tx).await?;
                     sqlx::query("ALTER TABLE schedules_v4 RENAME TO schedules")
-                        .execute(&pool)
+                        .execute(&mut *tx)
                         .await?;
+                    tx.commit().await?;
                 }
                 // jobs: submitted_by / dataset attribution (nullable;
                 // pre-v4 rows carry NULL, read back as None).

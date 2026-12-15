@@ -141,14 +141,7 @@ async fn submit_crawl_executes_and_writes_dataset() {
         "depth": 1,
     });
     let status = jobs
-        .submit(
-            "crawl",
-            spec,
-            Some("key-exec-1"),
-            &agent,
-            Some("docs"),
-            T0,
-        )
+        .submit("crawl", spec, Some("key-exec-1"), &agent, Some("docs"), T0)
         .await
         .unwrap();
     assert_eq!(status.state, nyx_iface::JobState::Queued);
