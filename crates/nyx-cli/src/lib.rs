@@ -2311,13 +2311,18 @@ mod tests {
     async fn job_ls_get_cancel_logs_on_completed_crawl() {
         let db = temp_db_path("jobs");
         let base = serve_fixture_many();
-        let mut cfg = CrawlConfig::default();
-        cfg.max_pages = 10;
-        cfg.max_depth = 1;
-        cfg.workers = 1;
-        cfg.politeness_delay_secs = 0;
-        cfg.dataset = Some("b8ds".to_string());
-        cfg.fetch.private_grants = loopback_grants();
+        let cfg = CrawlConfig {
+            max_pages: 10,
+            max_depth: 1,
+            workers: 1,
+            politeness_delay_secs: 0,
+            dataset: Some("b8ds".to_string()),
+            fetch: FetchOptions {
+                private_grants: loopback_grants(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let stats = crawl_seeds(&db, "job_b8", &[format!("{base}/page")], &cfg)
             .await
             .unwrap();
@@ -2332,7 +2337,7 @@ mod tests {
             logs.iter().any(|e| e.kind == "page"),
             "logs contain page events: {logs:?}"
         );
-        assert!(matches!(job_get(&db, "job_missing").await, Err(_)));
+        assert!(job_get(&db, "job_missing").await.is_err());
 
         // Cancel a queued job → canceled state readable afterwards.
         let store = open_platform_store(&db).await.unwrap();
@@ -2372,8 +2377,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fired.len(), 1, "fired: {fired:?}");
-        let mut cfg = WorkerConfig::default();
-        cfg.politeness_delay_secs = 0;
+        let cfg = WorkerConfig {
+            politeness_delay_secs: 0,
+            ..Default::default()
+        };
         let executed = jobs
             .run_worker_once("test-tick", &cfg, rec.next_due + 1)
             .await

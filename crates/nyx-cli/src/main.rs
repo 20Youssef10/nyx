@@ -1155,7 +1155,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             for j in &rows {
                                 println!(
                                     "{}\t{}\t{}\tpages={}\t{}",
-                                    j.id, j.op, j.state, j.stats.pages, j.created_at
+                                    j.id,
+                                    j.op,
+                                    format!("{:?}", j.state).to_lowercase(),
+                                    j.stats.pages,
+                                    j.created_at
                                 );
                             }
                             if rows.is_empty() {
@@ -1177,7 +1181,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 serde_json::to_string_pretty(&status).unwrap_or_default()
                             );
                         } else {
-                            println!("{} {} {}", status.id, status.op, status.state);
+                            println!(
+                                "{} {} {}",
+                                status.id,
+                                status.op,
+                                format!("{:?}", status.state).to_lowercase()
+                            );
                             println!(
                                 "pages={} queued={} errors={}",
                                 status.stats.pages, status.stats.queued, status.stats.errors
@@ -1203,7 +1212,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 serde_json::to_string_pretty(&status).unwrap_or_default()
                             );
                         } else {
-                            println!("job {} state {}", status.id, status.state);
+                            println!(
+                                "job {} state {}",
+                                status.id,
+                                format!("{:?}", status.state).to_lowercase()
+                            );
                         }
                         Ok(())
                     }
