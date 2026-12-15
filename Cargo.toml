@@ -46,6 +46,8 @@ tokio-stream = "0.1"
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 argon2 = { version = "0.6", features = ["getrandom"] }
+# Pinned exact per Batch 0 probe: 0.14.3 needs rust 1.95 > workspace 1.94 floor.
+object_store = { version = "=0.14.2", default-features = false, features = ["aws"] }
 rand = "0.10"
 croner = "5.0.2"
 futures-core = "0.3"

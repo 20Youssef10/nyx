@@ -27,6 +27,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub mod blob;
+
+pub use blob::{AnyBlobStore, BlobStore, LocalBlobStore, S3BlobStore, S3Config};
+
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -77,6 +81,8 @@ pub enum StoreError {
     Io(std::io::Error),
     /// Snapshot id is not `sha256:<64 hex chars>`.
     InvalidSnapshotId(String),
+    /// Blob backend failure (S3/local io at the blob layer).
+    Blob(String),
 }
 
 impl std::fmt::Display for StoreError {
@@ -89,6 +95,7 @@ impl std::fmt::Display for StoreError {
             StoreError::InvalidSnapshotId(id) => {
                 write!(f, "invalid snapshot id (want sha256:<64 hex>): {id}")
             }
+            StoreError::Blob(m) => write!(f, "blob store error: {m}"),
         }
     }
 }
@@ -542,7 +549,7 @@ pub struct SqliteStore {
     pool: SqlitePool,
     write_lock: Arc<tokio::sync::Mutex<()>>,
     max_retries: u32,
-    blobs_dir: PathBuf,
+    blobs: LocalBlobStore,
 }
 
 /// Backwards-compatible alias: Phase 1 callers/tests use `Store`;
@@ -924,7 +931,7 @@ impl SqliteStore {
             pool,
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
             max_retries,
-            blobs_dir,
+            blobs: LocalBlobStore::new(blobs_dir),
         })
     }
 
@@ -1142,44 +1149,12 @@ impl SqliteStore {
     /// [`Store::complete_page`] inside the page-completion transaction,
     /// so a crash between blob and commit leaves an orphan blob (GC
     /// fodder) but never a dangling row (data-model §4 ordering).
-    pub async fn put_blob(&self, bytes: &[u8], now: i64) -> Result<String, StoreError> {
-        let digest = Sha256::digest(bytes);
-        let mut hex = String::with_capacity(64);
-        for byte in digest {
-            hex.push_str(&format!("{byte:02x}"));
-        }
-        let snapshot_id = format!("sha256:{hex}");
-        let relpath = Self::blob_relpath(&snapshot_id)?;
-        let _guard = self.write_lock.lock().await;
-        let abs = self.blobs_dir.join(&relpath);
-        if let Some(parent) = abs.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(StoreError::Io)?;
-        }
-        if !abs.exists() {
-            use tokio::io::AsyncWriteExt;
-            let tmp = abs.with_extension(format!("tmp-{}-{now}", std::process::id()));
-            let mut file = tokio::fs::File::create(&tmp)
-                .await
-                .map_err(StoreError::Io)?;
-            file.write_all(bytes).await.map_err(StoreError::Io)?;
-            // No per-blob fsync (R3d, Batch 1.5): rename-only publish.
-            // Process-crash safety is unchanged (temp+rename is atomic
-            // and the DB transaction commits only after the rename);
-            // the power-loss window widens — after an OS crash a
-            // committed snapshot row may reference a lost/partial blob.
-            // `health()` sweeps and counts exactly that at startup.
-            drop(file);
-            if abs.exists() {
-                let _ = tokio::fs::remove_file(&tmp).await;
-            } else {
-                tokio::fs::rename(&tmp, &abs)
-                    .await
-                    .map_err(StoreError::Io)?;
-            }
-        }
-        Ok(snapshot_id)
+    pub async fn put_blob(&self, bytes: &[u8], _now: i64) -> Result<String, StoreError> {
+        // Blob bytes land via the blob backend first (rename-only
+        // publish); the snapshots row is inserted separately (see
+        // `complete_page`), so a crash leaves an orphan blob, never a
+        // dangling row.
+        self.blobs.put(None, bytes).await
     }
 
     /// Store `bytes` as a content-addressed snapshot (blob file + row)
@@ -1237,13 +1212,7 @@ impl SqliteStore {
         &self,
         snapshot_id: &str,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        let relpath = Self::blob_relpath(snapshot_id)?;
-        let abs = self.blobs_dir.join(relpath);
-        match tokio::fs::read(&abs).await {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(StoreError::Io(e)),
-        }
+        self.blobs.get(snapshot_id).await
     }
 
     /// Enqueue canonical URLs for a job at `depth` (seeds = 0).
@@ -3681,10 +3650,10 @@ impl SqliteStore {
                 .await?;
         let mut missing_blobs = 0u64;
         for relpath in &rows {
-            if !tokio::fs::try_exists(self.blobs_dir.join(relpath))
-                .await
-                .unwrap_or(false)
-            {
+            // relpath is `ab/cd/<hex>`; the snapshot id is `sha256:<hex>`.
+            let hex = relpath.rsplit('/').next().unwrap_or_default();
+            let snapshot_id = format!("sha256:{hex}");
+            if !self.blobs.exists(&snapshot_id).await.unwrap_or(false) {
                 missing_blobs += 1;
             }
         }
