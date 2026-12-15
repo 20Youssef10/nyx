@@ -691,13 +691,14 @@ pub struct ArtifactRef {
 
 /// Principal identity kind (security-and-compliance §10: the three kinds
 /// never merge — there is no implicit escalation between them).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PrincipalKind {
     /// Interactive local owner (CLI / loopback).
     Owner,
     /// Provisioned agent principal (`nyx mcp --agent <name>`).
+    #[default]
     Agent,
     /// Server API-key principal.
     Server,
