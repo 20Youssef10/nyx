@@ -2672,8 +2672,11 @@ mod tests {
                 err.to_string().contains("blocked by render policy"),
                 "ungranted localhost navigation should be refused by policy, got {err:?}"
             );
-            let mut rt_local = ChromiumCdpRuntime::launch_with_policy(
-                exe.as_deref(),
+            // Via the launch closure so NYX_CHROMIUM_NO_SANDBOX applies
+            // in the container (direct launch_with_policy is sandbox-on
+            // and dies at the zygote here — observed in spike run
+            // 49429631763).
+            let mut rt_local = launch(
                 vec![
                     rgrant("http", "localhost", Some(good_port), "s3 hostname leg"),
                     rgrant(
