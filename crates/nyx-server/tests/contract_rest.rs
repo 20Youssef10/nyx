@@ -55,7 +55,7 @@ fn no_secret_or_api_key_in_any_component_schema() {
             };
             for field in fields {
                 assert!(
-                    !props.contains_key(field),
+                    !props.contains_key(*field),
                     "schema {name} must never expose '{field}'"
                 );
             }
