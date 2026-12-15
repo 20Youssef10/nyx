@@ -9,6 +9,16 @@ publish.workspace = true
 description = "Nyx principals, API keys, scopes, budgets, audit log (Phase 2)"
 
 [dependencies]
+argon2.workspace = true
+rand.workspace = true
+sha2.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+nyx-store = { path = "../nyx-store" }
+nyx-iface = { path = "../nyx-iface" }
+
+[dev-dependencies]
+tokio.workspace = true
 
 [lints]
 workspace = true
