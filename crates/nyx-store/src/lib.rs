@@ -28,8 +28,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod blob;
+pub mod pg;
 
 pub use blob::{AnyBlobStore, BlobStore, LocalBlobStore, S3BlobStore, S3Config};
+pub use pg::PgStore;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -114,9 +116,18 @@ impl From<sqlx::Error> for StoreError {
 fn is_busy(e: &sqlx::Error) -> bool {
     match e {
         sqlx::Error::Database(db) => {
-            let code_busy = db.code().map(|c| c == "5").unwrap_or(false);
+            // SQLite 5 (SQLITE_BUSY); Postgres 40001 (serialization
+            // failure), 40P01 (deadlock), 55P03 (lock not available).
+            let code_busy = db
+                .code()
+                .map(|c| c == "5" || c == "40001" || c == "40P01" || c == "55P03")
+                .unwrap_or(false);
             let msg = db.message().to_lowercase();
-            code_busy || msg.contains("database is locked") || msg.contains("busy")
+            code_busy
+                || msg.contains("database is locked")
+                || msg.contains("busy")
+                || msg.contains("deadlock")
+                || msg.contains("serialization")
         }
         _ => false,
     }
@@ -4530,5 +4541,858 @@ impl BlobStore for SqliteStore {
 
     async fn exists(&self, snapshot_id: &str) -> Result<bool, StoreError> {
         self.blobs.exists(snapshot_id).await
+    }
+}
+
+/// Either state backend, delegating per call (Batch 5). Pairing rule:
+/// the blob bytes for rows in this store must live in the blob backend
+/// constructed alongside it (`connect_backend`); for SQLite the paired
+/// handle is the store's internal local blob store, for Postgres the
+/// `AnyBlobStore` handed to `PgStore::connect`.
+#[derive(Clone)]
+pub enum AnyStore {
+    /// SQLite backend.
+    Sqlite(SqliteStore),
+    /// Postgres backend.
+    Postgres(PgStore),
+}
+
+impl AnyStore {
+    /// Backend kind label (`"sqlite"` / `"postgres"`) for `doctor`.
+    pub fn backend_kind(&self) -> &'static str {
+        match self {
+            AnyStore::Sqlite(_) => "sqlite",
+            AnyStore::Postgres(_) => "postgres",
+        }
+    }
+
+    /// Connectivity check for `doctor` (SQLite integrity / PG `SELECT 1`).
+    pub async fn ping(&self) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                let integrity = s.integrity_check().await?;
+                if integrity == "ok" {
+                    Ok(())
+                } else {
+                    Err(StoreError::Blob(format!("integrity_check: {integrity}")))
+                }
+            }
+            AnyStore::Postgres(p) => p.ping().await,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl StateStore for AnyStore {
+    async fn init_schema(&self) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::init_schema(s).await,
+            AnyStore::Postgres(p) => StateStore::init_schema(p).await,
+        }
+    }
+    async fn enqueue_job(
+        &self,
+        job_id: &str,
+        op: &str,
+        spec: &str,
+        idempotency_key: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                StateStore::enqueue_job(s, job_id, op, spec, idempotency_key, now).await
+            }
+            AnyStore::Postgres(p) => {
+                StateStore::enqueue_job(p, job_id, op, spec, idempotency_key, now).await
+            }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_job_for_principal(
+        &self,
+        job_id: &str,
+        op: &str,
+        spec: &str,
+        idempotency_key: Option<&str>,
+        submitted_by: Option<&str>,
+        dataset: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                StateStore::enqueue_job_for_principal(
+                    s,
+                    job_id,
+                    op,
+                    spec,
+                    idempotency_key,
+                    submitted_by,
+                    dataset,
+                    now,
+                )
+                .await
+            }
+            AnyStore::Postgres(p) => {
+                StateStore::enqueue_job_for_principal(
+                    p,
+                    job_id,
+                    op,
+                    spec,
+                    idempotency_key,
+                    submitted_by,
+                    dataset,
+                    now,
+                )
+                .await
+            }
+        }
+    }
+    async fn get_job(&self, job_id: &str) -> Result<Option<JobRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::get_job(s, job_id).await,
+            AnyStore::Postgres(p) => StateStore::get_job(p, job_id).await,
+        }
+    }
+    async fn list_jobs(
+        &self,
+        limit: usize,
+        state: Option<&str>,
+    ) -> Result<Vec<JobRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::list_jobs(s, limit, state).await,
+            AnyStore::Postgres(p) => StateStore::list_jobs(p, limit, state).await,
+        }
+    }
+    async fn cancel_job(&self, job_id: &str, now: i64) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::cancel_job(s, job_id, now).await,
+            AnyStore::Postgres(p) => StateStore::cancel_job(p, job_id, now).await,
+        }
+    }
+    async fn claim_next_job(
+        &self,
+        owner: &str,
+        lease_ttl_secs: i64,
+        now: i64,
+    ) -> Result<Option<JobClaim>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::claim_next_job(s, owner, lease_ttl_secs, now).await,
+            AnyStore::Postgres(p) => {
+                StateStore::claim_next_job(p, owner, lease_ttl_secs, now).await
+            }
+        }
+    }
+    async fn complete_job(
+        &self,
+        claim: &JobClaim,
+        owner: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::complete_job(s, claim, owner, now).await,
+            AnyStore::Postgres(p) => StateStore::complete_job(p, claim, owner, now).await,
+        }
+    }
+    async fn fail_job(&self, claim: &JobClaim, owner: &str, now: i64) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::fail_job(s, claim, owner, now).await,
+            AnyStore::Postgres(p) => StateStore::fail_job(p, claim, owner, now).await,
+        }
+    }
+    async fn list_jobs_keyset(
+        &self,
+        limit: usize,
+        state: Option<&str>,
+        op: Option<&str>,
+        after: Option<(i64, String)>,
+    ) -> Result<Vec<JobRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::list_jobs_keyset(s, limit, state, op, after).await,
+            AnyStore::Postgres(p) => StateStore::list_jobs_keyset(p, limit, state, op, after).await,
+        }
+    }
+    async fn list_job_events(
+        &self,
+        job_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<JobEventRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::list_job_events(s, job_id, after_seq, limit).await,
+            AnyStore::Postgres(p) => StateStore::list_job_events(p, job_id, after_seq, limit).await,
+        }
+    }
+    async fn record_event(
+        &self,
+        job_id: &str,
+        kind: &str,
+        payload: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::record_event(s, job_id, kind, payload, now).await,
+            AnyStore::Postgres(p) => StateStore::record_event(p, job_id, kind, payload, now).await,
+        }
+    }
+    async fn create_schedule(
+        &self,
+        id: &str,
+        op: &str,
+        spec: &str,
+        every_seconds: i64,
+        next_due: i64,
+    ) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                StateStore::create_schedule(s, id, op, spec, every_seconds, next_due).await
+            }
+            AnyStore::Postgres(p) => {
+                StateStore::create_schedule(p, id, op, spec, every_seconds, next_due).await
+            }
+        }
+    }
+    async fn acquire_scheduler_lease(
+        &self,
+        owner: &str,
+        lease_ttl_secs: i64,
+        now: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                StateStore::acquire_scheduler_lease(s, owner, lease_ttl_secs, now).await
+            }
+            AnyStore::Postgres(p) => {
+                StateStore::acquire_scheduler_lease(p, owner, lease_ttl_secs, now).await
+            }
+        }
+    }
+    async fn fire_due_schedules(
+        &self,
+        owner: &str,
+        fencing_token: i64,
+        max_per_schedule: usize,
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                StateStore::fire_due_schedules(s, owner, fencing_token, max_per_schedule, now).await
+            }
+            AnyStore::Postgres(p) => {
+                StateStore::fire_due_schedules(p, owner, fencing_token, max_per_schedule, now).await
+            }
+        }
+    }
+    async fn create_schedule_full(&self, rec: &ScheduleRecord) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::create_schedule_full(s, rec).await,
+            AnyStore::Postgres(p) => StateStore::create_schedule_full(p, rec).await,
+        }
+    }
+    async fn get_schedule(&self, id: &str) -> Result<Option<ScheduleRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::get_schedule(s, id).await,
+            AnyStore::Postgres(p) => StateStore::get_schedule(p, id).await,
+        }
+    }
+    async fn list_schedules(&self) -> Result<Vec<ScheduleRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::list_schedules(s).await,
+            AnyStore::Postgres(p) => StateStore::list_schedules(p).await,
+        }
+    }
+    async fn list_due_schedules(&self, now: i64) -> Result<Vec<ScheduleRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::list_due_schedules(s, now).await,
+            AnyStore::Postgres(p) => StateStore::list_due_schedules(p, now).await,
+        }
+    }
+    async fn update_schedule_next_due(&self, id: &str, next_due: i64) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::update_schedule_next_due(s, id, next_due).await,
+            AnyStore::Postgres(p) => StateStore::update_schedule_next_due(p, id, next_due).await,
+        }
+    }
+    async fn delete_schedule(&self, id: &str) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::delete_schedule(s, id).await,
+            AnyStore::Postgres(p) => StateStore::delete_schedule(p, id).await,
+        }
+    }
+    async fn create_monitor(&self, rec: &MonitorRecord) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::create_monitor(s, rec).await,
+            AnyStore::Postgres(p) => StateStore::create_monitor(p, rec).await,
+        }
+    }
+    async fn list_monitors(&self) -> Result<Vec<MonitorRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::list_monitors(s).await,
+            AnyStore::Postgres(p) => StateStore::list_monitors(p).await,
+        }
+    }
+    async fn append_diff(&self, rec: &DiffRecord) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::append_diff(s, rec).await,
+            AnyStore::Postgres(p) => StateStore::append_diff(p, rec).await,
+        }
+    }
+    async fn list_diffs_page(
+        &self,
+        monitor_id: &str,
+        after: Option<(i64, String)>,
+        limit: usize,
+    ) -> Result<Vec<DiffRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::list_diffs_page(s, monitor_id, after, limit).await,
+            AnyStore::Postgres(p) => StateStore::list_diffs_page(p, monitor_id, after, limit).await,
+        }
+    }
+    async fn list_diffs(
+        &self,
+        monitor_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DiffRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::list_diffs(s, monitor_id, limit).await,
+            AnyStore::Postgres(p) => StateStore::list_diffs(p, monitor_id, limit).await,
+        }
+    }
+    async fn create_webhook(&self, rec: &WebhookRecord) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::create_webhook(s, rec).await,
+            AnyStore::Postgres(p) => StateStore::create_webhook(p, rec).await,
+        }
+    }
+    async fn list_webhooks(&self) -> Result<Vec<WebhookRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::list_webhooks(s).await,
+            AnyStore::Postgres(p) => StateStore::list_webhooks(p).await,
+        }
+    }
+    async fn delete_webhook(&self, id: &str) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::delete_webhook(s, id).await,
+            AnyStore::Postgres(p) => StateStore::delete_webhook(p, id).await,
+        }
+    }
+    async fn create_dataset(&self, id: &str, name: &str, now: i64) -> Result<String, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::create_dataset(s, id, name, now).await,
+            AnyStore::Postgres(p) => StateStore::create_dataset(p, id, name, now).await,
+        }
+    }
+    async fn get_dataset_by_id(&self, id: &str) -> Result<Option<DatasetRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::get_dataset_by_id(s, id).await,
+            AnyStore::Postgres(p) => StateStore::get_dataset_by_id(p, id).await,
+        }
+    }
+    async fn get_dataset_by_name(&self, name: &str) -> Result<Option<DatasetRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::get_dataset_by_name(s, name).await,
+            AnyStore::Postgres(p) => StateStore::get_dataset_by_name(p, name).await,
+        }
+    }
+    async fn list_datasets(&self) -> Result<Vec<DatasetRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::list_datasets(s).await,
+            AnyStore::Postgres(p) => StateStore::list_datasets(p).await,
+        }
+    }
+    async fn create_dataset_version(
+        &self,
+        rec: &DatasetVersionRecord,
+    ) -> Result<DatasetVersionRecord, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::create_dataset_version(s, rec).await,
+            AnyStore::Postgres(p) => StateStore::create_dataset_version(p, rec).await,
+        }
+    }
+    async fn append_dataset_item_with_payload(
+        &self,
+        job_id: &str,
+        dataset: &str,
+        url_key: &str,
+        snapshot_id: &str,
+        payload: Option<&str>,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                StateStore::append_dataset_item_with_payload(
+                    s,
+                    job_id,
+                    dataset,
+                    url_key,
+                    snapshot_id,
+                    payload,
+                    now,
+                )
+                .await
+            }
+            AnyStore::Postgres(p) => {
+                StateStore::append_dataset_item_with_payload(
+                    p,
+                    job_id,
+                    dataset,
+                    url_key,
+                    snapshot_id,
+                    payload,
+                    now,
+                )
+                .await
+            }
+        }
+    }
+    async fn dataset_item_count(&self, dataset: &str) -> Result<i64, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::dataset_item_count(s, dataset).await,
+            AnyStore::Postgres(p) => StateStore::dataset_item_count(p, dataset).await,
+        }
+    }
+    async fn list_dataset_items_page(
+        &self,
+        dataset: &str,
+        after: Option<(i64, i64, String)>,
+        limit: usize,
+    ) -> Result<Vec<DatasetItemRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                StateStore::list_dataset_items_page(s, dataset, after, limit).await
+            }
+            AnyStore::Postgres(p) => {
+                StateStore::list_dataset_items_page(p, dataset, after, limit).await
+            }
+        }
+    }
+    async fn get_monitor(&self, id: &str) -> Result<Option<MonitorRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::get_monitor(s, id).await,
+            AnyStore::Postgres(p) => StateStore::get_monitor(p, id).await,
+        }
+    }
+    async fn update_monitor_checked(
+        &self,
+        id: &str,
+        checked_at: i64,
+        last_error: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                StateStore::update_monitor_checked(s, id, checked_at, last_error).await
+            }
+            AnyStore::Postgres(p) => {
+                StateStore::update_monitor_checked(p, id, checked_at, last_error).await
+            }
+        }
+    }
+    async fn latest_page_by_url(&self, url: &str) -> Result<Option<PageBaseline>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::latest_page_by_url(s, url).await,
+            AnyStore::Postgres(p) => StateStore::latest_page_by_url(p, url).await,
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_page_baseline(
+        &self,
+        job_id: &str,
+        url: &str,
+        final_url: &str,
+        status: i64,
+        snapshot_id: &str,
+        simhash: u64,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                StateStore::upsert_page_baseline(
+                    s,
+                    job_id,
+                    url,
+                    final_url,
+                    status,
+                    snapshot_id,
+                    simhash,
+                    now,
+                )
+                .await
+            }
+            AnyStore::Postgres(p) => {
+                StateStore::upsert_page_baseline(
+                    p,
+                    job_id,
+                    url,
+                    final_url,
+                    status,
+                    snapshot_id,
+                    simhash,
+                    now,
+                )
+                .await
+            }
+        }
+    }
+    async fn create_delivery(&self, rec: &DeliveryRecord) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::create_delivery(s, rec).await,
+            AnyStore::Postgres(p) => StateStore::create_delivery(p, rec).await,
+        }
+    }
+    async fn update_delivery(
+        &self,
+        id: &str,
+        attempts: i64,
+        last_status: i64,
+        delivered_at: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                StateStore::update_delivery(s, id, attempts, last_status, delivered_at).await
+            }
+            AnyStore::Postgres(p) => {
+                StateStore::update_delivery(p, id, attempts, last_status, delivered_at).await
+            }
+        }
+    }
+    async fn list_deliveries(
+        &self,
+        webhook_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DeliveryRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::list_deliveries(s, webhook_id, limit).await,
+            AnyStore::Postgres(p) => StateStore::list_deliveries(p, webhook_id, limit).await,
+        }
+    }
+    async fn delete_old_deliveries(&self, before: i64) -> Result<u64, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::delete_old_deliveries(s, before).await,
+            AnyStore::Postgres(p) => StateStore::delete_old_deliveries(p, before).await,
+        }
+    }
+    async fn create_recipe(&self, rec: &RecipeRecord) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::create_recipe(s, rec).await,
+            AnyStore::Postgres(p) => StateStore::create_recipe(p, rec).await,
+        }
+    }
+    async fn get_recipe(&self, id: &str) -> Result<Option<RecipeRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::get_recipe(s, id).await,
+            AnyStore::Postgres(p) => StateStore::get_recipe(p, id).await,
+        }
+    }
+    async fn page_url_by_snapshot(&self, snapshot_id: &str) -> Result<Option<String>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::page_url_by_snapshot(s, snapshot_id).await,
+            AnyStore::Postgres(p) => StateStore::page_url_by_snapshot(p, snapshot_id).await,
+        }
+    }
+    async fn list_recent_snapshots(&self, limit: usize) -> Result<Vec<SnapshotRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::list_recent_snapshots(s, limit).await,
+            AnyStore::Postgres(p) => StateStore::list_recent_snapshots(p, limit).await,
+        }
+    }
+    async fn get_snapshot(&self, snapshot_id: &str) -> Result<Option<SnapshotRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::get_snapshot(s, snapshot_id).await,
+            AnyStore::Postgres(p) => StateStore::get_snapshot(p, snapshot_id).await,
+        }
+    }
+    async fn list_dataset_versions(
+        &self,
+        dataset_id: &str,
+    ) -> Result<Vec<DatasetVersionRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::list_dataset_versions(s, dataset_id).await,
+            AnyStore::Postgres(p) => StateStore::list_dataset_versions(p, dataset_id).await,
+        }
+    }
+    async fn put_blob(&self, bytes: &[u8], now: i64) -> Result<String, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::put_blob(s, bytes, now).await,
+            AnyStore::Postgres(p) => StateStore::put_blob(p, bytes, now).await,
+        }
+    }
+    async fn put_snapshot(
+        &self,
+        bytes: &[u8],
+        content_type: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::put_snapshot(s, bytes, content_type, now).await,
+            AnyStore::Postgres(p) => StateStore::put_snapshot(p, bytes, content_type, now).await,
+        }
+    }
+    async fn get_snapshot_body(&self, snapshot_id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::get_snapshot_body(s, snapshot_id).await,
+            AnyStore::Postgres(p) => StateStore::get_snapshot_body(p, snapshot_id).await,
+        }
+    }
+    async fn enqueue_frontier(
+        &self,
+        job_id: &str,
+        urls: &[String],
+        depth: i64,
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::enqueue_frontier(s, job_id, urls, depth, now).await,
+            AnyStore::Postgres(p) => {
+                StateStore::enqueue_frontier(p, job_id, urls, depth, now).await
+            }
+        }
+    }
+    async fn claim_frontier(
+        &self,
+        job_id: &str,
+        owner: &str,
+        lease_ttl_secs: i64,
+        now: i64,
+    ) -> Result<Option<FrontierClaim>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                StateStore::claim_frontier(s, job_id, owner, lease_ttl_secs, now).await
+            }
+            AnyStore::Postgres(p) => {
+                StateStore::claim_frontier(p, job_id, owner, lease_ttl_secs, now).await
+            }
+        }
+    }
+    async fn claim_frontier_batch(
+        &self,
+        job_id: &str,
+        owner: &str,
+        n: usize,
+        lease_ttl_secs: i64,
+        now: i64,
+    ) -> Result<Vec<FrontierClaim>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                StateStore::claim_frontier_batch(s, job_id, owner, n, lease_ttl_secs, now).await
+            }
+            AnyStore::Postgres(p) => {
+                StateStore::claim_frontier_batch(p, job_id, owner, n, lease_ttl_secs, now).await
+            }
+        }
+    }
+    async fn release_frontier(
+        &self,
+        claim: &FrontierClaim,
+        owner: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::release_frontier(s, claim, owner, now).await,
+            AnyStore::Postgres(p) => StateStore::release_frontier(p, claim, owner, now).await,
+        }
+    }
+    async fn complete_frontier(
+        &self,
+        claim: &FrontierClaim,
+        owner: &str,
+        outcome: &FrontierOutcome,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                StateStore::complete_frontier(s, claim, owner, outcome, now).await
+            }
+            AnyStore::Postgres(p) => {
+                StateStore::complete_frontier(p, claim, owner, outcome, now).await
+            }
+        }
+    }
+    async fn complete_page(
+        &self,
+        input: &CompletePage<'_>,
+    ) -> Result<CompletePageResult, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::complete_page(s, input).await,
+            AnyStore::Postgres(p) => StateStore::complete_page(p, input).await,
+        }
+    }
+    async fn frontier_counts(&self, job_id: &str) -> Result<FrontierCounts, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::frontier_counts(s, job_id).await,
+            AnyStore::Postgres(p) => StateStore::frontier_counts(p, job_id).await,
+        }
+    }
+    async fn append_dataset_item(
+        &self,
+        job_id: &str,
+        dataset: &str,
+        url_key: &str,
+        snapshot_id: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                StateStore::append_dataset_item(s, job_id, dataset, url_key, snapshot_id, now).await
+            }
+            AnyStore::Postgres(p) => {
+                StateStore::append_dataset_item(p, job_id, dataset, url_key, snapshot_id, now).await
+            }
+        }
+    }
+    async fn record_events_batch(
+        &self,
+        job_id: &str,
+        events: &[(String, String)],
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::record_events_batch(s, job_id, events, now).await,
+            AnyStore::Postgres(p) => StateStore::record_events_batch(p, job_id, events, now).await,
+        }
+    }
+    async fn sorted_page_urls(&self, job_id: &str) -> Result<Vec<String>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::sorted_page_urls(s, job_id).await,
+            AnyStore::Postgres(p) => StateStore::sorted_page_urls(p, job_id).await,
+        }
+    }
+    async fn sorted_dataset_urls(
+        &self,
+        job_id: &str,
+        dataset: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::sorted_dataset_urls(s, job_id, dataset).await,
+            AnyStore::Postgres(p) => StateStore::sorted_dataset_urls(p, job_id, dataset).await,
+        }
+    }
+    async fn page_failure_counts(&self, job_id: &str) -> Result<Vec<(String, i64)>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::page_failure_counts(s, job_id).await,
+            AnyStore::Postgres(p) => StateStore::page_failure_counts(p, job_id).await,
+        }
+    }
+    async fn health(&self) -> Result<StoreHealth, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::health(s).await,
+            AnyStore::Postgres(p) => StateStore::health(p).await,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl AuthStore for AnyStore {
+    async fn create_principal(&self, rec: &PrincipalRecord) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => AuthStore::create_principal(s, rec).await,
+            AnyStore::Postgres(p) => AuthStore::create_principal(p, rec).await,
+        }
+    }
+    async fn get_principal(&self, id: &str) -> Result<Option<PrincipalRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => AuthStore::get_principal(s, id).await,
+            AnyStore::Postgres(p) => AuthStore::get_principal(p, id).await,
+        }
+    }
+    async fn get_principal_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<PrincipalRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => AuthStore::get_principal_by_name(s, name).await,
+            AnyStore::Postgres(p) => AuthStore::get_principal_by_name(p, name).await,
+        }
+    }
+    async fn list_principals(&self) -> Result<Vec<PrincipalRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => AuthStore::list_principals(s).await,
+            AnyStore::Postgres(p) => AuthStore::list_principals(p).await,
+        }
+    }
+    async fn find_principal_by_key_lookup(
+        &self,
+        lookup_hash: &str,
+    ) -> Result<Option<PrincipalRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => AuthStore::find_principal_by_key_lookup(s, lookup_hash).await,
+            AnyStore::Postgres(p) => AuthStore::find_principal_by_key_lookup(p, lookup_hash).await,
+        }
+    }
+    async fn revoke_principal(&self, id: &str, now: i64) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => AuthStore::revoke_principal(s, id, now).await,
+            AnyStore::Postgres(p) => AuthStore::revoke_principal(p, id, now).await,
+        }
+    }
+    async fn append_audit(
+        &self,
+        principal_id: &str,
+        action: &str,
+        target: &str,
+        decision: &str,
+        detail_json: &str,
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                AuthStore::append_audit(s, principal_id, action, target, decision, detail_json, now)
+                    .await
+            }
+            AnyStore::Postgres(p) => {
+                AuthStore::append_audit(p, principal_id, action, target, decision, detail_json, now)
+                    .await
+            }
+        }
+    }
+    async fn list_audit(&self, limit: usize) -> Result<Vec<AuditRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => AuthStore::list_audit(s, limit).await,
+            AnyStore::Postgres(p) => AuthStore::list_audit(p, limit).await,
+        }
+    }
+    async fn increment_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        pages: i64,
+        requests: i64,
+    ) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                AuthStore::increment_usage(s, principal_id, day, pages, requests).await
+            }
+            AnyStore::Postgres(p) => {
+                AuthStore::increment_usage(p, principal_id, day, pages, requests).await
+            }
+        }
+    }
+    async fn get_usage(&self, principal_id: &str, day: &str) -> Result<UsageRecord, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => AuthStore::get_usage(s, principal_id, day).await,
+            AnyStore::Postgres(p) => AuthStore::get_usage(p, principal_id, day).await,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobStore for AnyStore {
+    async fn put(&self, content_type: Option<&str>, bytes: &[u8]) -> Result<String, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => BlobStore::put(s, content_type, bytes).await,
+            AnyStore::Postgres(p) => BlobStore::put(p, content_type, bytes).await,
+        }
+    }
+
+    async fn get(&self, snapshot_id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => BlobStore::get(s, snapshot_id).await,
+            AnyStore::Postgres(p) => BlobStore::get(p, snapshot_id).await,
+        }
+    }
+
+    async fn exists(&self, snapshot_id: &str) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => BlobStore::exists(s, snapshot_id).await,
+            AnyStore::Postgres(p) => BlobStore::exists(p, snapshot_id).await,
+        }
     }
 }
