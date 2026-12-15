@@ -340,7 +340,7 @@ async fn run_mcp_surface(fixture: &str) -> Result<SurfaceResult, String> {
     // T1 scrape + extract title.
     let t0 = Instant::now();
     let start_tokens = h.tokens_bytes;
-    let t1 = (|| async {
+    let t1: Result<(), String> = async {
         let page = h
             .call_ok("scrape", json!({"url": format!("{fixture}/")}))
             .await?;
@@ -372,7 +372,7 @@ async fn run_mcp_surface(fixture: &str) -> Result<SurfaceResult, String> {
             return Err(format!("extract title: {title}"));
         }
         Ok(())
-    })()
+    }
     .await;
     tasks.push(TaskResult {
         name: "T1 scrape+extract",
@@ -384,7 +384,7 @@ async fn run_mcp_surface(fixture: &str) -> Result<SurfaceResult, String> {
     // T2 crawl + dataset count.
     let t0 = Instant::now();
     let start_tokens = h.tokens_bytes;
-    let t2 = (|| async {
+    let t2: Result<(), String> = async {
         let started = h
             .call_ok(
                 "crawl_start",
@@ -407,7 +407,7 @@ async fn run_mcp_surface(fixture: &str) -> Result<SurfaceResult, String> {
             return Err(format!("dataset items = {}, expected 3", items.len()));
         }
         Ok(())
-    })()
+    }
     .await;
     tasks.push(TaskResult {
         name: "T2 crawl+count",
@@ -420,7 +420,7 @@ async fn run_mcp_surface(fixture: &str) -> Result<SurfaceResult, String> {
     // agent-loop pack: MCP has no artifact-download tool).
     let t0 = Instant::now();
     let start_tokens = h.tokens_bytes;
-    let t3 = (|| async {
+    let t3: Result<(), String> = async {
         let exported = h
             .call_ok("dataset_export", json!({"dataset": "exp", "format": "csv"}))
             .await?;
@@ -455,7 +455,7 @@ async fn run_mcp_surface(fixture: &str) -> Result<SurfaceResult, String> {
             return Err(format!("csv lines = {lines}, expected 4 (header+3)"));
         }
         Ok(())
-    })()
+    }
     .await;
     tasks.push(TaskResult {
         name: "T3 export csv rows",
