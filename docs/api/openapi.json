@@ -177,6 +177,353 @@
         }
       }
     },
+    "/v1/datasets": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /v1/datasets` (scope `dataset`).",
+        "operationId": "datasets_list",
+        "responses": {
+          "200": {
+            "description": "Dataset list"
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/datasets/{id}": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /v1/datasets/{id}` (scope `dataset`; id or name resolves).",
+        "operationId": "dataset_get",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Dataset id or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Dataset",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dataset"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/datasets/{id}/export": {
+      "post": {
+        "tags": [],
+        "summary": "`POST /v1/datasets/{id}/export` (scope `dataset:export`; job submit\nadditionally requires the `job` base scope, enforced by JobService).",
+        "operationId": "dataset_export_submit",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Dataset id or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DatasetExportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Export accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrawlStarted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/datasets/{id}/items": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /v1/datasets/{id}/items` (scope `dataset`): NDJSON page, one\nitem per line `{url, snapshot_id, payload?, seq}`; `X-Next-Cursor`\nheader carries the opaque cursor when more remain.",
+        "operationId": "dataset_items",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Dataset id or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque cursor (X-Next-Cursor)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (default 100, max 500)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "NDJSON item page",
+            "content": {
+              "application/x-ndjson": {}
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/datasets/{id}/reprocess": {
+      "post": {
+        "tags": [],
+        "summary": "`POST /v1/datasets/{id}/reprocess` (scope `dataset:reprocess`).",
+        "operationId": "dataset_reprocess_submit",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Dataset id or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReprocessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Reprocess accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrawlStarted"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/extract": {
       "post": {
         "tags": [],
@@ -444,6 +791,72 @@
         }
       }
     },
+    "/v1/jobs/{id}/artifact": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /v1/jobs/{id}/artifact` (scope `dataset:export`): download the\nartefact of a **completed export job** (route added Batch 3,\ndocumented in api-spec §3.5). Non-export jobs → 404; export jobs not\nyet completed → 409 `conflict`.",
+        "operationId": "job_artifact",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Export job identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Export artefact bytes",
+            "content": {
+              "application/octet-stream": {}
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/jobs/{id}/cancel": {
       "post": {
         "tags": [],
@@ -633,6 +1046,177 @@
         }
       }
     },
+    "/v1/monitors": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /v1/monitors` (scope `monitor`).",
+        "operationId": "monitors_list",
+        "responses": {
+          "200": {
+            "description": "Monitor list"
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "summary": "`POST /v1/monitors` (scope `monitor`).",
+        "operationId": "monitors_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateMonitorRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Monitor created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Monitor"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/monitors/{id}/diffs": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /v1/monitors/{id}/diffs` (scope `monitor`; keyset cursor).",
+        "operationId": "monitor_diffs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Monitor identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (default 50, max 200)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Diff page {data, next_cursor}"
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/scrape": {
       "post": {
         "tags": [],
@@ -778,6 +1362,148 @@
           }
         }
       }
+    },
+    "/v1/webhooks": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /v1/webhooks` (scope `webhook:register`; enabled only, no secrets).",
+        "operationId": "webhooks_list",
+        "responses": {
+          "200": {
+            "description": "Webhook list"
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "summary": "`POST /v1/webhooks` (scope `webhook:register`; HTTPS-only, secret\n≥16 chars, never returned).",
+        "operationId": "webhooks_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateWebhookRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Webhook registered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookRegistration"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/webhooks/{id}": {
+      "delete": {
+        "tags": [],
+        "summary": "`DELETE /v1/webhooks/{id}` (scope `webhook:register`; revoke:\nhard-delete or disable when delivery history exists).",
+        "operationId": "webhooks_delete",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Webhook identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Webhook revoked"
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -879,6 +1605,159 @@
           "job": {
             "$ref": "#/components/schemas/JobStatus",
             "description": "The accepted job."
+          }
+        }
+      },
+      "CreateMonitorRequest": {
+        "type": "object",
+        "description": "`monitor.create` request.",
+        "required": [
+          "targets"
+        ],
+        "properties": {
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Watched URLs."
+          },
+          "threshold": {
+            "type": "integer",
+            "format": "int32",
+            "description": "SimHash threshold. Default: 3.",
+            "minimum": 0
+          },
+          "webhook_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Webhook registration notified on change, when configured."
+          }
+        }
+      },
+      "CreateWebhookRequest": {
+        "type": "object",
+        "description": "`webhook.register` request (`webhook:register` scope required).\n`secret` is write-only: used as the HMAC signing key, never echoed.",
+        "required": [
+          "url",
+          "secret"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Subscribed event names."
+          },
+          "secret": {
+            "type": "string",
+            "description": "Shared HMAC secret (write-only; hashed at rest in Batch 1 schema,\ndelivery signing reconciled in Batch 3 — see nyx-store)."
+          },
+          "url": {
+            "type": "string",
+            "description": "HTTPS delivery URL."
+          }
+        }
+      },
+      "Dataset": {
+        "type": "object",
+        "description": "A first-class dataset entity (named append-log, ACL-enforced).",
+        "required": [
+          "id",
+          "name",
+          "item_count",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "Creation timestamp (RFC 3339 UTC)."
+          },
+          "id": {
+            "type": "string",
+            "description": "Dataset identifier."
+          },
+          "item_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of items currently in the dataset.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "Dataset name (unique)."
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "Last-update timestamp (RFC 3339 UTC)."
+          }
+        }
+      },
+      "DatasetExportFormat": {
+        "type": "string",
+        "description": "Dataset export format (api-spec §3.5).",
+        "enum": [
+          "jsonl",
+          "csv",
+          "parquet"
+        ]
+      },
+      "DatasetExportRequest": {
+        "type": "object",
+        "description": "`dataset.export` request.",
+        "properties": {
+          "format": {
+            "$ref": "#/components/schemas/DatasetExportFormat",
+            "description": "Target format."
+          }
+        }
+      },
+      "DiffEvent": {
+        "type": "object",
+        "description": "One detected change (structured diff event, FR-32).",
+        "required": [
+          "id",
+          "monitor_id",
+          "url",
+          "snapshot_before",
+          "snapshot_after",
+          "simhash_distance",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "Detection timestamp (RFC 3339 UTC)."
+          },
+          "id": {
+            "type": "string",
+            "description": "Diff identifier."
+          },
+          "monitor_id": {
+            "type": "string",
+            "description": "Owning monitor."
+          },
+          "simhash_distance": {
+            "type": "integer",
+            "format": "int32",
+            "description": "SimHash hamming distance between the two snapshots.",
+            "minimum": 0
+          },
+          "snapshot_after": {
+            "type": "string",
+            "description": "Snapshot after the change."
+          },
+          "snapshot_before": {
+            "type": "string",
+            "description": "Snapshot before the change."
+          },
+          "url": {
+            "type": "string",
+            "description": "Changed URL."
           }
         }
       },
@@ -1381,6 +2260,49 @@
           }
         }
       },
+      "Monitor": {
+        "type": "object",
+        "description": "A monitor: change watching over targets (FR-32).",
+        "required": [
+          "id",
+          "targets",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "Creation timestamp (RFC 3339 UTC)."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the monitor is enabled."
+          },
+          "id": {
+            "type": "string",
+            "description": "Monitor identifier."
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Watched URLs (or a dataset reference, resolved by the service)."
+          },
+          "threshold": {
+            "type": "integer",
+            "format": "int32",
+            "description": "SimHash distance threshold; a change fires when distance >\nthreshold (default 3).",
+            "minimum": 0
+          },
+          "webhook_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Webhook registration notified on change, when configured."
+          }
+        }
+      },
       "OutputFormat": {
         "type": "string",
         "description": "Output artefacts a scrape can produce.",
@@ -1567,6 +2489,33 @@
           "auto",
           "always"
         ]
+      },
+      "ReprocessRequest": {
+        "type": "object",
+        "description": "`dataset.reprocess` request (FR-46, api-spec §3.5):\n`{schema?, recipe?, pipeline_version?, strategy?}` — offline re-run\nover the dataset's existing snapshots into a new dataset version.",
+        "properties": {
+          "pipeline_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pipeline version to re-run under (defaults to current)."
+          },
+          "recipe_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Recipe identifier to re-apply, when not supplying a schema."
+          },
+          "schema": {
+            "description": "JSON Schema (draft 2020-12) for the new extraction, when changed."
+          },
+          "strategy": {
+            "type": "string",
+            "description": "Extraction strategy. Default: `auto`."
+          }
+        }
       },
       "ScrapeRequest": {
         "type": "object",
@@ -1808,6 +2757,41 @@
             "format": "int64",
             "description": "Estimated tokens in the Markdown, when produced.",
             "minimum": 0
+          }
+        }
+      },
+      "WebhookRegistration": {
+        "type": "object",
+        "description": "A registered HTTPS webhook (api-spec §3.5). The registration secret is\nwrite-only: it is accepted at creation and never returned.",
+        "required": [
+          "id",
+          "url",
+          "events",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "Creation timestamp (RFC 3339 UTC)."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether delivery is enabled (false once dead-lettered/exhausted)."
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Subscribed event names (api-spec §7 catalog)."
+          },
+          "id": {
+            "type": "string",
+            "description": "Webhook identifier."
+          },
+          "url": {
+            "type": "string",
+            "description": "HTTPS delivery URL."
           }
         }
       }

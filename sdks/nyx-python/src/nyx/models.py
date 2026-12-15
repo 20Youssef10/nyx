@@ -15,6 +15,51 @@ class CacheMode(Enum):
 
 
 @dataclass
+class CreateMonitorRequest:
+    targets: list[str]
+    threshold: int | None = None
+    webhook_id: str | None = None
+
+
+@dataclass
+class CreateWebhookRequest:
+    secret: str
+    url: str
+    events: list[str] | None = None
+
+
+@dataclass
+class Dataset:
+    created_at: str
+    id: str
+    item_count: int
+    name: str
+    updated_at: str
+
+
+class DatasetExportFormat(Enum):
+    jsonl = 'jsonl'
+    csv = 'csv'
+    parquet = 'parquet'
+
+
+@dataclass
+class DatasetExportRequest:
+    format: DatasetExportFormat | None = None
+
+
+@dataclass
+class DiffEvent:
+    created_at: str
+    id: str
+    monitor_id: str
+    simhash_distance: int
+    snapshot_after: str
+    snapshot_before: str
+    url: str
+
+
+@dataclass
 class ErrorDetail:
     code: str
     message: str
@@ -135,6 +180,16 @@ class MapResult:
     url: str
 
 
+@dataclass
+class Monitor:
+    created_at: str
+    id: str
+    targets: list[str]
+    enabled: bool | None = None
+    threshold: int | None = None
+    webhook_id: str | None = None
+
+
 class OutputFormat(Enum):
     markdown = 'markdown'
     html = 'html'
@@ -211,6 +266,14 @@ class RenderMode(Enum):
 
 
 @dataclass
+class ReprocessRequest:
+    pipeline_version: str | None = None
+    recipe_id: str | None = None
+    schema: Any | None = None
+    strategy: str | None = None
+
+
+@dataclass
 class ScrapeRequest:
     url: str
     actions: list[PageAction] | None = None
@@ -236,6 +299,15 @@ class Usage:
     retries: int
     token_estimate: int
     render_reason: str | None = None
+
+
+@dataclass
+class WebhookRegistration:
+    created_at: str
+    events: list[str]
+    id: str
+    url: str
+    enabled: bool | None = None
 
 
 @dataclass

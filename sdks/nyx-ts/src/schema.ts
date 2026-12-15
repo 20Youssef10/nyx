@@ -92,6 +92,98 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/datasets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v1/datasets` (scope `dataset`). */
+        get: operations["datasets_list"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/datasets/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v1/datasets/{id}` (scope `dataset`; id or name resolves). */
+        get: operations["dataset_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/datasets/{id}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /v1/datasets/{id}/export` (scope `dataset:export`; job submit
+         *     additionally requires the `job` base scope, enforced by JobService).
+         */
+        post: operations["dataset_export_submit"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/datasets/{id}/items": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /v1/datasets/{id}/items` (scope `dataset`): NDJSON page, one
+         *     item per line `{url, snapshot_id, payload?, seq}`; `X-Next-Cursor`
+         *     header carries the opaque cursor when more remain.
+         */
+        get: operations["dataset_items"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/datasets/{id}/reprocess": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /v1/datasets/{id}/reprocess` (scope `dataset:reprocess`). */
+        post: operations["dataset_reprocess_submit"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/extract": {
         parameters: {
             query?: never;
@@ -160,6 +252,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/jobs/{id}/artifact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /v1/jobs/{id}/artifact` (scope `dataset:export`): download the
+         *     artefact of a **completed export job** (route added Batch 3,
+         *     documented in api-spec §3.5). Non-export jobs → 404; export jobs not
+         *     yet completed → 409 `conflict`.
+         */
+        get: operations["job_artifact"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/jobs/{id}/cancel": {
         parameters: {
             query?: never;
@@ -217,6 +331,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/monitors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v1/monitors` (scope `monitor`). */
+        get: operations["monitors_list"];
+        put?: never;
+        /** `POST /v1/monitors` (scope `monitor`). */
+        post: operations["monitors_create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/monitors/{id}/diffs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v1/monitors/{id}/diffs` (scope `monitor`; keyset cursor). */
+        get: operations["monitor_diffs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/scrape": {
         parameters: {
             query?: never;
@@ -246,6 +395,47 @@ export interface paths {
         /** `POST /v1/scrape/batch` (scope `job`; 202). */
         post: operations["scrape_batch_submit"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/webhooks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /v1/webhooks` (scope `webhook:register`; enabled only, no secrets). */
+        get: operations["webhooks_list"];
+        put?: never;
+        /**
+         * `POST /v1/webhooks` (scope `webhook:register`; HTTPS-only, secret
+         *     ≥16 chars, never returned).
+         */
+        post: operations["webhooks_create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/webhooks/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * `DELETE /v1/webhooks/{id}` (scope `webhook:register`; revoke:
+         *     hard-delete or disable when delivery history exists).
+         */
+        delete: operations["webhooks_delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -298,6 +488,79 @@ export interface components {
         CrawlStarted: {
             /** @description The accepted job. */
             job: components["schemas"]["JobStatus"];
+        };
+        /** @description `monitor.create` request. */
+        CreateMonitorRequest: {
+            /** @description Watched URLs. */
+            targets: string[];
+            /**
+             * Format: int32
+             * @description SimHash threshold. Default: 3.
+             */
+            threshold?: number;
+            /** @description Webhook registration notified on change, when configured. */
+            webhook_id?: string | null;
+        };
+        /**
+         * @description `webhook.register` request (`webhook:register` scope required).
+         *     `secret` is write-only: used as the HMAC signing key, never echoed.
+         */
+        CreateWebhookRequest: {
+            /** @description Subscribed event names. */
+            events?: string[];
+            /**
+             * @description Shared HMAC secret (write-only; hashed at rest in Batch 1 schema,
+             *     delivery signing reconciled in Batch 3 — see nyx-store).
+             */
+            secret: string;
+            /** @description HTTPS delivery URL. */
+            url: string;
+        };
+        /** @description A first-class dataset entity (named append-log, ACL-enforced). */
+        Dataset: {
+            /** @description Creation timestamp (RFC 3339 UTC). */
+            created_at: string;
+            /** @description Dataset identifier. */
+            id: string;
+            /**
+             * Format: int64
+             * @description Number of items currently in the dataset.
+             */
+            item_count: number;
+            /** @description Dataset name (unique). */
+            name: string;
+            /** @description Last-update timestamp (RFC 3339 UTC). */
+            updated_at: string;
+        };
+        /**
+         * @description Dataset export format (api-spec §3.5).
+         * @enum {string}
+         */
+        DatasetExportFormat: "jsonl" | "csv" | "parquet";
+        /** @description `dataset.export` request. */
+        DatasetExportRequest: {
+            /** @description Target format. */
+            format?: components["schemas"]["DatasetExportFormat"];
+        };
+        /** @description One detected change (structured diff event, FR-32). */
+        DiffEvent: {
+            /** @description Detection timestamp (RFC 3339 UTC). */
+            created_at: string;
+            /** @description Diff identifier. */
+            id: string;
+            /** @description Owning monitor. */
+            monitor_id: string;
+            /**
+             * Format: int32
+             * @description SimHash hamming distance between the two snapshots.
+             */
+            simhash_distance: number;
+            /** @description Snapshot after the change. */
+            snapshot_after: string;
+            /** @description Snapshot before the change. */
+            snapshot_before: string;
+            /** @description Changed URL. */
+            url: string;
         };
         /** @description The single error envelope for REST, MCP tool errors, and CLI rendering. */
         ErrorBody: {
@@ -527,6 +790,25 @@ export interface components {
             /** @description Seed URL. */
             url: string;
         };
+        /** @description A monitor: change watching over targets (FR-32). */
+        Monitor: {
+            /** @description Creation timestamp (RFC 3339 UTC). */
+            created_at: string;
+            /** @description Whether the monitor is enabled. */
+            enabled?: boolean;
+            /** @description Monitor identifier. */
+            id: string;
+            /** @description Watched URLs (or a dataset reference, resolved by the service). */
+            targets: string[];
+            /**
+             * Format: int32
+             * @description SimHash distance threshold; a change fires when distance >
+             *     threshold (default 3).
+             */
+            threshold?: number;
+            /** @description Webhook registration notified on change, when configured. */
+            webhook_id?: string | null;
+        };
         /**
          * @description Output artefacts a scrape can produce.
          * @enum {string}
@@ -590,6 +872,21 @@ export interface components {
          * @enum {string}
          */
         RenderMode: "never" | "auto" | "always";
+        /**
+         * @description `dataset.reprocess` request (FR-46, api-spec §3.5):
+         *     `{schema?, recipe?, pipeline_version?, strategy?}` — offline re-run
+         *     over the dataset's existing snapshots into a new dataset version.
+         */
+        ReprocessRequest: {
+            /** @description Pipeline version to re-run under (defaults to current). */
+            pipeline_version?: string | null;
+            /** @description Recipe identifier to re-apply, when not supplying a schema. */
+            recipe_id?: string | null;
+            /** @description JSON Schema (draft 2020-12) for the new extraction, when changed. */
+            schema?: unknown;
+            /** @description Extraction strategy. Default: `auto`. */
+            strategy?: string;
+        };
         /** @description `scrape` request: one URL → requested formats (api-spec §3.2). */
         ScrapeRequest: {
             /** @description Optional pre-extraction actions (render mode only). */
@@ -691,6 +988,22 @@ export interface components {
              * @description Estimated tokens in the Markdown, when produced.
              */
             token_estimate: number;
+        };
+        /**
+         * @description A registered HTTPS webhook (api-spec §3.5). The registration secret is
+         *     write-only: it is accepted at creation and never returned.
+         */
+        WebhookRegistration: {
+            /** @description Creation timestamp (RFC 3339 UTC). */
+            created_at: string;
+            /** @description Whether delivery is enabled (false once dead-lettered/exhausted). */
+            enabled?: boolean;
+            /** @description Subscribed event names (api-spec §7 catalog). */
+            events: string[];
+            /** @description Webhook identifier. */
+            id: string;
+            /** @description HTTPS delivery URL. */
+            url: string;
         };
     };
     responses: never;
@@ -860,6 +1173,291 @@ export interface operations {
             };
             /** @description Error */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    datasets_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dataset list */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    dataset_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dataset id or name */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dataset */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Dataset"];
+                };
+            };
+            /** @description Error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    dataset_export_submit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dataset id or name */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DatasetExportRequest"];
+            };
+        };
+        responses: {
+            /** @description Export accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CrawlStarted"];
+                };
+            };
+            /** @description Error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    dataset_items: {
+        parameters: {
+            query?: {
+                /** @description Opaque cursor (X-Next-Cursor) */
+                cursor?: string;
+                /** @description Page size (default 100, max 500) */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Dataset id or name */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description NDJSON item page */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-ndjson": unknown;
+                };
+            };
+            /** @description Error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    dataset_reprocess_submit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dataset id or name */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReprocessRequest"];
+            };
+        };
+        responses: {
+            /** @description Reprocess accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CrawlStarted"];
+                };
+            };
+            /** @description Error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1084,6 +1682,65 @@ export interface operations {
             };
         };
     };
+    job_artifact: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Export job identifier */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Export artefact bytes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     job_cancel: {
         parameters: {
             query?: never;
@@ -1238,6 +1895,155 @@ export interface operations {
             };
         };
     };
+    monitors_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Monitor list */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    monitors_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateMonitorRequest"];
+            };
+        };
+        responses: {
+            /** @description Monitor created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Monitor"];
+                };
+            };
+            /** @description Error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    monitor_diffs: {
+        parameters: {
+            query?: {
+                /** @description Opaque cursor */
+                cursor?: string;
+                /** @description Page size (default 50, max 200) */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Monitor identifier */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Diff page {data, next_cursor} */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     scrape_sync: {
         parameters: {
             query?: never;
@@ -1358,6 +2164,141 @@ export interface operations {
             };
             /** @description Error */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    webhooks_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Webhook list */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    webhooks_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateWebhookRequest"];
+            };
+        };
+        responses: {
+            /** @description Webhook registered */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookRegistration"];
+                };
+            };
+            /** @description Error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    webhooks_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Webhook identifier */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Webhook revoked */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
