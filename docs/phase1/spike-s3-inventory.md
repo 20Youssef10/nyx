@@ -341,6 +341,25 @@ Capabilities after Batch D: `navigate`, `input`, `screenshot`
 the field's claim bundles both). `screencast`, `intercept`, `pdf`
 stay false.
 
+### Final hardening verification run (49445434849, 15 Dec 2026)
+
+Post-Gate-B-closeout hardening (audit single-write/rotation
+accounting, Allow grant attribution, exact CLI→render grant
+narrowing, overall navigation deadline incl. settle budget,
+budget-error surfacing, CLI synchronous ephemeral cleanup;
+popup/iframe attempt-evidence legs). Result: **red-on-UDP-only
+by design** — control/enforced/direct/redirect segments pass;
+settle 485/472/471 ms; SW leg recorded `SW_LEG_UNPROBED`
+(container start timeout, intermittent across runs — PASS
+recorded in 49432366189/49433042170); popup + iframe legs pass
+with page-flag attempt evidence and proxy Deny-delta asserts;
+hostname-DNS grant/deny pass; actions legs pass
+(`wait_for` 729 ms, PNG verified); profile leg PASS
+(localStorage relaunch survival); counting-UDP hard-fails with
+6 direct packets (unchanged assert). Sandbox-on step exit 101
+(container zygote finding, unchanged). Workflow conclusion:
+failure (the UDP leg alone).
+
 ### UDP containment attempts (final, 15 Dec 2026)
 
 Research (Chromium source, fetched 15 Dec 2026):
