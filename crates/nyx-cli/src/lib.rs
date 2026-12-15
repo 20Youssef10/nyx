@@ -2311,28 +2311,50 @@ mod tests {
     async fn job_ls_get_cancel_logs_on_completed_crawl() {
         let db = temp_db_path("jobs");
         let base = serve_fixture_many();
-        let cfg = CrawlConfig {
-            max_pages: 10,
-            max_depth: 1,
-            workers: 1,
-            politeness_delay_secs: 0,
-            dataset: Some("b8ds".to_string()),
-            fetch: FetchOptions {
-                private_grants: loopback_grants(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let stats = crawl_seeds(&db, "job_b8", &[format!("{base}/page")], &cfg)
+        // Drive a real JobService completion (submit → claim → run):
+        // the synchronous CLI crawl personality leaves its carrier
+        // row queued by design, so completion assertions go through
+        // the job lifecycle like REST/MCP submissions do. Loopback
+        // fetches ride the submitter's net:private grant propagation.
+        let store = open_platform_store(&db).await.unwrap();
+        let (auth, owner) = platform_owner(&store).await.unwrap();
+        let jobs = JobService::new(std::sync::Arc::clone(&store), std::sync::Arc::new(auth));
+        let submitted = jobs
+            .submit(
+                "crawl",
+                serde_json::json!({
+                    "seeds": [format!("{base}/page")],
+                    "max_pages": 10,
+                    "depth": 1,
+                    "dataset": "b8ds",
+                }),
+                None,
+                &owner,
+                Some("b8ds"),
+                1_782_000_000,
+            )
             .await
             .unwrap();
-        assert!(stats.pages_done >= 1, "stats: {stats:?}");
+        let cfg = WorkerConfig {
+            politeness_delay_secs: 0,
+            workers: 1,
+            ..Default::default()
+        };
+        let executed = jobs
+            .run_worker_once("test-worker", &cfg, 1_782_000_001)
+            .await
+            .unwrap()
+            .expect("submitted job executes");
+        assert_eq!(executed.job_id, submitted.id);
 
         let listed = job_ls(&db, 50, None, None).await.unwrap();
-        assert!(listed.iter().any(|j| j.id == "job_b8"), "ls: {listed:?}");
-        let got = job_get(&db, "job_b8").await.unwrap();
+        assert!(
+            listed.iter().any(|j| j.id == submitted.id),
+            "ls: {listed:?}"
+        );
+        let got = job_get(&db, &submitted.id).await.unwrap();
         assert_eq!(format!("{:?}", got.state).to_lowercase(), "completed");
-        let logs = job_logs(&db, "job_b8", 200).await.unwrap();
+        let logs = job_logs(&db, &submitted.id, 200).await.unwrap();
         assert!(
             logs.iter().any(|e| e.kind == "page"),
             "logs contain page events: {logs:?}"

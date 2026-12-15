@@ -14,8 +14,6 @@ use serde::Serialize;
 use serde_json::Value;
 use std::io::IsTerminal as _;
 
-const STUB_NOTE: &str = "note: Phase 0 spike binary — projection only, engine lands in Phase 1";
-
 /// Nyx — The night crawler. Local-first, agent-native web data engine.
 #[derive(Parser)]
 #[command(
@@ -577,67 +575,6 @@ enum ConfigAction {
     Profile,
 }
 
-/// Print an iface request: pure JSON with `--json`, else JSON plus the
-/// Phase 0 stub note on stderr (stdout stays parseable either way).
-/// Build grant-scoped fetch powers from CLI flags (shared by scrape/
-/// map/extract): private fetching and robots bypass require recorded
-/// reason (+ attestation) and are off by default; misuse exits 2.
-fn build_grants(
-    allow_private_host: &[String],
-    allow_private_reason: &Option<String>,
-    override_robots: bool,
-    reason: &Option<String>,
-    robots_attestation: &Option<String>,
-) -> (Vec<PrivateHostGrant>, Option<RobotsOverride>) {
-    let private_grants: Vec<PrivateHostGrant> = if allow_private_host.is_empty() {
-        Vec::new()
-    } else {
-        match allow_private_reason
-            .as_deref()
-            .filter(|r| !r.trim().is_empty())
-        {
-            Some(grant_reason) => vec![PrivateHostGrant {
-                hosts: allow_private_host.to_vec(),
-                reason: grant_reason.to_string(),
-            }],
-            None => {
-                eprintln!("nyx: --allow-private-host requires --allow-private-reason \"...\"");
-                std::process::exit(2);
-            }
-        }
-    };
-    let robots_override: Option<RobotsOverride> = if override_robots {
-        match (
-            reason.as_deref().filter(|r| !r.trim().is_empty()),
-            robots_attestation
-                .as_deref()
-                .filter(|a| !a.trim().is_empty()),
-        ) {
-            (Some(grant_reason), Some(attestation)) => Some(RobotsOverride {
-                reason: grant_reason.to_string(),
-                attestation: attestation.to_string(),
-            }),
-            _ => {
-                eprintln!(
-                    "nyx: --override-robots requires --reason \"...\" and --robots-attestation \"...\""
-                );
-                std::process::exit(2);
-            }
-        }
-    } else {
-        None
-    };
-    (private_grants, robots_override)
-}
-
-fn print_request<T: Serialize>(request: &T, json_only: bool) {
-    let rendered = serde_json::to_string_pretty(request).unwrap_or_else(|_| "{}".into());
-    println!("{rendered}");
-    if !json_only {
-        eprintln!("{STUB_NOTE}");
-    }
-}
-
 fn parse_render(value: &Option<String>) -> RenderMode {
     match value.as_deref() {
         Some("never") => RenderMode::Never,
@@ -1130,10 +1067,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Command::Job { job }) => {
             let db_path = nyx_cli::default_db_path();
-            let job_usage = |msg: &str| -> ! {
-                eprintln!("nyx job: {msg}");
-                std::process::exit(2);
-            };
             match job {
                 JobCommand::Ls {
                     limit,
