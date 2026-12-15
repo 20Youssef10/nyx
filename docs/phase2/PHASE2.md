@@ -884,7 +884,7 @@ from Batch 5 once the trait is stable.
 | **5 — Postgres + S3** | WS4 completion: PG schema/migrations/claims; `object_store` fs+S3 blob backends; CI service containers; compose smoke. Callers off the concrete SQLite type | Backend-parameterised contract suite green on SQLite+PG+MinIO; v3-fixture migration read-back on PG; compose smoke transcript **✅ Done 15 Dec 2026 (live PG+SeaweedFS contract green — see §Batch 5 status)** — see §Batch 5 status below. |
 | **6 — SDKs** | WS6 both clients + launchers + SSE/webhook helpers; `sdks.yml` live-contract job | Live contract suites green vs ephemeral `nyx serve` (py 3.11–3.13, ts build+tests) **✅ Done 15 Dec 2026** — see §Batch 6 status below. |
 | **7 — Studio v0** | WS7 scaffold (Vite+React), four screens, server-mode login/CSRF, embed into `nyx-server`, `ui.yml`. U11 protocol drafted; developer rehearsal | `ui.yml` green (lint/build/serve-smoke); parity drift test; rehearsal < 10 min by a developer (not the scored run) **✅ Done 15 Dec 2026** — see §Batch 7 status below. |
-| **8 — CLI finish** | WS8 remainder (`schedule add` wizard, `auth`, `studio` opener, `plugin ls`, `doctor` extensions); `--profile` wiring (FR-41) | CLI contract suite green incl. exit-code table; embedded-vs-serve parity check green |
+| **8 — CLI finish** | WS8 remainder (`schedule add` wizard, `auth`, `studio` opener, `plugin ls`, `doctor` extensions); `--profile` wiring (FR-41) | CLI contract suite green incl. exit-code table; embedded-vs-serve parity check green **✅ Done 15 Dec 2026** — see §Batch 8 status below. |
 | **9 — Verification & exit** | WS9 scored runs: full agent-loop pack, cross-surface contract test, MCP-vs-CLI experiment, U11 sessions with non-developer(s); security closeout review; NyxBench regression check; exit arbitration recorded in this file's successor run log | Exit-criteria evidence table (below) complete; residual risks recorded honestly (Phase 1 precedent: met-with-residual where the evidence says so) |
 
 ## Exit-criteria mapping
@@ -1575,4 +1575,94 @@ planner text, this section governs.
   failed on the missing dataset entity (fixed above); the CSV
   assertion checks the fixture origin because plain-crawl export
   rows carry url+snapshot (payload is extraction-only by design).
-- [ ] Batch 8 (CLI finish) — **not started**, per brief.
+- [x] Batch 8 (CLI finish) — done 15 Dec 2026; see §Batch 8 status below.
+
+## Batch 8 status (15 Dec 2026)
+
+- [x] Audit first: Batch 3 dataset/monitor/webhook arms verified
+  real (lib + main) and kept; `job get`/`session create` were the
+  Phase 0 print-request stubs; schedule/auth/store/export/plugin/
+  bench/studio/worker/recall were missing. The `--profile`
+  operator-instance flag (sequence-table row) is not itemised in
+  the WS8 scope list or this brief and remains unwired — `config
+  profile` reporting exists as before; recorded here rather than
+  silently dropped.
+- [x] Jobs: `job ls|get|cancel|logs` real over JobService +
+  `list_job_events` (seq/kind/payload), `--json` everywhere,
+  missing job → target error (exit 3).
+- [x] Schedules: `ls|add|rm`; add via flags
+  (`--op/--cron/--dataset/--spec-json|--spec-file`, cron validated
+  via shared `nyx_jobs::cron_next_after`) or a TTY-only wizard
+  (numbered op menu, cron presets/custom, dataset + spec prompts;
+  EOF → usage exit 2; non-TTY without flags → usage). Creator
+  stamped (Batch 7 v6) so scheduled execution derives grants.
+- [x] Datasets/monitors/webhooks: Batch 3 arms verified and kept
+  (items JSONL to stdout, export writes via job+artefact,
+  reprocess inline to terminal; webhook add validates HTTPS +
+  secret length, `--secret-env` preferred, ls never renders
+  secrets, rm revokes). Monitor `check` is **not** in api-spec
+  §5, so no check arm was added.
+- [x] Auth: `auth key create|list|revoke` — create prints the
+  `nyx_<key>` once to stdout with a once-only stderr warning
+  (`--scopes` csv, `--budget-pages/--budget-requests`), list shows
+  principals only (no keys/hashes by construction), revoke by id
+  or name.
+- [x] Store: `gc [--dry-run]` (local backend: blob-shaped files not
+  referenced by snapshots rows → `blobs/.trash/<ts>/`, trash older
+  than 7 days deleted; S3 backend → configuration_required) and
+  `purge --url-set` (store-side transactional delete of
+  pages/dataset_items/frontier per URL, unreferenced snapshot rows
+  deleted, their blobs trashed). New store trait surface:
+  `purge_urls`, `list_snapshot_relpaths` (SQLite+PG+AnyStore).
+- [x] Export: `export --everything <dir>` — manifest.json
+  (created_at, datasets+counts, jobs/audit/snapshot counts,
+  missing blobs), `datasets/<name>.jsonl`, `jobs.jsonl`,
+  `audit.jsonl`, `snapshots/<hex>.bin` blob copies; refuses a
+  non-empty target without `--force`.
+- [x] Plugin: v1 registry in `nyx-cli` (auto/css/xpath/jsonld
+  builtins; `llm:<provider>` slots honestly
+  configuration_required). enable/disable persist
+  `plugin.<id>.enabled` config toggles (config key allowlist
+  extended minimally) and ARE consulted by `extract` strategy
+  selection (explicit disabled strategy → exit 3 with pointer;
+  llm:* → configuration_required exit 3). No fake runtime.
+- [x] Session: `create|run` print §8 `configuration_required`
+  JSON (exit 3, Phase 3 wording); `watch` keeps its v1.1 note the
+  same way. Worker: honest `configuration_required` stub
+  (plan scope-out: cluster personality is Phase 4; use `serve`).
+- [x] Bench: `bench run [args...]` locates `nyx-bench`
+  (`NYX_BENCH` → current-exe sibling → PATH), execs with inherited
+  stdio + exit-code passthrough; absent → configuration_required
+  exit 3. No cli→bench-harness library edge.
+- [x] Studio: `studio [--no-open] [--port]` spawns this binary's
+  `serve` on a free loopback port with the configured DB, waits
+  for `/healthz`, prints the URL, opens the browser via
+  xdg-open/open/start (failure = warning, exit stays 0), waits on
+  the child (terminal Ctrl-C reaches the process group).
+- [x] Recall CLI arm added (`nyx recall <query> [--dataset]`, via
+  the Batch 7 factored `recall_text` with a dataset filter).
+  Exit-code table documented in top-level `--help`
+  (`long_about`): 0/2/3/4/5/6 with target+configuration errors
+  mapped to 3 via the shared `platform_exit`.
+- [x] Tests (`nyx-cli` lib+main suites, temp stores + loopback
+  fixture): job ls/get/cancel/logs on a JobService-completed crawl
+  (page events asserted); schedule add→ls→real tick fires→job
+  completes under creator grant→dataset items→rm; dataset export
+  file rows + reprocess v1 items; monitor add→ls→empty diffs;
+  webhook https-ok/http-rejected/ls/rm; auth
+  create→authenticate→revoke→401; gc dry-run vs real trash +
+  7-day sweep; purge row+blob counts; export-everything manifest/
+  files + non-empty refusal; plugin config round-trip; clap parse
+  shapes for the new arms. Wizard path untested interactively
+  (documented; flags path covered). One test-environment lesson:
+  the synchronous CLI crawl personality leaves its carrier job row
+  `queued` by design (Phase 1), so completion assertions drive
+  JobService submit+execute instead.
+- [x] Evidence: Rust full green
+  [49664616067](https://github.com/20Youssef10/nyx/actions/runs/49664616067)
+  (lint incl. dep-direction, MSRV 1.94, ubuntu tests, gen clean) at
+  the final code head; intermediate fix commits recorded in git
+  log. Push count for the batch: 6 total (one implementation
+  commit + four small fix commits + this docs commit).
+- [ ] Batch 9 (Verification & exit) — **not started**, per brief.
+  No exit declared.
