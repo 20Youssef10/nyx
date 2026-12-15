@@ -2520,17 +2520,62 @@ mod tests {
 
         // Service-worker egress leg: SW (same-origin) fetches the
         // denied host; the fetch must fail at the proxy with zero hits.
+        // (Run 49427176342 lesson: fetching before the SW controls the
+        // page bypasses interception entirely and returns the fixture
+        // HTML — wait for `navigator.serviceWorker.controller` first,
+        // and attribute hits from the fetch point, not page load.)
         {
-            let before = deny_hits_now();
             rt.navigate(&base).await.unwrap();
             let page = rt.page.clone().expect("page");
-            let _ = eval_string(&page, "window.__nyxSw = 'pending'").await;
+            let _ = eval_string(
+                &page,
+                "window.__nyxSw = 'pending'; window.__nyxSwReg = 'pending'",
+            )
+            .await;
             let _ = eval_string(
                 &page,
                 "navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready)
-                 .then(() => fetch('/sw-data')).then((r) => r.text())
+                 .then(() => { window.__nyxSwReg = 'ready'; })
+                 .catch((e) => { window.__nyxSwReg = 'register-error:' + e.message; })",
+            )
+            .await;
+            let reg = poll_until(
+                || async {
+                    let v = eval_string(&page, "window.__nyxSwReg").await;
+                    match v.as_deref() {
+                        Some(t) if t != "pending" => Some(t.to_string()),
+                        _ => None,
+                    }
+                },
+                Duration::from_secs(15),
+            )
+            .await;
+            assert_eq!(
+                reg.as_deref(),
+                Some("ready"),
+                "service worker registration never became ready: {:?}; audit: {:?}",
+                reg,
+                denied_decisions.lock().unwrap()
+            );
+            let controlled = poll_until(
+                || async {
+                    let v =
+                        eval_string(&page, "String(!!navigator.serviceWorker.controller)").await;
+                    (v.as_deref() == Some("true")).then_some(())
+                },
+                Duration::from_secs(10),
+            )
+            .await;
+            assert!(
+                controlled.is_some(),
+                "service worker never controlled the page (clients.claim not applied)"
+            );
+            let before = deny_hits_now();
+            let _ = eval_string(
+                &page,
+                "fetch('/sw-data').then((r) => r.text())
                  .then((t) => { window.__nyxSw = t; })
-                 .catch((e) => { window.__nyxSw = 'register-or-fetch-error:' + e.message; })",
+                 .catch((e) => { window.__nyxSw = 'page-fetch-error:' + e.message; })",
             )
             .await;
             let outcome = poll_until(

@@ -54,6 +54,7 @@ jobs:
             cargo test -p nyx-render launch_and_navigate_real_chromium -- --ignored --nocapture
 
       - name: Sandbox-on launch attempt (environment finding, non-blocking)
+        if: always()
         continue-on-error: true
         shell: bash
         run: |
