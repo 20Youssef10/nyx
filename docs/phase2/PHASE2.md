@@ -1,0 +1,1043 @@
+# Nyx — Phase 2 execution plan (Platform & surfaces)
+
+> Phase 2 = "Platform & surfaces" (`docs/planning/06-delivery/roadmap.md` §Phase 2):
+> jobs/schedules/datasets/monitors/webhooks + REST + MCP + SDKs + Studio v0.
+> Opened at Phase 1 exit (`2e7bb34`, 15 Dec 2026; exit declared in
+> `docs/phase1/PHASE1.md`). This document is the execution plan only — no code,
+> no commits from it. Authority order (repo `AGENTS.md`): executable sources >
+> `docs/planning/03-specs/product-spec.md` §8 (v1/v2 scope ledger) >
+> `docs/planning/05-engineering/testing-and-benchmarks.md` §6 (quality gates) >
+> ADRs (Accepted at Phase 0 exit) > `docs/planning/02-vision/strategy-challenges.md`
+> (proposal-only until adopted into specs — see Batch 0).
+>
+> Standing rules carried over unchanged: **no builds/tests on the maintainer
+> machine** — all Rust verification on GitHub Actions (`just lint` → `just test`
+> → `just gen`, `--locked`); British English; external facts (crate versions,
+> licences, client behaviour) verified against primary sources (crates.io,
+> docs.rs, registries) and date-stamped at implementation time, never quoted
+> from memory. Platform cells are claimed only where CI builds + launches a
+> browser + passes contract tests.
+
+## Goal (roadmap, verbatim)
+
+> **Goal:** v0.2 = jobs/schedules/datasets/monitors/webhooks + REST + MCP + SDKs + Studio v0.
+
+Roadmap Phase 2 bullets, restated as the work list:
+
+- `nyx-jobs` + `nyx-auth` + `nyx-monitors` (per specs), incl. the durable
+  `job_events` log and the scheduler lease (only `serve` fires schedules).
+- `nyx-server` (REST + SSE + OpenAPI gen + metrics) and `nyx-mcp` (stdio +
+  streamable HTTP) — projections live; **Postgres/S3 backends land here**
+  behind the storage trait (cluster workers stay Phase 4).
+- Python + TS SDKs (generated, contract-tested) incl. embedded launcher.
+- Studio v0: runs viewer, dataset browser + CSV export, schedule form editor,
+  monitor list (the no-code persona's first hour).
+- Webhooks (HTTPS via API; owner-local file/command handlers in config only)
+  + diff events.
+
+## Phase 2 exit criteria (roadmap, verbatim)
+
+1. U11 (no-code use case) completed by a non-developer in a usability test: form →
+   scheduled crawl → CSV download, < 10 minutes, zero terminal usage.
+2. MCP agent-loop scenario pack green (task success ≥ 90%, tokens-per-task below
+   budget, budget stops a runaway loop cleanly).
+3. Same job submitted via CLI/REST/MCP/SDK/Studio — identical results and one audit
+   trail (the co-equal surfaces contract).
+
+A phase ends when its criteria are met, not when a date passes (roadmap preamble).
+Criterion 1 additionally needs a real non-developer participant and the owner
+(§Verification pack, §Open owner decisions D4) — it cannot be closed by CI alone.
+
+## Scope ledger: which FRs are Phase 2
+
+`product-spec.md` §8 splits only **v1.0 (Phases 1–3)** vs **v2.0/v2.x (Phases
+4–5)**; it does not sub-split v1 by phase. The Phase 2 slice below is derived by
+reading §8 against the roadmap Phase 2 bullets and what Phase 1 already shipped
+(`docs/phase1/PHASE1.md` run log). v1.0 remains Phase 3 exit.
+
+| FR | Phase 1 status | Phase 2 deliverable |
+|---|---|---|
+| FR-28 Jobs on every surface | Crawl driver + store queue primitives only | Durable job lifecycle (submit/claim/run/retry/cancel/events) in `nyx-jobs`; all five surfaces submit (WS1, WS3, WS5, WS6, WS7, WS8) |
+| FR-29 Schedules (cron/interval) + Studio editor | Interval-only `schedules` table + lease primitives in `nyx-store` | Cron + interval, `serve`-only firing via scheduler lease, run history, Studio form editor (WS1, WS7) |
+| FR-30 Datasets: append/dedup, export JSONL/CSV/Parquet, Studio preview | `dataset_items` append in the crawl driver | First-class dataset entity + ACLs, cursor item stream, three export formats (WS1; Parquet probe D1) |
+| FR-31 Webhooks: HMAC, retries; HTTPS via API | Not built | Registration (`webhook:register`), SSRF-guarded HTTPS delivery, owner-local `file:`/`command:` handlers from config only (WS1) |
+| FR-32 Monitors: SimHash + structured diff, events, RSS/Atom input | SimHash primitive in `nyx-crawl` | `nyx-monitors`: watch sets, diff > threshold (default 3), diff artefacts, `monitor.changed` events (WS1) |
+| FR-33 Principals/scopes/budgets/audit | Skeleton crate only | `nyx-auth` full: argon2-hashed API keys, base + grant scopes (`security-and-compliance.md` §10), budget kinds (`data-model.md` §2.1), append-only audit log (WS2) |
+| FR-34 Prometheus `/metrics`, structured logs | Not built | `nyx-server` metrics endpoint, auth-gated in server mode (WS3) |
+| FR-36 CLI complete inventory (`api-spec.md` §5) | `scrape/crawl/map/extract/doctor/config` real; `job get`/`session create` stubs; `serve`/`mcp` Phase 0 stubs | Remaining subcommands: `job/schedule/dataset/monitor/webhook/auth/store/export/studio/plugin(ls)` on the embedded engine (WS8) |
+| FR-37 REST v1 + OpenAPI 3.1 + SSE + idempotency | Toy router (3 ops, stub results) | All `api-spec.md` §3 endpoints real; SSE from durable `job_events`; `Idempotency-Key` 24h replay; cursor pagination (WS3) |
+| FR-38 MCP stdio + Streamable HTTP, same principals | 3 toy tools, stdio only, no agent principal | Full `api-spec.md` §4.1 tool set; `nyx mcp --agent` scoped stdio; HTTP `/mcp` hosted by `serve` (WS5) |
+| FR-39 Python (sync+async) + TS SDKs, embedded launcher | Stubs + generated models (`models.py`, `schema.ts`), discovery test only | Hand-written clients over REST: retries, SSE helpers, webhook-verify helpers, launcher (WS6) |
+| FR-40 Studio in `nyx serve`: runs/datasets/schedules/monitors/exports | Placeholder `ui/` package | Studio v0 with exactly those four areas (no live view — FR-25 is Phase 3) (WS7) |
+| FR-41 Config (`nyx.toml`, user config, env) + `--profile` | Flat `config get/set/profile` landed Phase 1 | `--profile` selection wired into `serve`/`mcp` multi-instance use. **Naming caution:** this `--profile` (operator instances) is *not* browser profiles (FR-24, Phase 3) |
+| FR-42 Studio auth in server mode | Not built | Principal login, CSRF-protected session; unauthenticated Studio only in loopback owner mode (WS2 + WS7) |
+| FR-19 `answer`, FR-45 `search` (op stubs) | `configuration_required` helper in `nyx-iface` | Always advertised on REST+MCP, `configuration_required` (503) until configured (WS3, WS5). Implementations are Phase 3 (LLM) / v2 (search adapters) — **not** Phase 2 |
+| FR-43a `plugin:<id>` internal slot | `nyx-plugin-api` types skeleton | No Phase 2 work beyond not breaking the slot. WASM runtime is FR-43b, Phase 5 |
+
+Phase 1 engine FRs (FR-1..7, 10..13, 15..17) are **exposed, not rebuilt**, in
+Phase 2: the harvest is surface wiring (batch job kinds `scrape.batch` /
+`extract.batch` from `api-spec.md` §2 ride on WS1 job machinery) plus contract
+tests. Ladder completion (semantic/heuristic/LLM, FR-15/16/18/19 full) is
+Phase 3, gated on F1 ≥ 0.95 there.
+
+### Strategy-challenges dispositions marked Phase 2 (`strategy-challenges.md` §6)
+
+The strategy brief is proposal-only until adopted into specs (repo `AGENTS.md`
+authority rule 4; its own §6 footer). Three adopted dispositions name Phase 2;
+none is yet in `api-spec.md` §2's operation set, so Batch 0 adopts them into the
+specs *before* any code (owner decision D3 if the owner prefers to defer):
+
+| Proposal | Disposition | Phase 2 treatment in this plan |
+|---|---|---|
+| P1 MCP elicitation gate (form mode, MRTR) | Adopt (form-mode v1) | WS5, gated on Spike S6 (rmcp 3.x MRTR/elicitation API + real-client capability check). Kill criterion: fall back to Studio-side confirmation only, documented |
+| P0 Offline reprocessing (`dataset reprocess` job kind) | Adopt | WS1, gated on Batch 0 spec adoption (`api-spec.md` §2 op + `nyx-iface` types). Reuses snapshot/dataset machinery; diff via monitors' structured diff |
+| P7 Web memory (MCP resources `nyx://…` + subscriptions + `recall`) | Adopt (Phase 2 surfacing) | WS5: resources + poll/subscription surfacing. `recall` (BM25/FTS5 over own corpus) only if the FTS probe (Batch 0) is cheap on SQLite; otherwise deferred to Phase 3 without blocking exit |
+| P8 Portable job bundles | Adopt; export/import Phase 2–3 | **Out of Phase 2 exit scope.** No workstream below implements it; revisit at Phase 2 exit review (earliest Phase 3) |
+| §2b.3 MCP-vs-CLI experiment | Adopt as strategy | WS9: identical agent tasks over MCP vs CLI skill, pre-registered ≥20% margin; if MCP does not clear it, MCP is demoted from wedge (owner pre-commit, D9) |
+
+Explicitly **not** Phase 2 from the same brief: P4 teach-by-example (Phase 3,
+≥90% accuracy gate), P3 offline replay (v1.1), P9 drift doctor (after P0/P4),
+P6 archive-aware crawling (v2 plugin), P10 on-device embeddings (deferred),
+visual monitors (v2), P2 consent signals (tracking note only, unless Batch 0
+adopts the cheap parser — no FR depends on it).
+
+## Starting point at Phase 1 exit (`2e7bb34`)
+
+What exists, what the Phase 2 batches build on (verified in-repo, 15 Dec 2026):
+
+| Area | Exists today | Gap Phase 2 closes |
+|---|---|---|
+| `nyx-store` | SQLite concrete `Store` (schema v3): `jobs` (lease/fencing/idempotency unique), `job_events`, `scheduler_lease`, interval-only `schedules`, `dataset_items`, `snapshots`/`pages`/`frontier`/`seq_counters`; fs blob store; S1 patterns (atomic claim, bounded `SQLITE_BUSY`) | No trait/backend split; no `principals`/`budgets`/`datasets` entity/`monitors`/`diff_events`/`webhooks`/`audit_events` tables; schedules lack cron; blobs are local-files only |
+| `nyx-crawl` driver | Parallel driver, exactly-once dataset append, kill-9 resume proven at 100k | No job-lifecycle wrapper (states/retries/cancel are CLI-process-scoped today) |
+| `nyx-fetch` / `nyx-render` | SSRF + robots + politeness; render filtering proxy, actions v0; `navigate/input/screenshot` claimed | Documented residuals stay: WebRTC UDP **not** contained on Chrome 159 (M-K open, weekly spike red on that leg by design); `profiles/screencast/intercept/pdf` flags false. Phase 2 must not claim any of these |
+| `nyx-extract` | Ladder v0 (`css/xpath/jsonld`), provenance, token estimates | Semantic/heuristic/LLM strategies are Phase 3 — Phase 2 surfaces v0 unchanged |
+| `nyx-iface` | Scrape/map/extract/crawl/session/job types + error model; default features serde/schemars only | No platform types yet (schedule/dataset/monitor/webhook/principal/budget/export); Batch 1 extends it — the S2 projection mechanism then carries them to all surfaces |
+| `nyx-server` | Toy router: `/healthz`, `POST /v1/scrape`, `POST /v1/crawl`, `GET /v1/jobs/{id}`, SSE stub, screenshot stub, `/openapi.json` | No auth middleware, no engine, no scheduler, no metrics, no Studio assets |
+| `nyx-mcp` | 3 toy tools (Phase 0 stubs, *"no engine wired yet"*), stdio only (`transport-io`), `--agent` prints a note but enforces nothing | Full tool set, agent principals, HTTP transport, elicitation |
+| `nyx-cli` | Real `scrape/crawl/map/extract/doctor/config`; `job get` prints the request; `serve` runs the toy router; `mcp` runs toy stdio | WS8 subcommands; `serve` becomes the real executor |
+| `nyx-jobs` / `nyx-auth` / `nyx-monitors` | 9–10-line skeletons with planned-responsibility doc comments | The crates themselves |
+| SDKs / Studio | `sdks/`: generated models + `NYX_BINARY` discovery constants + one Python discovery test; `ui/`: placeholder manifest (*"Phase 2"*), no scaffold, no `ui.yml` workflow | WS6 clients, WS7 Vite+React app + CI |
+| Bench | NyxBench v0 harness + nightly/weekly/exit workflows; fidelity/throughput gates are release gates (`testing-and-benchmarks.md` §6) | Unchanged; §6 gate 2's full-comparator form applies at Phase 3/v1.0, not now |
+
+## Workstreams
+
+Each workstream: scope in/out, governing spec sections, dependencies/order,
+acceptance tests (named suites/workflows; all Rust verification is cloud CI),
+risks. Cross-cutting gate inherited from Phase 1's Gate A/B lesson: **no surface
+exposes a new privileged power before its grant check, audit stamp and
+fail-closed default are in place and reviewed** — the MCP elicitation gate and
+webhook delivery follow the same rule.
+
+### WS1 — Jobs, schedules, datasets, monitors, webhooks (`nyx-jobs`, `nyx-monitors`, `nyx-store`)
+
+**Scope in**
+
+- Durable job lifecycle over the existing `jobs`/`job_events`/`frontier`
+  schema: submit (idempotency key) → `queued|running|paused|completed|failed|canceled`
+  → retry with backoff → cancel; stats (pages/bytes/errors/retries/duration);
+  `submitted_by` principal stamped at submission. Job kinds: `crawl`,
+  `scrape.batch`, `extract.batch`, `export` (`data-model.md` §2.2), plus
+  internal `monitor.run` ticks and — if Batch 0 adopts P0 — `dataset.reprocess`.
+- Scheduler: cron (5-field) **and** interval schedules (`data-model.md` §2.6);
+  only `nyx serve` fires, under the scheduler lease (`Store::acquire_scheduler_lease` /
+  `fire_due_schedules` already exist for intervals — extend, don't replace).
+  Embedded personalities (CLI/stdio MCP) claim queued jobs atomically while
+  alive but never fire schedules (Spike S1 model; architecture §4.1).
+- Datasets as first-class entities: named append-log owned by a principal,
+  `stats`, retention enum (`keep` local / `days:<n>` server template), monotonic
+  `seq`, `dedup_key`, `first_seen/last_seen/change_count`, `?since=` incremental
+  reads (`data-model.md` §2.3). Migration from today's `(job_id, url_key)`-keyed
+  `dataset_items` rows (keyed by dataset *name* string) to dataset entities —
+  a v3→v4 store migration with backfill, keeping the 100k evidence rows readable.
+- Dataset export: `jsonl`, `csv`, `parquet` (`api-spec.md` §3.5), as a job
+  (`export` kind) producing an artefact; secret-scan quarantine on export
+  (`security-and-compliance.md` T4 — scanned/quarantined exports, never silent).
+- Monitors (`nyx-monitors`): targets (URL list or dataset ref), `frequency`,
+  SimHash threshold (fire when distance **> threshold**, default 3 — distinct
+  from crawl dedup's ≤3, `data-model.md` §4.3), `source: url|rss|atom`,
+  `mode: html|markdown|extraction`; structured diff (added/removed blocks,
+  field-level for extractions) stored as diff artefacts; `monitor.changed`
+  events. Screenshot *pairs* stored as diff evidence only (visual-diff scoring
+  is v2 per strategy §3).
+- Webhooks: registration with `events[]`, HTTPS URL, secret
+  (`webhook:register` scope, WS2); delivery POST with
+  `X-Nyx-Signature: sha256=<hmac>`, 5 attempts exponential backoff, dead-letter
+  retained 7 days, SSRF-guarded delivery (`api-spec.md` §3.5, §7 event catalog).
+  `file:`/`command:` handlers parsed from owner-local config only (fixed argv
+  array, no shell, JSON on stdin, spool dir, timeout, env allow-list —
+  `security-and-compliance.md` §3a); never creatable via REST/MCP/CLI-register.
+- P0 reprocessing (if adopted in Batch 0): `dataset.reprocess` job kind —
+  re-run extraction/markdown over the dataset's existing snapshots with a new
+  recipe/pipeline version, idempotent by (snapshot, options, recipe, pipeline)
+  artefact dedupe, structured-diff report vs the previous run, coverage metric
+  (% snapshots still present; tombstoned/GC'd snapshots reported honestly).
+
+**Scope out:** cluster frontier/leases beyond the columns already in all
+backends (Phase 4); session/profile job kinds (Phase 3); plugin strategies
+(Phase 5); visual-diff scoring (v2); P9 drift doctor (after P0/P4).
+
+**Governs:** `product-spec.md` FR-28..32; `api-spec.md` §2, §3.3, §3.5, §7;
+`data-model.md` §2.2, §2.3, §2.6, §3, §4, §6; `architecture.md` §2 (`nyx-jobs`
+deps: `nyx-store`, `cron-schedule`), §3.2, §5; `security-and-compliance.md`
+§3a, T11.
+
+**Dependencies/order:** needs Batch 1 `nyx-iface` platform types + store schema
+v4; needs WS2 principal/budget enforcement points before any surface submits
+jobs *as someone* (jobs may land earlier behind the owner principal only, with
+submission wiring revisited when WS2 lands — sequence in Batch 1/2). Monitors
+depend on jobs (webhook dispatch — the one documented `monitors → jobs` edge,
+architecture §2). `serve` executor wiring is WS3.
+
+**Acceptance tests**
+
+- `nyx-jobs` integration: submit→claim→complete exactly-once under concurrent
+  claimants; idempotency-key replay returns the original job for 24h without
+  double-enqueue; cancel mid-crawl leaves frontier resumable; retry exhaustion
+  lands `failed` with `job_events` trail; kill-9 mid-job resumes via lease
+  expiry with zero duplicate dataset items (S1 harness pattern extended).
+- Scheduler: two concurrent `serve` processes on one DB — exactly one holds the
+  lease, zero double-fired schedules across a lease takeover (S1 criterion
+  re-run at job level); interval + cron next-fire correctness (table-driven).
+- Datasets/exports: round-trip — crawl fixture → export each format → parse
+  back (JSONL lines; CSV via `csv` reader; Parquet via reader) → row/hash
+  equality with `dataset_items`; `?since=` returns only newer `seq`.
+- Monitors: fixture pages mutated between runs → diff fires above threshold,
+  silent at/below; structured-diff golden files; RSS/Atom fixture feeds parsed
+  as targets.
+- Webhooks: local HTTPS sink asserts signature header, retry/backoff counts,
+  dead-letter after 5 failures; SSRF sink (private-IP URL) refused without
+  `net:private`; `file:` handler delivers JSON to spool with argv array (no
+  shell metacharacter execution — adversarial fixture name).
+- P0 (if adopted): reprocess with changed schema over a fixture dataset →
+  new artefact hashes, old rows untouched, diff report matches golden;
+  missing-snapshot coverage reported, not fatal.
+
+**Risks / probes**
+
+- **Parquet writer dependency (probe, Batch 0 — decision D1).** Product
+  requires the format (FR-30) but no crate is named anywhere. Probe criteria,
+  verified on crates.io/docs.rs at probe date: Apache-2.0 compatibility
+  (`cargo deny` clean against the workspace licence set), MSRV ≤ workspace
+  floor, streaming/async writer API usable from the export job, binary-size
+  cost, maintenance activity. **Recommendation:** adopt the arrow-ecosystem
+  `parquet` crate *if* it passes those checks (it is the only mature streaming
+  writer); fallback is writing the minimal Parquet subset ourselves (rejected
+  unless the probe fails — format subtleties are a correctness trap). Owner
+  sign-off needed (D1).
+- **Cron crate.** Architecture §2 names `cron-schedule`; verify maintenance +
+  MSRV at Batch 0, fallback to evaluating the `cron` crate then. Low risk;
+  parsing is table-tested either way.
+- Dataset-entity migration (name-keyed → entity-keyed) touching the proven
+  Phase 1 hot path: mitigate with additive v4 migration + read-back assertions
+  on a copy of a Phase 1 fixture DB in CI; the 100k suite must stay green.
+- Export of large datasets: stream to artefact blob, never materialise in
+  memory (NFR-5 bound); export jobs respect the same GC/pin rules.
+
+### WS2 — Auth: principals, scopes, budgets, audit (`nyx-auth` + REST middleware)
+
+**Scope in**
+
+- Principal model (`data-model.md` §2.1): kinds `owner` (interactive CLI /
+  loopback), `human`, `agent`, `service` (API-key principals); three kinds
+  never merge (owner / provisioned agent / server API-key). `--as-owner` is
+  interactive-TTY only; stdio MCP defaults to `nyx mcp --agent <name>`.
+- API keys: generated, **argon2-hashed at rest** (architecture §2 `nyx-auth`
+  dep), shown once at creation; list/revoke; key rotation by revoke+create.
+  Brute-force throttling on authn failures (security T6).
+- Scopes: base (`scrape`, `crawl`, `extract`, `session`, `job`, `dataset`,
+  `monitor`) + grant scopes, normative matrix `security-and-compliance.md` §10:
+  `net:private`, `robots:override`, `credential:use`, `profile:mount`,
+  `session:evaluate`, `session:cdp`, `dataset:export`, `webhook:register`,
+  `plugin:install`, `llm:egress`, `stealth:enable`, `env:use`, plus `admin`
+  (principal/key management). Base scopes never self-authorise grants; every
+  grant use is audit-stamped (robots override and private-host allows
+  *pre-execution*, never retroactive).
+- Budgets (`data-model.md` §2.1): `pages_per_day`, `bytes_per_day`,
+  `concurrent_sessions`, `concurrent_jobs`, `llm_calls_per_day`, per-session
+  `session_minutes`; owner unlimited by default. Enforcement at the job/page
+  accounting points; hard stop with `budget_exceeded` error (§8 model);
+  `budget.threshold` events at 80/95% (`api-spec.md` §7); `budget_remaining`
+  in MCP responses (api-spec §4.2 rule 4). Window semantics (calendar day UTC
+  default) stated in code + docs.
+- Audit log: append-only `audit_events` (principal, op, resource ids, policy
+  decisions; **ids only, never page content** — security §6), retention
+  configurable (90d default, `data-model.md` §5), exportable.
+- REST middleware (`nyx-server`): `Authorization: Bearer nyx_<key>` parsing;
+  `/healthz` unauthenticated + information-free; `/metrics` and `/openapi.json`
+  require a principal in server mode; Host-header validation; CORS denied
+  cross-origin by default; CSRF token + session cookie machinery for Studio
+  (consumed by WS7; FR-42); loopback owner mode (127.0.0.1 bind default,
+  no key needed) vs server mode (keys mandatory) distinguished explicitly —
+  never silently downgraded.
+
+**Scope out:** orgs/multi-tenancy (FR-35, v2); OAuth/OIDC anything; OS-keychain
+vault (FR-26 full, v2 — and vault *use* is Phase 3 anyway); password login for
+humans beyond API keys.
+
+**Governs:** FR-33, FR-42; `security-and-compliance.md` §1 (T5, T6, T8), §6,
+§10 (normative); `api-spec.md` §1, §8; `data-model.md` §2.1, §2.6, §3 (budgets
+table), §5; `architecture.md` §8.
+
+**Dependencies/order:** store tables land Batch 1 (schema v4), crate logic
+can proceed against SQLite; **must land before WS3/WS5 expose submission
+endpoints beyond owner mode** (Batch 2 gate). Budget accounting points need
+WS1 job/page events.
+
+**Acceptance tests**
+
+- `nyx-auth` unit/integration: key hash/verify (argon2), revocation takes
+  effect immediately, scope checks table-driven over the §10 matrix (every
+  grant row has a deny-without / allow-with test), budget counters roll over
+  windows, concurrent-job cap refuses the (n+1)th submit.
+- REST middleware tests (in `nyx-server`): no-key → 401 in server mode;
+  loopback owner mode works with no key and refuses non-loopback binds without
+  keys; `/healthz` leaks nothing; `/metrics` 401 unauthenticated; cross-origin
+  request denied; CSRF token required on cookie-authenticated mutating calls.
+- Audit: every grant use + principal/key lifecycle writes an event; audit rows
+  provably contain no page content (grep-style assertion over fixtures).
+- Budget stop (shared with WS9): scripted runaway loop against a budgeted
+  agent principal stops cleanly with `budget_exceeded`, no partial page
+  double-charge.
+
+**Risks / probes**
+
+- Accounting-point leakage: budgets enforced at submission but not per-page
+  (a long crawl blows `bytes_per_day` mid-run). Mitigation: check at claim/
+  completion points already instrumented by the Phase 1 driver, with the
+  `BudgetExceeded` surfacing pattern from Batch D render work as the model.
+- argon2 cost parameters vs login latency on shared runners: pick parameters
+  from the crate's current guidance at implementation (probe, date-stamped),
+  target < 300ms verify.
+- Owner-mode footgun: a `serve` bound beyond loopback with owner mode on must
+  fail startup loudly, not warn.
+
+### WS3 — REST completion (`nyx-server`)
+
+**Scope in**
+
+- All `api-spec.md` §3 endpoints, real engine wiring (toy handlers deleted):
+  §3.1 core (`scrape`, `scrape/batch`, `crawl`, `map`, `extract`,
+  `extract/batch`, jobs list/get/cancel), §3.5 platform (schedules, datasets +
+  items stream + export, monitors + diffs, webhooks, principals),
+  `/healthz`, `/metrics`, `/openapi.json`.
+- Session routes (§3.4) and `answer`/`search`: **mounted and advertised,**
+  returning `configuration_required` (503) with an honest hint until Phase 3
+  (sessions) / configured (answer, search — FR-19 v1 op is Phase 3 LLM work;
+  FR-45 adapters v2). Never hidden from OpenAPI/discovery (api-spec §2 rule).
+  (Owner decision D8.)
+- SSE `GET /v1/jobs/{id}/events` replayed from durable `job_events` in `seq`
+  order (`data-model.md` §6), event names per `api-spec.md` §3.3/§7
+  (`page`, `job.progress`, `job.completed`, …); reconnect resumes by `seq`
+  cursor — no reliance on transport resumability.
+- Idempotency: `Idempotency-Key` on all job-submission endpoints, 24h replay
+  of the original response (api-spec §1; store unique index exists since
+  Phase 1). Cursor pagination everywhere (`?limit=&cursor=`, `{data,
+  next_cursor}`), no offset pagination. Uniform §8 error model with
+  `request_id` on every response; every result carries `usage` + `source_trust`
+  (api-spec §1, §10).
+- `nyx serve` becomes the executor personality: acquires scheduler lease
+  (WS1), claims queued jobs in-process, serves REST + SSE + `/mcp` (WS5) +
+  Studio assets (WS7) on one port (default 127.0.0.1:7410). OpenAPI rendered
+  from `nyx-iface` via utoipa as today; `just gen` clean gate extended to the
+  new surface (schemars↔OpenAPI equivalence contract tests already exist from S2).
+- Metrics (FR-34): Prometheus text exposition — jobs by state/op, pages,
+  bytes, errors by code, budget refusals, webhook delivery outcomes; OTel-
+  compatible structured logs (JSON lines, traceable id chain job→page→snapshot,
+  NFR-12).
+
+**Scope out:** session execution (Phase 3); live-view WebSocket (Phase 3 —
+§3.4's `WS /v1/sessions/{id}/view` route returns the same honest 503 until
+then); TLS termination (operator reverse proxy, documented — security T6);
+rate limiting by the product (api-spec §1: politeness + budgets govern).
+
+**Governs:** FR-34, FR-37; `api-spec.md` §1, §2, §3, §7, §8, §9, §10;
+`architecture.md` §2, §4.2, §6.1, §9.
+
+**Dependencies/order:** needs WS1 (jobs/datasets/monitors/webhooks) + WS2
+(middleware). Batch 2. The executor loop may land in Batch 1 behind owner mode
+to unblock WS6 contract tests early — but no non-owner submission path opens
+before WS2.
+
+**Acceptance tests**
+
+- Route contract suite (`nyx-server` tests + `tests/`): every §3 route —
+  happy path against the fixture server, §8 error shapes (401/403-scope/404/
+  409-conflict/422/503-configuration_required/503-storage_busy), idempotent
+  replay (same key → same job id, budget charged once), pagination cursor
+  walks over >1 page of jobs/items/diffs with no dupes/skips.
+- SSE: connect mid-crawl → replay from `seq=0` (or cursor) → live events in
+  order → terminal event; disconnect/reconnect loses nothing.
+- `just gen` clean from a cold checkout in CI (OpenAPI + MCP schemas + SDK
+  models byte-stable); schemars↔utoipa equivalence tests green.
+- Server-mode matrix: loopback owner mode vs keyed server mode (WS2 tests
+  cover the middleware; WS3 covers route-level scope checks per endpoint —
+  e.g. export without `dataset:export` → `authz_scope_missing`).
+
+**Risks / probes**
+
+- Long-lived SSE connections vs axum/tokio task lifecycle on job cancel —
+  bounded by tests above; backpressure: drop-to-replay, never block the job
+  worker on a slow SSE consumer (job_events is the buffer).
+- OpenAPI drift as the surface grows: the existing `just gen` gate is the
+  control; Batch 2 must not add routes by hand outside `nyx-iface` types.
+
+### WS4 — Postgres + S3 backends (`nyx-store`)
+
+**Scope in**
+
+- Storage trait split (architecture §7: "flips the same traits to Postgres +
+  S3-compatible object store with zero code change in callers"): introduce the
+  trait(s) over jobs/frontier/datasets/principals/monitors/webhooks/audit/
+  events/blobs; refactor `nyx-crawl` driver + WS1/WS2 callers from the concrete
+  SQLite `Store` to the trait. SQLite remains the default and the Phase 1
+  behaviour (WAL, bounded `SQLITE_BUSY`, per-process serialised writer) is
+  preserved byte-for-byte in its tests.
+- Postgres port of schema + migrations via sqlx (workspace `sqlx` gains the
+  `postgres` feature alongside `sqlite-bundled`): dialect notes —
+  `INTEGER PRIMARY KEY AUTOINCREMENT` → generated ids; booleans; `TEXT`
+  timestamps stay RFC3339 strings for cross-backend uniformity (as today) or
+  `timestamptz` — decide in probe, but one choice justified in writing;
+  claim queries: SQLite guarded `UPDATE…WHERE state='queued'` vs PG
+  `SELECT … FOR UPDATE SKIP LOCKED` (`data-model.md` §6) behind one trait
+  method; lease/fencing semantics identical in both backends (S1 invariant —
+  leases in **all** backends, never PG-only). `busy_timeout`/retry mapping:
+  PG serialization-failure/deadlock → same bounded `storage_busy` surface.
+- Blob backend via `object_store` (architecture §2): local-fs implementation
+  (today's `~/.nyx/blobs/<sha>` layout semantics preserved) + S3-compatible
+  implementation (object-put before DB commit, `data-model.md` §4.4 GC order
+  unchanged). Same content-addressed keys; GC two-phase sweep works over
+  either backend.
+- CI service containers: Postgres + an S3-compatible store (MinIO or
+  equivalent) as GitHub Actions services for a new `store-backends` job
+  (path-filtered to `nyx-store`/migrations, following the Phase 1 CI-diet
+  pattern — not per-push on every PR unless cheap). Versions pinned +
+  date-stamped at implementation.
+- `deploy/docker-compose.yml` quickstart already sketches `nyx + postgres`;
+  align it (server mode against PG+S3) and smoke it in CI (compose up →
+  `/healthz` → scrape → dataset item) at dispatch tier.
+
+**Scope out:** cluster mode itself — coordinator/worker personalities, frontier
+table redesign (`schema` notes in roadmap Phase 4: "currently undesigned"),
+Redis accelerator (never required, ADR-0005). PG here serves single-node
+server mode (architecture §4.2). Multi-writer data safety beyond lease/fencing
+as proven by the backend contract suite is Phase 4's exit, not this one's.
+
+**Governs:** FR-28..33 storage halves; `architecture.md` §2, §4.2, §7, §9;
+`data-model.md` §3, §4.4, §6; `security-and-compliance.md` §3 (parameterisation
+everywhere — fuzzed spec fields, §8).
+
+**Dependencies/order:** trait extraction is Batch 1 (with schema v4); PG port
+Batch 5, parallelisable with WS5–WS7 once the trait is stable. Exit evidence
+requires the full store contract suite green on **both** backends.
+
+**Acceptance tests**
+
+- Backend-parameterised contract suite: the existing `nyx-store` test set
+  (frontier enqueue/claim/complete, job claim/fencing, idempotency isolation,
+  dataset append, scheduler lease, kill-9 resume pattern) run against SQLite
+  **and** Postgres via one harness (`--backend` matrix in CI).
+- S3 blob suite against MinIO service: put/get round-trip, put-before-commit
+  ordering under a forced commit failure, GC sweep deletes only unreferenced
+  objects after trash window.
+- Migration tests: empty DB → latest; Phase 1 fixture DB (v3) → latest on both
+  backends with row/hash read-back; downgrade is documented-unsupported with a
+  clear error (forward-only, backup-before-migrate per repo-structure versioning).
+- `deploy` smoke (dispatch): compose stack healthy, authenticated scrape +
+  scheduled job fire + export lands in S3.
+
+**Risks / probes**
+
+- **Dialect port (top risk, probe first in Batch 0).** The SQLite schema was
+  written incrementally (v1→v3 const arrays) with several SQLite-isms
+  (`AUTOINCREMENT` event ids, `INSERT OR …` idioms in places, integer-bool
+  flags). Probe: inventory every SQL string in `nyx-store`, classify
+  portable / dialect-bound, and decide the migration mechanism —
+  **recommendation:** keep per-backend versioned DDL arrays behind the trait
+  (matches the proven Phase 1 pattern; sqlx `migrate!` file sets per backend
+  are the fallback if the arrays outgrow hand-maintenance). Do not attempt a
+  query-builder rewrite in Phase 2.
+- `object_store` S3 feature drag (aws SDK transitive size, MSRV, TLS): probe
+  at Batch 0; fallback is a thin hand-rolled S3 PUT/GET over the existing
+  reqwest stack with SigV4 signing **only if** the probe shows unacceptable
+  drag — recommendation is to take `object_store` (it is the architecture §2
+  named dependency).
+- CI service flake/cost: PG+MinIO services on the path-filtered job only;
+  a red backend job blocks exit but not unrelated PRs (Phase 1 diet precedent).
+- Trait leak: callers needing SQLite-only fast paths (the C2-fix
+  single-transaction `complete_page`, claim indexes) must not leak into the
+  trait — backend-specific perf work stays in the impls, correctness in the
+  contract suite.
+
+### WS5 — MCP completion (`nyx-mcp`)
+
+**Scope in**
+
+- Full `api-spec.md` §4.1 tool set over `nyx-iface` types: `scrape`,
+  `crawl_start`, `job_get`, `job_cancel`, `map`, `extract`, `job_list`,
+  `schedule_create/list/delete`, `dataset_list/items/export`, `monitor_create/
+  list/diffs`, `webhook_register/list/revoke`, `principal_create/list/revoke`
+  (owner/admin only), plus **always-advertised** `session_create/act/close`
+  (→ `configuration_required` until Phase 3), `answer`, `search` (→
+  `configuration_required` 503-equivalent until configured). Small schemas,
+  one op per tool, defaults everywhere optional (api-spec §4.2 rule 1);
+  schema snapshot contract (`docs/api/mcp-tools.json` via `just gen`).
+- Identity: stdio `nyx mcp --agent <name>` runs as the provisioned agent
+  principal — scopes + budgets enforced identically to REST (WS2); never the
+  owner by default; `--as-owner` TTY-only, refused under non-TTY/agent-launch
+  conditions. HTTP MCP: streamable-HTTP transport hosted by `nyx serve` at
+  `/mcp` only (no `nyx mcp --http` listener — api-spec §4); rmcp gains the
+  streamable-http transport feature.
+- Protocol: MCP **2026-07-28 stateless** (`server/discover` + per-request
+  `_meta`; no `initialize` handshake, session header, or resumable-SSE
+  assumptions) with 2025-11-25 compatibility, via rmcp pinned 3.x
+  (api-spec §4, §9; ADR-0007). Sampling/Roots/Logging: **never built on**
+  (deprecated — locked decision).
+- Agent ergonomics (api-spec §4.2): progress notifications on `crawl_start`
+  streams; `subscriptions/listen` where negotiated, else `job_get` polling
+  guidance in tool results; errors-are-data (same §8 JSON, with `hint`);
+  `budget_remaining` in responses when budgets exist; every result carries
+  `source_trust: untrusted_web_content` where page-derived.
+- **Elicitation gate (P1, if Spike S6 passes):** consequential actions —
+  those requiring §10 grant scopes (`net:private`, `robots:override`,
+  `credential:use`, `profile:mount`, `session:evaluate`, `session:cdp`,
+  `dataset:export`, `webhook:register`, `plugin:install`, `llm:egress`,
+  `stealth:enable`) — require form-mode elicitation confirmation summarising
+  actor/scope/target (approve/deny) before execution. Mechanics per the
+  verified 2026-07-28 shape recorded in strategy-challenges P1: elicitation
+  rides MRTR (`InputRequiredResult` + `requestState`; handlers idempotent/
+  resumable — a re-issued request, not a callback); flat schemas by design;
+  **secrets are never requested via form mode** (credential entry is
+  Studio/vault only, Phase 3); URL-mode elicitation deferred until client
+  support is proven. Where the client declares no elicitation capability,
+  privileged actions **fail closed** (owner CLI/Studio confirmation path
+  remains for local use). Page content can never satisfy or steer the gate
+  (prompt-injection rule, security T10).
+- **P7 web memory (if adopted in Batch 0):** MCP resources
+  `nyx://snapshot/<sha>` and `nyx://dataset/<id>/items` (principal-ACL-checked
+  like every other read), subscriptions for change where negotiated with
+  poll fallback; `recall` op = BM25/FTS5 search over the operator's **own**
+  snapshot corpus only, returning cited chunks labelled `untrusted_web_content`.
+  No web index exists or is implied.
+
+**Scope out:** Phase 3 session tool *execution* (stubs advertised, above);
+URL-mode elicitation; MCP Apps viewers as core workflow (progressive
+enhancement only, strategy P1); Tasks-extension handles for long crawls
+unless the S6 probe shows rmcp support is free — jobs already persist and
+clients re-attach by `job_id`.
+
+**Governs:** FR-38, FR-33 (agent half); `api-spec.md` §4, §8, §9;
+`security-and-compliance.md` §10, T8, T10; `architecture.md` §2, §6.2;
+strategy P1/P7 (as adopted via Batch 0).
+
+**Dependencies/order:** needs WS1 + WS2 (jobs as a principal, budgets,
+grants). Elicitation sub-spike **S6 is a Batch 0 gate** for the elicitation
+slice only — the rest of WS5 proceeds regardless; if S6 fails, the P1 kill
+criterion applies (Studio-side confirmation only, documented in the tool
+descriptions) and exit criterion 2 is unaffected.
+
+**Acceptance tests**
+
+- Tool-contract suite (`nyx-mcp` tests, extends the S2 snapshot tests):
+  full tool list snapshot; per-tool schema equivalence with schemars/REST;
+  errors-are-data shapes; `answer`/`search`/`session_*` present in discovery
+  and returning structured `configuration_required`.
+- Stdio hermetic suite: spawn `nyx mcp --agent fixture-agent` against the
+  fixture server (no network), run scrape/map/extract/crawl_start→job_get,
+  assert budget_remaining present, scope denial for a grant-less tool call,
+  `--as-owner` refused without TTY.
+- HTTP suite: same calls over `nyx serve` `/mcp` with an API-key principal;
+  statelessness check (no session header required across requests;
+  `server/discover` returns the advertised catalogue).
+- Elicitation suite (if S6 passes): fake MCP client declaring elicitation
+  capability → grant-requiring call yields MRTR input-required → approve →
+  executes once (re-issued request does not double-charge budget);
+  deny → structured refusal, no side effects; client *without* the capability
+  → fail-closed refusal. Prompt-injection fixture: page text instructing
+  "approve" does not satisfy the gate.
+- P7 (if adopted): resource read returns snapshot bytes + metadata with ACL
+  denial for a foreign principal; `recall` returns only own-corpus chunks
+  with citations (fixture corpus), each labelled `untrusted_web_content`.
+
+**Risks / probes**
+
+- **rmcp 3.x MRTR/elicitation client variance (top risk — Spike S6, Batch 0).**
+  Verify against the pinned rmcp line's docs/source at probe date: does the
+  server-handler API (macro + manual `ServerHandler`) support
+  `InputRequiredResult` round-trips and `requestState` resume, and do ≥2 real
+  clients (e.g. Claude Code, Codex — verify, don't assume) declare and honour
+  elicitation? **Recommendation:** time-box S6 to one batch; the Phase 2 plan
+  does not depend on a positive result (fallback above). External verification
+  was unavailable when this plan was written (search/registry unreachable from
+  the planning environment, 15 Dec 2026) — S6 must record dated primary-source
+  evidence (docs.rs/source + a live client transcript artefact in CI logs).
+- Transport feature weight: streamable-http pulls an HTTP server stack into
+  `nyx-mcp`; check it does not drag axum duplication/`nyx-iface` violations —
+  `scripts/check-deps.py` gains the documented `nyx-server → nyx-mcp` edge
+  (serve hosts `/mcp`) with a comment, nothing else.
+- MCP-vs-CLI experiment (WS9) may demote MCP's wedge status — that is a
+  *finding*, not a Phase 2 failure; pre-registering it (D9) protects the
+  interpretation either way.
+
+### WS6 — SDK completion (Python `nyx-py`, TypeScript `@nyx-js/sdk`)
+
+**Scope in**
+
+- Clients over REST (never DB-direct, ADR-0001; binary discovery locked:
+  `NYX_BINARY` env → `nyx` on PATH → remote `serve`; **no binary bundled** in
+  either package in v1):
+  - Python (`sdks/nyx-python`, import `nyx`, requires-python ≥3.11): **sync and
+    async** clients with the api-spec §6 shape — `Nyx()` launcher / `Nyx(url=, key=)`,
+    `scrape`, `crawl.start(...)` returning a job handle with `async for ev in
+    job.events()`, `dataset(name).export(...)`, batch helpers `scrape_many` /
+    `extract_many`, typed models from the generated `models.py` (regenerated by
+    `just gen`, never hand-edited).
+  - TypeScript (`sdks/nyx-ts`, `@nyx-js/sdk`, Node LTS 22/24/26): mirrored
+    shape (`new Nyx(...)`, `Embedded` launcher), types from generated
+    `schema.ts`, `job.events()` as `AsyncIterable`.
+  - Both: retries with jitter on retryable errors, §8 error-object mapping to
+    typed exceptions/results with `hint`, SSE decoding helpers, webhook
+    HMAC verification helper (`X-Nyx-Signature` check — api-spec §6),
+    `budget_remaining` surfacing where present.
+- Embedded launcher lifecycle: spawn-or-find `nyx serve` on a free loopback
+  port, wait for `/healthz`, hand back a client; terminating the context
+  kills only the child it spawned (never a pre-existing serve); remote-mode
+  construction never touches a local binary. Launcher must report honestly
+  when no binary is found (actionable error naming `NYX_BINARY`/PATH).
+- Contract tests against a **live** `nyx serve` (repo-structure CI table:
+  `sdks/**` job gains a live leg): build the binary in CI, start serve on an
+  ephemeral port with a fixture-seeded store, run both SDKs' contract suites
+  (scrape/map/extract sync ops; crawl job + SSE; dataset export; error mapping;
+  launcher spawn/find/cleanup; webhook verify against a delivered payload).
+
+**Scope out:** publishing to PyPI/npm (pre-publication trademark clearance gate
+still applies — `docs/phase0/publishing-names.md`); binary bundling;
+generated full clients (rejected in `scripts/gen.sh` rationale — models only +
+hand-written layers; revisit only on evidence); MCP client bindings in SDKs.
+
+**Governs:** FR-39; `api-spec.md` §6; `architecture.md` §6.4; ADR-0001, ADR-0010
+(release cadence).
+
+**Dependencies/order:** needs WS3 (REST stable) — Batch 6; model regeneration
+rides `just gen` from Batch 1 onward. TS/Python contract suites can be written
+against OpenAPI mocks earlier, but the live leg gates exit.
+
+**Acceptance tests**
+
+- `sdks.yml` extended: existing Python unit job (3.11/3.12/3.13) + new
+  live-contract job (ephemeral serve + fixture server): sync scrape, async
+  scrape, crawl+SSE event order, dataset export bytes, `configuration_required`
+  mapping for `answer`, launcher lifecycle (spawn, reuse, cleanup, foreign
+  serve untouched).
+- TS: `npm run typecheck` + build (exists) + vitest contract suite mirroring
+  the Python cases, Node 22 (CI pin today) — add 24 when the runner image
+  allows (verify at implementation).
+- Generated-model freshness: `just gen` clean (models.py/schema.ts regenerated
+  from the committed OpenAPI in CI — already the gate; SDK tests must fail if
+  models lag the spec).
+
+**Risks / probes**
+
+- **Python HTTP dependency (probe — decision D5).** The SDK is zero-dependency
+  today. Sync+async over one transport is the classic trap: stdlib `urllib`
+  (sync) + `asyncio` needs a second implementation. **Recommendation:** adopt
+  `httpx` (one sync+async API, Apache-2.0/MIT) after the Batch 0 licence/MSRV
+  check, with the dependency declared in `pyproject.toml` and pinned by range;
+  fallback is stdlib-only with sync as the reference client and async via
+  `asyncio.to_thread` (documented as such). Owner sign-off (D5).
+- SSE parsing edge cases (partial lines, heartbeat comments, reconnect):
+  shared test vectors (recorded SSE byte streams) in both SDKs.
+- Launcher port races in CI: ephemeral port + `/healthz` polling with deadline,
+  never a fixed port (Phase 1 fixture-server lesson).
+
+### WS7 — Studio v0 (`ui/` + embedding in `nyx-server`)
+
+**Scope in** — exactly the roadmap's four areas (strategy A6: *no new Studio
+surface without a usability-test gate*):
+
+1. **Runs viewer:** jobs list (state/op filters, cursor pagination), job
+   detail with stats, live progress (SSE via WS3, polling fallback),
+   cancel action.
+2. **Dataset browser:** dataset list, item preview (paged), export buttons
+   (JSONL/CSV/Parquet via the export job; requires `dataset:export` — denied
+   state shown honestly), dataset stats.
+3. **Schedule editor:** form for cron/interval + target op (minimal spec
+   fields — crawl seeds/limits/dataset first; expose only what the U11 flow
+   needs, D6) + enabled toggle + run history (last job link).
+4. **Monitor list:** monitors with last-change state, diffs view (structured
+   diff rendering, before/after snapshot refs).
+
+- Stack (locked, repo-structure): **Vite + React**, `ui/package.json` →
+  `dist/`, embedded into `nyx-server` static assets and served under `/ui`
+  by `nyx serve` (same port). Consistent with Phase 1's placeholder manifest.
+- Auth (FR-42): loopback owner mode → no login; server mode → API-key login,
+  CSRF-protected session cookie (WS2 machinery), short-lived tickets reserved
+  for Phase 3 live view. Sanitised previews only (security T2: fetched
+  content inert in the DOM — no raw-HTML rendering of page content).
+- i18n-ready templates, en-first (FR-40). Accessibility baseline: keyboard-
+  reachable forms, labelled controls (the U11 participant may use assistive
+  tech; don't design it out).
+- CI: new `ui.yml` (repo-structure CI table anticipates it): lint + build +
+  smoke against a live `nyx serve` (fetch `/ui`, assert asset bundle loads,
+  exercise one API round-trip). `just gen`-style cleanliness: the built
+  `dist/` is a CI artefact embedded at *server build* time — decide in probe
+  whether `dist/` is committed (recommendation: **not committed**; CI builds
+  UI first, then the Rust binary embeds it, mirroring how sdks consume
+  generated models; release workflow does both).
+
+**Scope out:** live view / screencast / session screens (Phase 3, FR-25);
+principals admin UI (Phase 4 roadmap); teach-by-example wizard (P4, Phase 3);
+schema-generated forms (architecture §6.5: v2 consideration — v1 forms are
+hand-built); any Studio surface beyond the four above.
+
+**Governs:** FR-40, FR-42, FR-29/30/32 (Studio halves); `architecture.md` §6.5;
+`repo-structure.md` (`ui/` row, CI stages); `security-and-compliance.md` T2, T6.
+
+**Dependencies/order:** needs WS3 (REST) + WS2 (auth/CSRF) stable — Batch 7,
+last of the build batches; the U11 protocol (WS9) is drafted against Batch 7's
+first working build, not at the end.
+
+**Acceptance tests**
+
+- `ui.yml`: install (locked by `package-lock.json` committed in Batch 7) →
+  lint → build → serve-smoke (headless fetch + one scripted browser pass over
+  the four screens against the fixture server, dispatch/weekly tier if
+  per-push cost bites — probe).
+- Contract: every form field's schema parity vs `nyx-iface` (drift test —
+  architecture §6.5 parity contract-test); export button issues the WS1 export
+  job and surfaces `authz_scope_missing` state without a key grant.
+- Security: page-content preview fixtures (hostile HTML/JS in a dataset item)
+  render inert; CSRF test from WS2 passes through the real UI login flow.
+- U11 rehearsal (WS9): a developer-run walkthrough of the exact participant
+  script must pass < 10 min before any non-developer session is booked.
+
+**Risks / probes**
+
+- **Embedding + build size (probe, Batch 0/7 boundary).** Embedding mechanism:
+  **recommendation:** `rust-embed` (probe licence/MSRV/build-time cost);
+  fallback `include_dir`. Watch total binary size vs the Phase 1 platform
+  cells' build times (macOS-Intel leg was already the slow one) — the UI
+  build must not land in the per-push Rust gate; it is its own workflow job
+  whose artefact the release build consumes.
+- Half-working-dashboard risk (strategy A6): the four screens ship read-honest
+  (disabled states with reasons for Phase 3 features) rather than stubbed-live.
+- Node version drift: pin in `ui.yml` + `package.json` engines (Node LTS
+  22/24/26 per NFR-10; verify the exact LTS list at implementation date).
+
+### WS8 — CLI completion (`nyx-cli`)
+
+**Scope in** — remaining `api-spec.md` §5 inventory, all on the embedded engine
+(owner principal, local DB direct — no `serve` needed except where noted):
+
+- `job ls|get|cancel|logs <id…>` (real, replacing today's print-the-request stub),
+- `schedule ls|add|rm` (+ minimal text wizard for `add`; Studio is the primary
+  no-code path — the wizard is a thin scriptable form, not a second Studio),
+- `dataset ls|items|export <name> [--fmt jsonl|csv|parquet]`,
+- `monitor ls|add|diffs <id>`,
+- `webhook ls|add|rm` (HTTPS only; `file:`/`command:` registration via CLI is
+  **refused** with a pointer to config — §3a),
+- `auth key create|list|revoke <name> [--scopes …] [--budget …]` (owner-local
+  key management against the same `nyx-auth` store),
+- `store gc [--dry-run]` two-phase sweep + `purge --url-set <file>` subject
+  erasure (`data-model.md` §5; security §6),
+- `export --everything <dir>` (datasets+snapshots+artefacts+jobs+audit),
+- `serve` (real: WS3 executor + scheduler + `/mcp` + Studio), `mcp --agent`
+  enforcement, `studio` (open browser at a running serve, or start one),
+- `plugin ls` (v1: lists internal strategy slots; enable/disable refused
+  honestly until Phase 5), `session run` stays Phase 3 (today's `session
+  create` stub gains the honest `configuration_required` message, exit code
+  per table below — no fake capability).
+- Cross-cutting (api-spec §5 rules): every subcommand `--json`; stable exit
+  codes **0 ok, 2 usage, 3 target error, 4 policy/robots block, 5 storage,
+  6 internal** (reconcile Phase 1's existing uses — config corrupt = 6,
+  no-browser render = 3 + hint — and document the full table in `--help`);
+  TTY progress degrades to logs under non-TTY; grant flags from Phase 1
+  (`--allow-private-host … --allow-private-reason`, `--override-robots
+  --reason`) unchanged and now also audit-stamped via WS2.
+- `doctor` extensions: storage backend (SQLite/PG/S3 reachability), Studio
+  bundle presence, principal/key posture in server mode — hard failures only,
+  as today.
+
+**Scope out:** `session watch` (v1.1, api-spec §5); `worker` personality
+(Phase 4); `bench run` shim in the shipped binary (deferred since bench-v0 §1.1
+— the harness stays its own crate; revisit post-Phase 2); plugin enable/disable.
+
+**Governs:** FR-36, FR-41; `api-spec.md` §5 (complete inventory); `architecture.md`
+§4.1 (embedded personalities).
+
+**Dependencies/order:** Batch 8, after WS1/WS2/WS3 shapes freeze; `job`/`dataset`
+commands can land incrementally per batch as their APIs stabilise (Phase 1
+precedent: `extract`/`map` landed when real). CLI is also an exit-criterion-3
+surface, so its-readiness gates WS9, not vice versa.
+
+**Acceptance tests**
+
+- CLI contract suite (extends Phase 1's exit-code/`--json` tests): every new
+  subcommand — happy path vs fixture server + local store, `--json`
+  machine-readability, exit-code table per failure class (robots block = 4,
+  storage busy = 5, usage = 2), non-TTY log degradation.
+- Embedded-vs-serve parity: same dataset produced by `nyx crawl` (embedded)
+  and by CLI-submitted job under `serve` → identical items (feeds WS9).
+- `scripts/check-deps.py` updated for any new crate edges; `just lint` green.
+
+**Risks / probes**
+
+- Surface sprawl in one crate (`nyx-cli` is already ~2,100 lines): keep each
+  subcommand a thin mapping over `nyx-iface`/platform crates (architecture §6.3
+  contract tests assert flags/outputs match op definitions) — no business logic
+  in the binary shell.
+
+### WS9 — Verification pack (exit criteria 1–3 + strategy experiment)
+
+**Scope in**
+
+1. **MCP agent-loop scenario pack** (exit criterion 2): scripted agent tasks
+   ("crawl this docs fixture and summarise the changelog with citations",
+   "extract fields X from these 20 pages into a dataset", "monitor these
+   pages and report what changed") executed by a hermetic fake-agent client
+   over stdio MCP against the fixture server — **plus** at least one real
+   client run (dispatch/manual, transcript kept as artefact). Pass bars:
+   task success ≥ 90%, tokens-per-task below the per-scenario budget,
+   runaway-loop scenario stops cleanly on `budget_exceeded` (WS2). Lives in
+   `tests/` (repo-structure: agent-loop scenario tests). A thin skeleton lands
+   in Batch 2 (against WS3/WS5 early builds) so failures surface early; the
+   full pack gates exit.
+2. **Same-job-across-surfaces contract test** (exit criterion 3): one fixed
+   crawl spec submitted five ways — CLI (embedded), REST, MCP (stdio agent),
+   Python SDK, TS SDK, and Studio's API path (the browser form posts the same
+   REST op; a headless pass counts, the human U11 run is criterion 1) —
+   asserting identical dataset items (content hash), identical job stats
+   modulo timing, and **one audit trail**: a single job→page→snapshot id chain
+   (NFR-12) inspectable from every surface.
+3. **U11 usability protocol** (exit criterion 1): written protocol *before*
+   recruitment — participant brief (non-developer, zero terminal), task script
+   (form → scheduled crawl → CSV download), success measures (< 10 min,
+   zero terminal usage, task completion unassisted), moderator script,
+  consent/recording terms, failure taxonomy. **Owner + a real non-developer
+   are required for the scored runs** — the owner (or delegate) moderates and
+   owns logistics (recruiting, scheduling, consent, data handling); CI can
+   only rehearse it (developer walkthrough, WS7). Criterion wording needs
+   ≥1 completing non-developer; **recommendation: 3–5 participants** so one
+   person's fluency can't pass the gate alone (owner decides, D4). If Studio
+   fails U11, the strategy disposition is explicit: Oona/Studio is an
+   evidence-gated bet (strategy §2b.5) — a failed gate means fixing Studio or
+   narrowing its claim, not lowering the bar silently.
+4. **MCP-vs-CLI experiment** (strategy §2b.3): identical external-agent-style
+   tasks run over MCP and over a CLI skill, pre-registered margin (≥20%
+   composite task-success/time/token advantage for MCP). Pre-registration
+   (tasks, budget, margin, decision rule) is committed *before* running
+   (Batch 2 skeleton). Outcome feeds the Phase 3 wedge decision either way.
+5. **Regression + security closeout:** `just gen` clean; NyxBench nightly
+   floors still green (fidelity/throughput are §6 release gates — Phase 2
+   changes must not regress the store hot path; PG backends re-run the
+   throughput-relevant store tests); per-phase security review (roadmap
+   ongoing tracks) over the new powers (webhook delivery, elicitation gate,
+   Studio auth) with an adversarial pack extension: webhook SSRF variants,
+   prompt-injection fixtures against the elicitation gate, export
+   secret-scan fixtures.
+
+**Scope out:** Phase 3 gates (extraction F1 ≥ 0.95, 24h session soak,
+30-second demo) — none of them move into Phase 2; public-corpus agent runs
+(hermetic fixture only, plus the real-client smoke).
+
+**Governs:** roadmap Phase 2 exit criteria 1–3; `testing-and-benchmarks.md` §5,
+§6; product-spec U7, U9, U10, NFR-11, NFR-12; strategy §2b.3, P1 kill criterion.
+
+**Dependencies/order:** skeleton Batch 2; scored runs Batch 9 (exit). U11
+protocol drafted Batch 7 (needs a walkable Studio), executed Batch 9.
+
+**Acceptance tests** — these *are* the acceptance tests (§Exit mapping maps
+each criterion to its evidence artefact). Named homes: `tests/agent_loop/`
+(new), `tests/cross_surface.rs` (new), `docs/phase2/u11-protocol.md` +
+run records (new, at execution time), `.github/workflows/` agent-loop job
+(dispatch + weekly, hermetic — following the s3-spike precedent of keeping
+heavy/browser jobs out of per-push CI).
+
+**Risks / probes**
+
+- Fake-agent optimism: a scripted client that never misunderstands flatters
+  the 90% bar. Mitigate: scenario tasks include one underspecified prompt and
+  one hostile-content fixture per pack; the real-client smoke is reported
+  alongside, never merged into the hermetic percentage.
+- U11 recruitment is the schedule risk with no engineering workaround — start
+  logistics in Batch 7, not Batch 9 (D4).
+- "Identical results" across surfaces must respect determinism's exact terms
+  (same snapshot + options + pipeline version + deterministic strategy,
+  NFR-8): the contract test pins all four, or it compares nothing.
+
+## Batch sequence
+
+Batches follow the Phase 1 pattern: each lands behind green cloud CI
+(`just lint` → `just test` → `just gen`, `--locked`), updates
+`docs/phase2/PHASE2.md`'s run log (created at execution time, mirroring
+`PHASE1.md`), and names its evidence. Batches overlap where safe (roadmap);
+the dependency spine is: **Batch 0 specs/probes → Batch 1 iface+store → WS1/WS2
+platform → WS3 REST → everything that consumes REST**; WS4 (PG/S3) parallels
+from Batch 5 once the trait is stable.
+
+| Batch | Content (workstreams) | Exit evidence for the batch |
+|---|---|---|
+| **0 — Adopt & probe** | Spec-adoption PRs: P0/P1/P7 into `api-spec.md` (§2 ops, §4 tools/resources), `data-model.md`, `security-and-compliance.md` §10 (elicitation row) — or recorded deferrals (D3). **Spike S6**: rmcp 3.x MRTR/elicitation + ≥2 real clients (dated evidence). **Parquet probe** (D1), cron-crate check, `object_store` probe, PG dialect inventory, Python-transport probe (D5), Studio embed probe. All probe kill criteria recorded | Merged spec amendments (or deferral notes) + probe records with recommendations accepted/rejected. No code beyond spike branches-or-docs |
+| **1 — Platform foundation** | `nyx-iface` platform types (schedule/dataset/monitor/webhook/principal/budget/export/reprocess-if-adopted); store schema v4 (entities above) on SQLite + trait extraction begins (WS4 trait half); `nyx-jobs` lifecycle + scheduler cron; `nyx-auth` core (keys/scopes/budgets/audit) — WS1+WS2 on SQLite, owner mode only | Contract tests per WS1/WS2; v3→v4 migration read-back green in CI; `just gen` clean with new ops on all projections |
+| **2 — REST live** | WS3 full (`nyx-server` real handlers, SSE replay, idempotency, pagination, metrics, OpenAPI); `serve` as executor + scheduler-lease holder; WS2 middleware enforcing scopes on every route; WS8 incremental (`job ls/get/cancel/logs` real) | REST contract suite green; agent-loop pack **skeleton** (2 hermetic scenarios) green in dispatch job; security review of auth middleware before non-owner paths open |
+| **3 — Datasets out + monitors + webhooks** | Export formats incl. Parquet (post-probe); `nyx-monitors` diffing + RSS/Atom; webhook dispatcher HMAC/retries/dead-letter + owner-config `file:`/`command:`; P0 reprocess job kind (if adopted); WS8 `dataset/monitor/webhook/store/export` commands | WS1 acceptance suites (exports round-trip, webhook sink, monitor goldens); `nyx export --everything` round-trip on a fixture store |
+| **4 — MCP complete** | WS5 full tool set on stdio `--agent`; elicitation gate (if S6 passed); HTTP `/mcp` via serve; P7 resources (recall per probe). WS8 `auth` commands + hardened `mcp` CLI | WS5 suites green incl. elicitation (or documented fallback); tool-list snapshot diff reviewed; agent-loop skeleton now runs through the real MCP path |
+| **5 — Postgres + S3** | WS4 completion: PG schema/migrations/claims; `object_store` fs+S3 blob backends; CI service containers; compose smoke. Callers off the concrete SQLite type | Backend-parameterised contract suite green on SQLite+PG+MinIO; v3-fixture migration read-back on PG; compose smoke transcript |
+| **6 — SDKs** | WS6 both clients + launchers + SSE/webhook helpers; `sdks.yml` live-contract job | Live contract suites green vs ephemeral `nyx serve` (py 3.11–3.13, ts build+tests) |
+| **7 — Studio v0** | WS7 scaffold (Vite+React), four screens, server-mode login/CSRF, embed into `nyx-server`, `ui.yml`. U11 protocol drafted; developer rehearsal | `ui.yml` green (lint/build/serve-smoke); parity drift test; rehearsal < 10 min by a developer (not the scored run) |
+| **8 — CLI finish** | WS8 remainder (`schedule add` wizard, `auth`, `studio` opener, `plugin ls`, `doctor` extensions); `--profile` wiring (FR-41) | CLI contract suite green incl. exit-code table; embedded-vs-serve parity check green |
+| **9 — Verification & exit** | WS9 scored runs: full agent-loop pack, cross-surface contract test, MCP-vs-CLI experiment, U11 sessions with non-developer(s); security closeout review; NyxBench regression check; exit arbitration recorded in this file's successor run log | Exit-criteria evidence table (below) complete; residual risks recorded honestly (Phase 1 precedent: met-with-residual where the evidence says so) |
+
+## Exit-criteria mapping
+
+| Roadmap criterion (verbatim core) | Workstreams/batches | Evidence artefact |
+|---|---|---|
+| 1. U11 completed by a non-developer: form → scheduled crawl → CSV download, < 10 min, zero terminal | WS7 (Batch 7), WS9 protocol + scored runs (Batch 9) | `docs/phase2/u11-protocol.md` + dated run records (times, terminal-use attestation, moderator notes); CI rehearsal transcript as supporting (not substitute) evidence |
+| 2. MCP agent-loop pack green (≥90% task success, tokens/task below budget, budget stops runaway cleanly) | WS5 (Batch 4), WS2 budgets (Batch 1), WS9 pack (skeleton Batch 2, scored Batch 9) | `tests/agent_loop/` results + CI agent-loop job run links; budget-stop scenario transcript; real-client smoke transcript reported separately |
+| 3. Same job via CLI/REST/MCP/SDK/Studio — identical results, one audit trail | WS1–WS8 surface wiring (Batches 1–8), WS9 contract test (Batch 9) | `tests/cross_surface.rs` run + dataset content-hash comparison across the five submissions + audit-chain dump (job→page→snapshot) |
+
+Internal gates for every batch (not exit criteria, but merge blockers):
+`just lint` (fmt + clippy `-D warnings` + `scripts/check-deps.py`), `just test`
+(`--locked`), `just gen` clean; NyxBench nightly floors unregressed
+(`testing-and-benchmarks.md` §6.2 — throughput ≥98% of previous release);
+security review before Batch 4's elicitation/webhook powers are reachable from
+any non-owner surface.
+
+## Not Phase 2
+
+| Item | Home | Why |
+|---|---|---|
+| Cluster mode (`--mode cluster/worker`, coordinator, frontier redesign, heartbeats) | Phase 4 (FR-14) | Roadmap Phase 4: "cluster design first… currently undesigned". PG leases land in Phase 2; the cluster does not |
+| Browser sessions, action language beyond v0, profiles/vault, live view, HITL | Phase 3 (FR-21..26) | Roadmap Phase 3. Session REST/MCP routes are advertised `configuration_required` stubs in Phase 2; `screencast`/`profiles` capability flags stay false on Phase 1 evidence |
+| Extraction ladder completion (semantic/heuristic/LLM strategy, `answer` implementation, chunking completion FR-18) | Phase 3 (FR-15..19 full) | F1 ≥ 0.95 gate is Phase 3 exit criterion 1 |
+| Teach-by-example (P4) | Phase 3 Studio experiment | ≥90% held-out field-accuracy gate; usability-gated |
+| WASM plugin runtime, plugin index operation | Phase 5 (FR-43b) | v1 ships the `nyx-plugin-api` internal slot only (FR-43a) |
+| `nyx-erebus` stealth sidecar, CAPTCHA adapters | Phase 5 (FR-44) | Separate native artefact, counsel-gated; never in the default binary |
+| PDF parsing (FR-8), CDP attach-endpoint compat (FR-9), search provider adapters (FR-45 full), orgs/multi-tenancy (FR-35), session fleets (FR-27), OS-keychain vault (FR-26 full) | v2 / Phases 4–5 (§8 ledger) | Unchanged by Phase 2 |
+| Portable job bundles (P8) | Phase 2–3 disposition → earliest Phase 3 here | Not named in the roadmap Phase 2 bullets and not in any workstream above; requires its own adoption + threat pass (default-deny grants on import) |
+| Offline replay (P3), drift doctor (P9), embeddings (P10), archive-aware crawling (P6), visual monitor scoring | v1.1 / after P0+P4 / deferred / v2 plugin / v2 | Strategy dispositions; none gates Phase 2 exit |
+| Platform code-signing, Helm chart (official), principals admin UI | Phase 4 | Roadmap Phase 4 ops items; compose quickstart is the official deployment in Phase 2 |
+
+## Consolidated risks & mitigations
+
+| # | Risk | Mitigation (where owned) |
+|---|---|---|
+| R1 | Postgres dialect port drags (SQLite-isms from v1→v3 growth) | Batch 0 SQL inventory + per-backend DDL arrays; trait contract suite on both backends before callers migrate (WS4) |
+| R2 | rmcp elicitation/MRTR or client support absent | Spike S6 with kill criterion; WS5 fallback is Studio-side confirmation — exit criterion 2 does not depend on it (WS5, D2) |
+| R3 | Parquet crate fails licence/MSRV/size checks | Probe-gated adoption with hand-rolled fallback only if forced; exports are a job kind, so a late swap touches one module (WS1, D1) |
+| R4 | Studio half-working reputation harm (A6) / U11 gate failure | Scope locked to four screens; honest disabled states; U11 protocol rehearsed by developer first, scored by non-developer(s) (WS7/WS9, D4) |
+| R5 | New privileged surfaces (webhooks, elicitation, Studio auth) ship a Phase-1-style Gate-A gap | No-power-before-review rule: grant check + audit + fail-closed first, security review at Batch 2 (WS2) and Batch 4 (WS5) gates |
+| R6 | Budget accounting gaps (submit-time only) | Per-claim/per-page accounting points from the Phase 1 driver; runaway-loop scenario is a named WS9 test (WS2) |
+| R7 | Store hot-path regression from trait/schema-v4 work (throughput is a §6 gate) | NyxBench nightly floors watched per batch; v4 migration additive; PG work isolated behind the trait (WS1/WS4) |
+| R8 | CI cost/flake from service containers, UI build, live SDK/agent jobs | Path-filtered + dispatch/weekly tiers per Phase 1 CI-diet precedent; per-push gate stays lint+msrv+ubuntu test+gen (WS4/WS6/WS7/WS9) |
+| R9 | Scope colonisation by Phase 3 items (sessions, ladder completion, teach-by-example) | §Not Phase 2 table is normative for the exit arbitration; session routes stub-honest at `configuration_required` |
+
+## Open owner decisions
+
+Genuinely blocking or scope-changing; everything else is decided by the specs
+cited above. (D-numbers are referenced from the workstreams.)
+
+- **D1 — Parquet dependency acceptability (blocks WS1 export completion).**
+  Accept a new Apache-2.0-compat-checked `parquet`-crate dependency if the
+  Batch 0 probe passes (licence via `cargo deny`, MSRV, size, streaming API)?
+  Recommendation: yes, probe-gated. Without it, Parquet slips and FR-30 is
+  met only for JSONL/CSV — that would need recording as a Phase 2 residual.
+- **D2 — Elicitation fallback.** If Spike S6 finds rmcp/client elicitation
+  absent, accept the P1 kill criterion (Studio-side confirmation only,
+  fail-closed on MCP for privileged actions) for Phase 2, revisiting when
+  client support lands?
+- **D3 — Adopt P0/P1/P7 into specs now?** Batch 0 assumes spec amendments
+  (`api-spec.md` §2/§4, `data-model.md`, security §10) adopting offline
+  reprocessing, the elicitation gate, and web-memory resources/recall before
+  code. Alternatively defer any/all to Phase 3 and strike them from Phase 2
+  scope. Recommendation: adopt P1 (subject to S6) + P7 resources; adopt P0
+  only with its spec text in Batch 0; `recall` rides the FTS probe.
+- **D4 — U11 logistics (blocks exit criterion 1).** Who recruits the
+  non-developer participant(s) (recommendation: 3–5, minimum 1 completing),
+  who moderates, remote or in-person, consent/recording/data-handling terms,
+  and when. This is owner time, not engineering time — start in Batch 7.
+- **D5 — Python SDK transport dependency.** Accept `httpx` (sync+async) into
+  the currently zero-dependency `nyx-py`, probe-gated on licence/MSRV?
+  Recommendation: yes. Fallback: stdlib sync reference client.
+- **D6 — Studio schedule-editor field scope.** Which op specs does the v0 form
+  expose (recommendation: crawl only — seeds, include/exclude, limits,
+  dataset, cron/interval — matching the U11 script exactly)? Every extra field
+  is U11 risk.
+- **D7 — Backend CI spend.** Postgres + MinIO service containers on a
+  path-filtered job (Batch 5): accept the minutes/flake budget, with the
+  Phase 1 diet pattern (weekly/dispatch tiering) if per-push cost bites?
+- **D8 — Honest Phase 3 stubs on REST/MCP.** Sessions (and `answer`/`search`)
+  advertised but `configuration_required` (503) through Phase 2 — accept this
+  interruption of "all §3 endpoints" being *executable*, in exchange for never
+  hiding catalogue entries?
+- **D9 — MCP-vs-CLI experiment pre-commit.** Agree now that a <20% MCP margin
+  demotes MCP from wedge to adapter-among-equals for Phase 3 resourcing
+  (strategy §2b.3), so the Batch 9 result is acted on either way?
+- **D10 — Export secret-scan scope.** Quarantine behaviour for scanned exports
+  (security T4): block-and-report vs warn-and-deliver for CSV/Parquet (the
+  scan is regex-class heuristics — false positives on legitimate product data
+  are plausible). Recommendation: block with a named finding list + owner
+  override recorded in audit; confirm or adjust.
+
+## Assumptions and constraints
+
+- Verification is cloud-only: no local `cargo build/test` on the maintainer
+  machine; every batch's evidence is a GitHub Actions run link (`just lint` /
+  `just test` / `just gen` per the repo `AGENTS.md` commands block).
+- `nyx-iface` default features stay serde/schemars-only (utoipa opt-in for
+  `nyx-server`; tokio never enters it) — new platform types follow the same rule.
+- Dependency direction enforced by `scripts/check-deps.py`: surfaces → iface →
+  platform → engine → store; new documented edges expected: `nyx-jobs →
+  nyx-crawl` (downward, job execution), `nyx-server → nyx-mcp` (serve hosts
+  `/mcp`), `nyx-monitors → nyx-jobs` (existing exception). No other lateral edges.
+- Determinism terms unchanged (NFR-8): same snapshot + options (incl.
+  recipe/plugin hashes) + pipeline version + deterministic strategy. P0
+  reprocessing and cross-surface identity (criterion 3) are stated in exactly
+  these terms.
+- Identities never merge; page content is always `source_trust:
+  untrusted_web_content` and never authorises tools, credentials, scopes,
+  private hosts, or `evaluate` — including inside elicitation prompts and
+  Studio previews.
+- Versions named in specs but not re-verified here (rmcp 3.x line, sqlx 0.9.x,
+  chromiumoxide `=0.9.1`, generator pins in `scripts/gen.sh`) are re-verified
+  on crates.io/docs.rs at the batch that touches them, date-stamped in the
+  implementing PR — the planning environment had no registry access on
+  15 Dec 2026, so this plan asserts no unverified version or licence facts.
+
+## Owner decisions (15 Dec 2026)
+
+Recorded at Batch 0 integration (15 Dec 2026). These decisions resolve
+the open questions above; where they differ from a recommendation in the
+planner text, this section governs.
+
+- **D3 — Adopt P0, P1, P7.** Offline reprocessing (P0), the MCP
+  elicitation gate (P1), and web memory/recall (P7) are adopted into
+  Phase 2 scope and into the canonical specs in Batch 0 (see Step 2
+  amendments), subject to the probe kill criteria in `batch0-probes.md`.
+- **D1 — Dependencies blanket-approved, licence-clean.** New
+  dependencies are approved in principle provided they are
+  licence-clean for this Apache-2.0 project (Apache-2.0/MIT-compatible
+  only, verified per crate in the Batch 0 probes and again at
+  implementation time via the workspace licence gate).
+- **D4 — U11 exit criterion via scripted smoke substitute.** The U11
+  exit criterion is pursued via a scripted smoke substitute for
+  evidence; the criterion itself is recorded **UNMET** pending a real
+  non-developer run. The roadmap wording is preserved verbatim in the
+  exit table — it is not rewritten to match the substitute.
+- **D7 — Postgres/MinIO CI service containers approved.**
+  Dispatch/weekly-gated (path-filtered), per the Phase 1 CI diet.
+- **D2 (orchestrator-decided) — Elicitation fallback = fail-closed.**
+  No confirmation → no action. The Studio confirmation UI is the
+  manual path. Applies if Spike S6 finds no viable client path.
+- **D5 (orchestrator-decided) — Python `httpx` approved subject to
+  probe** (licence/MSRV), for the sync+async SDK transport.
+- **D6 (orchestrator-decided) — Schedule-editor fields:** cron/interval
+  + op + dataset + advanced spec-JSON. No broader field set in v0.
+- **D8 (orchestrator-decided) — Session routes:** Phase 2 session
+  routes return `configuration_required` (503) honestly; sessions are
+  Phase 3.
+- **D9 (orchestrator-decided) — MCP-vs-CLI experiment pre-commit:** if
+  the CLI-skill composite is within 20% of MCP, MCP investment demotes
+  to spec-minimum maintenance.
+- **D10 (orchestrator-decided) — Export secret scan:** exports scan for
+  secret-like patterns and quarantine (fail the export with a
+  diagnostic) by default.
