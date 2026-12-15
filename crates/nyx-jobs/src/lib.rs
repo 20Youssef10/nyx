@@ -17,7 +17,7 @@ use nyx_auth::{require_scope, scopes, AuthError, PrincipalService};
 use nyx_crawl::driver::{run_batch, run_crawl, CrawlConfig};
 use nyx_fetch::FetchOptions;
 use nyx_iface::{JobState, JobStats, JobStatus, Principal};
-use nyx_store::{now_unix, JobRecord, ScheduleRecord, StateStore, Store, StoreError};
+use nyx_store::{now_unix, JobRecord, ScheduleRecord, Store, StoreError};
 use serde_json::Value;
 
 /// Crate name, for diagnostics wiring.
@@ -388,7 +388,7 @@ impl JobService {
                 }
                 let stats = run_crawl(&self.store, &rec.id, &seeds, &ccfg, owner)
                     .await
-                    .map_err(|e| ExecutionFailure::driver(e))?;
+                    .map_err(ExecutionFailure::driver)?;
                 Ok((stats.pages_done, stats.pages_failed, stats.dataset_items))
             }
             "scrape.batch" | "extract.batch" => {
@@ -421,7 +421,7 @@ impl JobService {
                 }
                 let stats = run_batch(&self.store, &rec.id, &urls, &ccfg, owner)
                     .await
-                    .map_err(|e| ExecutionFailure::driver(e))?;
+                    .map_err(ExecutionFailure::driver)?;
                 Ok((stats.pages_done, stats.pages_failed, stats.dataset_items))
             }
             other => Err(ExecutionFailure {
