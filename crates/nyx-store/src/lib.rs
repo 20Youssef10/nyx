@@ -183,6 +183,15 @@ pub struct FrontierCounts {
     pub failed: i64,
 }
 
+/// Result of [`Store::health`] (missing-blob sweep).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoreHealth {
+    /// Total snapshot rows.
+    pub snapshot_rows: u64,
+    /// Snapshot rows whose blob file is missing on disk.
+    pub missing_blobs: u64,
+}
+
 /// SQLite-backed spike store. One `Store` per process personality; several
 /// processes may share one database file (WAL arbitrates).
 #[derive(Clone)]
@@ -508,7 +517,12 @@ impl Store {
                 .await
                 .map_err(StoreError::Io)?;
             file.write_all(bytes).await.map_err(StoreError::Io)?;
-            file.sync_all().await.map_err(StoreError::Io)?;
+            // No per-blob fsync (R3d, Batch 1.5): rename-only publish.
+            // Process-crash safety is unchanged (temp+rename is atomic
+            // and the DB transaction commits only after the rename);
+            // the power-loss window widens — after an OS crash a
+            // committed snapshot row may reference a lost/partial blob.
+            // `health()` sweeps and counts exactly that at startup.
             drop(file);
             if abs.exists() {
                 let _ = tokio::fs::remove_file(&tmp).await;
@@ -1741,6 +1755,30 @@ impl Store {
             FireOutcome::Fired(n) => Ok(n),
             FireOutcome::LeaseLost => Err(StoreError::LeaseLost),
         })?
+    }
+
+    /// Startup integrity sweep (R3d): counts snapshot rows whose blob
+    /// file is missing — the observable residue of the power-loss
+    /// window accepted when per-blob fsync was dropped. Process-crash
+    /// safety never depended on fsync (rename-before-tx ordering).
+    pub async fn health(&self) -> Result<StoreHealth, StoreError> {
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT blob_relpath FROM snapshots ORDER BY snapshot_id")
+                .fetch_all(&self.pool)
+                .await?;
+        let mut missing_blobs = 0u64;
+        for relpath in &rows {
+            if !tokio::fs::try_exists(self.blobs_dir.join(relpath))
+                .await
+                .unwrap_or(false)
+            {
+                missing_blobs += 1;
+            }
+        }
+        Ok(StoreHealth {
+            snapshot_rows: rows.len() as u64,
+            missing_blobs,
+        })
     }
 
     /// `PRAGMA integrity_check` result (`"ok"` when healthy).

@@ -128,3 +128,18 @@ Per criterion (`crates/nyx-store/tests/spike_s1.rs`):
 **Status:** prototype implemented and evidenced as above (14 Dec 2026).
 S1/Phase 1 **exit is not declared here** — that waits for integration
 review of QA + security closure.
+
+## Addendum (15 Dec 2026, Batch 1.5 R3d): blob fsync dropped
+
+S1's kill-9 guarantees are *process-crash* guarantees. Per-blob
+`fsync` before rename bought power-loss durability only, at
+~15 worker-ms/page measured on the throughput path (blob phase
+59% of store time in the R3 probe). `put_blob` is now rename-only
+(temp file + atomic rename; the DB transaction still commits only
+after the rename, and a crash before commit orphans the blob for
+GC rather than dangling a row). The accepted power-loss window —
+a committed snapshot row whose blob was lost in an OS crash before
+page-cache writeback — is made observable by `Store::health()`
+(missing-blob count, swept at crawl startup in `crawl_seeds`).
+Reinstating fsync is a one-line reversal if a deployment ever
+requires power-loss durability over throughput.

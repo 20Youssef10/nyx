@@ -959,6 +959,19 @@ pub async fn crawl_seeds(
     }
     let store = Store::connect(store_path).await?;
     store.init_schema().await?;
+    // Startup integrity sweep (R3d): flag snapshot rows with missing
+    // blobs (power-loss window accepted when per-blob fsync was
+    // dropped; process-crash safety does not depend on fsync).
+    match store.health().await {
+        Ok(health) if health.missing_blobs > 0 => {
+            eprintln!(
+                "warning: store health: {} of {} snapshot blobs missing",
+                health.missing_blobs, health.snapshot_rows
+            );
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("warning: store health sweep failed: {e}"),
+    }
     let owner = format!("cli-{}", std::process::id());
     nyx_crawl::driver::run_crawl(&store, job_id, seeds, cfg, &owner).await
 }
