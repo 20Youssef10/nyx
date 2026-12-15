@@ -399,6 +399,7 @@ async fn process_claim(
                             status: Some(i64::from(fetched.status)),
                         },
                         dataset: None,
+                        payload: None,
                         snapshot: None,
                         event: None,
                         links: &[],
@@ -441,13 +442,19 @@ async fn process_claim(
             // Batch 1 (extract.batch): run the schema ladder per page
             // when configured. Records are validated here; persistence
             // rides the dataset payload work in Batch 3 (see field docs).
+            // Batch 3: when a schema is configured, the first ladder
+            // record (if any) becomes the dataset item payload.
+            let mut dataset_payload: Option<String> = None;
             if let Some(schema) = &cfg.extract_schema {
-                let _record_outcome = nyx_extract::extract_record(
+                let record_outcome = nyx_extract::extract_record(
                     &html,
                     Some(&fetched.final_url),
                     schema,
                     cfg.extract_strategy.as_deref().unwrap_or("auto"),
                 );
+                if let Some(first) = record_outcome.records.first() {
+                    dataset_payload = serde_json::to_string(&first.data).ok();
+                }
             }
             let simhash = simhash_of_text(&extraction.markdown);
             // Links folded into the completion tx below. Depth/scope
@@ -493,6 +500,7 @@ async fn process_claim(
                         simhash,
                     },
                     dataset: Some(&shared.dataset),
+                    payload: dataset_payload.as_deref(),
                     snapshot,
                     event: None,
                     links: &new_urls,
@@ -534,6 +542,7 @@ async fn process_claim(
                         status: None,
                     },
                     dataset: None,
+                    payload: None,
                     snapshot: None,
                     event: None,
                     links: &[],

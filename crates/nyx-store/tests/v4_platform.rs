@@ -164,6 +164,9 @@ async fn platform_crud_round_trips() {
     // --- monitors + diffs ---
     store
         .create_monitor(&MonitorRecord {
+            check_interval_secs: 3600,
+            last_checked_at: None,
+            last_error: None,
             id: "mon_1".into(),
             targets: vec!["https://example.com/".into()],
             threshold: 3,
@@ -197,6 +200,8 @@ async fn platform_crud_round_trips() {
             url: "https://example.com/hook".into(),
             events: vec!["job.completed".into()],
             secret_hash: "verifier".into(),
+            secret: "test-secret".into(),
+            allow_private: false,
             enabled: true,
             created_at: T0,
         })
@@ -270,5 +275,101 @@ async fn platform_crud_round_trips() {
     let auth: Box<dyn AuthStore> = Box::new(store.clone());
     assert_eq!(state.list_jobs(10, None).await.unwrap().len(), 1);
     assert_eq!(auth.list_audit(10).await.unwrap().len(), 1);
+    cleanup(&db);
+}
+
+#[tokio::test]
+async fn v4_database_upgrades_to_v5() {
+    // Minimal v4-shaped DB (migrations 1..4 applied, old-shape
+    // dataset_items/monitors/webhooks), then init applies only v5.
+    let db = temp_db("v5up");
+    {
+        let store = Store::connect(&db).await.unwrap();
+        let pool = store.pool().clone();
+        for stmt in [
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
+            "CREATE TABLE jobs (id TEXT PRIMARY KEY, op TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued', spec TEXT NOT NULL DEFAULT '{}', idempotency_key TEXT UNIQUE, submitted_by TEXT, dataset TEXT, lease_owner TEXT, lease_until INTEGER, heartbeat_at INTEGER, fencing_token INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+            "CREATE TABLE schedules (id TEXT PRIMARY KEY, op TEXT NOT NULL, spec TEXT NOT NULL DEFAULT '{}', cron_expr TEXT, every_seconds INTEGER, dataset TEXT, next_due INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE dataset_items (job_id TEXT NOT NULL, dataset TEXT NOT NULL, url_key TEXT NOT NULL, snapshot_id TEXT NOT NULL, seq INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (job_id, url_key))",
+            "CREATE TABLE seq_counters (scope TEXT PRIMARY KEY, next INTEGER NOT NULL)",
+            "CREATE TABLE monitors (id TEXT PRIMARY KEY, targets_json TEXT NOT NULL DEFAULT '[]', threshold INTEGER NOT NULL DEFAULT 3, webhook_id TEXT, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL)",
+            "CREATE TABLE webhooks (id TEXT PRIMARY KEY, url TEXT NOT NULL, events_json TEXT NOT NULL DEFAULT '[]', secret_hash TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL)",
+            "INSERT INTO schema_migrations VALUES (1,1),(2,1),(3,1),(4,1)",
+            "INSERT INTO jobs(id, op, spec, created_at, updated_at) VALUES('job-v4','crawl','{}',100,100)",
+            "INSERT INTO dataset_items(job_id, dataset, url_key, snapshot_id, seq, created_at) VALUES('job-v4','docs','https://example.com/','sha256:x',1,100)",
+            "INSERT INTO monitors(id, targets_json, threshold, webhook_id, enabled, created_at) VALUES('mon-v4','[]',3,NULL,1,100)",
+            "INSERT INTO webhooks(id, url, events_json, secret_hash, enabled, created_at) VALUES('wh-v4','https://example.com/h','[]','h',1,100)",
+        ] {
+            sqlx::query(stmt).execute(&pool).await.unwrap();
+        }
+    }
+    let store = Store::connect(&db).await.unwrap();
+    store.init_schema().await.unwrap();
+    store.init_schema().await.unwrap();
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(versions, vec![1, 2, 3, 4, 5]);
+
+    let mon = store.get_monitor("mon-v4").await.unwrap().expect("monitor");
+    assert_eq!(mon.check_interval_secs, 3600);
+    assert_eq!(mon.last_checked_at, None);
+    let items = store
+        .list_dataset_items_page("docs", None, 10)
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].payload, None);
+
+    assert!(store
+        .append_dataset_item_with_payload(
+            "job-v4",
+            "docs",
+            "https://example.com/a",
+            "sha256:y",
+            Some("{\"title\":\"A\"}"),
+            200,
+        )
+        .await
+        .unwrap());
+    assert_eq!(store.dataset_item_count("docs").await.unwrap(), 2);
+
+    store
+        .create_recipe(&nyx_store::RecipeRecord {
+            id: "rec_1".into(),
+            name: "titles".into(),
+            schema_json: "{\"type\":\"object\"}".into(),
+            created_at: 200,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_recipe("rec_1").await.unwrap().unwrap().name,
+        "titles"
+    );
+
+    store
+        .create_delivery(&nyx_store::DeliveryRecord {
+            id: "whd_1".into(),
+            webhook_id: "wh-v4".into(),
+            event: "job.completed".into(),
+            payload_json: "{}".into(),
+            attempts: 0,
+            last_status: 0,
+            created_at: 200,
+            delivered_at: None,
+        })
+        .await
+        .unwrap();
+    assert!(store
+        .update_delivery("whd_1", 1, 200, Some(201))
+        .await
+        .unwrap());
+    let deliveries = store.list_deliveries("wh-v4", 10).await.unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].delivered_at, Some(201));
+    assert_eq!(store.delete_old_deliveries(1000).await.unwrap(), 1);
     cleanup(&db);
 }

@@ -39,7 +39,7 @@ async fn schema_versions_apply_in_order_and_idempotently() {
             .fetch_all(store.pool())
             .await
             .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5]);
     for table in ["snapshots", "pages", "frontier"] {
         let name: Option<String> =
             sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1")
@@ -336,6 +336,7 @@ async fn complete_page_atomic_and_stale_claim_is_noop() {
             owner: "worker-a",
             outcome: &outcome,
             dataset: Some("ds5"),
+            payload: None,
             snapshot: Some(nyx_store::PageSnapshot {
                 snapshot_id: &blob_id,
                 content_type: Some("text/html"),
@@ -384,6 +385,7 @@ async fn complete_page_atomic_and_stale_claim_is_noop() {
             owner: "worker-a",
             outcome: &outcome,
             dataset: Some("ds5"),
+            payload: None,
             snapshot: None,
             event: Some(("page", "{}")),
             links: &[],

@@ -269,6 +269,12 @@ pub struct MonitorRecord {
     pub enabled: bool,
     /// Creation time (unix seconds).
     pub created_at: i64,
+    /// Monitor check interval (seconds; default 3600, v5 additive).
+    pub check_interval_secs: i64,
+    /// Last check time (unix seconds), when checked.
+    pub last_checked_at: Option<i64>,
+    /// Last check error, when the most recent check failed.
+    pub last_error: Option<String>,
 }
 
 /// A diff event row (FR-32).
@@ -300,8 +306,15 @@ pub struct WebhookRecord {
     pub url: String,
     /// Subscribed event names.
     pub events: Vec<String>,
-    /// Stored secret verifier (never the plaintext secret).
+    /// sha256 fingerprint of the secret (display/lookup only).
     pub secret_hash: String,
+    /// HMAC signing secret (plaintext, local DB file trust boundary —
+    /// security spec is silent on webhook-secret storage; Batch 3
+    /// records the tradeoff in docs/phase2. NEVER returned by APIs).
+    pub secret: String,
+    /// Registration-time entitlement: delivery may target private
+    /// hosts (principal held `net:private` at registration).
+    pub allow_private: bool,
     /// Whether enabled.
     pub enabled: bool,
     /// Creation time (unix seconds).
@@ -419,6 +432,85 @@ pub struct JobEventRecord {
     /// Event payload (JSON text).
     pub payload: String,
     /// Append time (unix seconds).
+    pub created_at: i64,
+}
+
+/// One dataset item (export/reprocess read shape).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatasetItemRecord {
+    /// Per-job append sequence.
+    pub seq: i64,
+    /// Canonical URL key.
+    pub url_key: String,
+    /// Snapshot the item derives from.
+    pub snapshot_id: String,
+    /// Extraction payload JSON, when the producing op recorded one
+    /// (extract.batch / reprocess; crawl markdown rows are NULL).
+    pub payload: Option<String>,
+    /// Append time (unix seconds).
+    pub created_at: i64,
+}
+
+/// One webhook delivery attempt-chain row (Batch 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryRecord {
+    /// Delivery identifier (`whd_…`, also the `X-Nyx-Delivery-Id`).
+    pub id: String,
+    /// Target webhook registration.
+    pub webhook_id: String,
+    /// Event kind delivered.
+    pub event: String,
+    /// Canonical payload JSON sent.
+    pub payload_json: String,
+    /// Attempts made (1..=5 once finished).
+    pub attempts: i64,
+    /// Last HTTP status (0 = transport error).
+    pub last_status: i64,
+    /// Creation time (unix seconds).
+    pub created_at: i64,
+    /// Success time when delivered (2xx), else `None` (dead-lettered
+    /// or in flight).
+    pub delivered_at: Option<i64>,
+}
+
+/// An extraction recipe row (minimal, for reprocess `recipe_id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipeRecord {
+    /// Recipe identifier.
+    pub id: String,
+    /// Human-readable name.
+    pub name: String,
+    /// JSON Schema (draft 2020-12) the recipe applies.
+    pub schema_json: String,
+    /// Creation time (unix seconds).
+    pub created_at: i64,
+}
+
+/// Latest page baseline for one URL (monitor comparisons).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageBaseline {
+    /// Snapshot id of the latest capture.
+    pub snapshot_id: String,
+    /// SimHash-64 (unsigned; stored bit-cast).
+    pub simhash: u64,
+    /// Final URL after redirects.
+    pub final_url: String,
+    /// HTTP status.
+    pub status: i64,
+}
+
+/// A snapshot row (artifact download metadata).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRecord {
+    /// Content-addressed snapshot id.
+    pub snapshot_id: String,
+    /// Content type recorded at insert.
+    pub content_type: Option<String>,
+    /// Size in bytes.
+    pub size_bytes: i64,
+    /// Blob path relative to the blobs dir.
+    pub blob_relpath: String,
+    /// Creation time (unix seconds).
     pub created_at: i64,
 }
 
@@ -642,6 +734,31 @@ const SCHEMA_V4: [&str; 13] = [
     "CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at)",
 ];
 
+/// v5 (Phase 2 Batch 3): dataset item payloads, webhook deliveries,
+/// recipes (reprocess lookup), monitor scheduling columns are added
+/// via guarded ALTERs in `init_schema` (SQLite cannot add columns via
+/// CREATE IF NOT EXISTS on existing tables).
+const SCHEMA_V5: [&str; 4] = [
+    "CREATE TABLE IF NOT EXISTS deliveries (
+        id TEXT PRIMARY KEY,
+        webhook_id TEXT NOT NULL REFERENCES webhooks(id),
+        event TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_status INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        delivered_at INTEGER
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_deliveries_webhook ON deliveries(webhook_id, created_at)",
+    "CREATE TABLE IF NOT EXISTS recipes (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        schema_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_deliveries_created ON deliveries(created_at)",
+];
+
 /// Snapshot-row parameters for [`Store::complete_page`]: the blob
 /// file must already exist (written by [`Store::put_blob`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -666,6 +783,9 @@ pub struct CompletePage<'a> {
     pub outcome: &'a FrontierOutcome,
     /// Dataset to append on Success; `None` skips the append.
     pub dataset: Option<&'a str>,
+    /// Extraction payload JSON stored on the dataset item (Batch 3;
+    /// `None` = NULL payload, the crawl-markdown behaviour).
+    pub payload: Option<&'a str>,
     /// Snapshot row to insert (Success only, when a body was stored).
     pub snapshot: Option<PageSnapshot<'a>>,
     /// Optional `job_events` (kind, payload) recorded in the same
@@ -731,6 +851,9 @@ fn monitor_row(r: &sqlx::sqlite::SqliteRow) -> MonitorRecord {
         webhook_id: r.get("webhook_id"),
         enabled: r.get::<i64, _>("enabled") != 0,
         created_at: r.get("created_at"),
+        check_interval_secs: r.get("check_interval_secs"),
+        last_checked_at: r.get("last_checked_at"),
+        last_error: r.get("last_error"),
     }
 }
 
@@ -740,6 +863,8 @@ fn webhook_row(r: &sqlx::sqlite::SqliteRow) -> WebhookRecord {
         url: r.get("url"),
         events: serde_json::from_str(&r.get::<String, _>("events_json")).unwrap_or_default(),
         secret_hash: r.get("secret_hash"),
+        secret: r.get("secret"),
+        allow_private: r.get::<i64, _>("allow_private") != 0,
         enabled: r.get::<i64, _>("enabled") != 0,
         created_at: r.get("created_at"),
     }
@@ -939,6 +1064,37 @@ impl SqliteStore {
                 }
                 sqlx::query(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(4, ?1)",
+                )
+                .bind(now_unix())
+                .execute(&pool)
+                .await?;
+            }
+            if !applied.contains(&5) {
+                // v5 additive columns (guarded by pragma inspection so
+                // the branch is idempotent even if a previous attempt
+                // died mid-way; schema_migrations gates the common case).
+                for (table, col, ddl) in [
+                    ("dataset_items", "payload", "ALTER TABLE dataset_items ADD COLUMN payload TEXT"),
+                    ("monitors", "check_interval_secs", "ALTER TABLE monitors ADD COLUMN check_interval_secs INTEGER NOT NULL DEFAULT 3600"),
+                    ("monitors", "last_checked_at", "ALTER TABLE monitors ADD COLUMN last_checked_at INTEGER"),
+                    ("monitors", "last_error", "ALTER TABLE monitors ADD COLUMN last_error TEXT"),
+                    ("webhooks", "secret", "ALTER TABLE webhooks ADD COLUMN secret TEXT NOT NULL DEFAULT ''"),
+                    ("webhooks", "allow_private", "ALTER TABLE webhooks ADD COLUMN allow_private INTEGER NOT NULL DEFAULT 0"),
+                ] {
+                    let cols: Vec<String> = sqlx::query_scalar(&format!(
+                        "SELECT name FROM pragma_table_info('{table}')"
+                    ))
+                    .fetch_all(&pool)
+                    .await?;
+                    if !cols.iter().any(|c| c == col) {
+                        sqlx::query(ddl).execute(&pool).await?;
+                    }
+                }
+                for stmt in SCHEMA_V5 {
+                    sqlx::query(stmt).execute(&pool).await?;
+                }
+                sqlx::query(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(5, ?1)",
                 )
                 .bind(now_unix())
                 .execute(&pool)
@@ -1410,6 +1566,7 @@ impl SqliteStore {
         let owner = input.owner.to_string();
         let outcome = input.outcome.clone();
         let dataset = input.dataset.map(str::to_string);
+        let payload = input.payload.map(str::to_string);
         let snapshot = input.snapshot.as_ref().map(|snap| {
             (
                 snap.snapshot_id.to_string(),
@@ -1429,6 +1586,7 @@ impl SqliteStore {
             let owner = owner.clone();
             let outcome = outcome.clone();
             let dataset = dataset.clone();
+            let payload = payload.clone();
             let snapshot = snapshot.clone();
             let snapshot_relpath = snapshot_relpath.clone();
             let event = event.clone();
@@ -1595,14 +1753,15 @@ impl SqliteStore {
                     .await?;
                     let seq: i64 = seq_row.get("next");
                     let res = sqlx::query(
-                        "INSERT OR IGNORE INTO dataset_items(job_id, dataset, url_key, snapshot_id, seq, created_at) \
-                         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                        "INSERT OR IGNORE INTO dataset_items(job_id, dataset, url_key, snapshot_id, seq, payload, created_at) \
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     )
                     .bind(job_id)
                     .bind(dataset_name)
                     .bind(url)
                     .bind(snapshot_id.as_deref().unwrap_or_default())
                     .bind(seq)
+                    .bind(&payload)
                     .bind(now)
                     .execute(&mut *tx)
                     .await?;
@@ -1932,34 +2091,108 @@ impl SqliteStore {
         snapshot_id: &str,
         now: i64,
     ) -> Result<bool, StoreError> {
+        self.append_dataset_item_with_payload(job_id, dataset, url_key, snapshot_id, None, now)
+            .await
+    }
+
+    /// Append one dataset item with an optional extraction payload
+    /// (Batch 3: extract.batch / reprocess rows carry payload JSON;
+    /// crawl markdown rows keep NULL via [`SqliteStore::append_dataset_item`]).
+    pub async fn append_dataset_item_with_payload(
+        &self,
+        job_id: &str,
+        dataset: &str,
+        url_key: &str,
+        snapshot_id: &str,
+        payload: Option<&str>,
+        now: i64,
+    ) -> Result<bool, StoreError> {
         let _guard = self.write_lock.lock().await;
         let pool = self.pool.clone();
-        let (job_id, dataset, url_key, snapshot_id) = (
+        let (job_id, dataset, url_key, snapshot_id, payload) = (
             job_id.to_string(),
             dataset.to_string(),
             url_key.to_string(),
             snapshot_id.to_string(),
+            payload.map(str::to_string),
         );
         let scope = format!("dataset:{job_id}");
         let affected = self
-            .retry_busy(|| async {
-                let seq = Self::alloc_seq(&pool, &scope).await?;
-                let res = sqlx::query(
-                    "INSERT OR IGNORE INTO dataset_items(job_id, dataset, url_key, snapshot_id, seq, created_at) \
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                )
-                .bind(&job_id)
-                .bind(&dataset)
-                .bind(&url_key)
-                .bind(&snapshot_id)
-                .bind(seq)
-                .bind(now)
-                .execute(&pool)
-                .await?;
-                Ok::<u64, sqlx::Error>(res.rows_affected())
+            .retry_busy(move || {
+                let pool = pool.clone();
+                let job_id = job_id.clone();
+                let scope = scope.clone();
+                let dataset = dataset.clone();
+                let url_key = url_key.clone();
+                let snapshot_id = snapshot_id.clone();
+                let payload = payload.clone();
+                async move {
+                    let seq = Self::alloc_seq(&pool, &scope).await?;
+                    let res = sqlx::query(
+                        "INSERT OR IGNORE INTO dataset_items(job_id, dataset, url_key, snapshot_id, seq, payload, created_at) \
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    )
+                    .bind(&job_id)
+                    .bind(&dataset)
+                    .bind(&url_key)
+                    .bind(&snapshot_id)
+                    .bind(seq)
+                    .bind(&payload)
+                    .bind(now)
+                    .execute(&pool)
+                    .await?;
+                    Ok::<u64, sqlx::Error>(res.rows_affected())
+                }
             })
             .await?;
         Ok(affected == 1)
+    }
+
+    /// Items in a dataset (by name), across all producing jobs.
+    pub async fn dataset_item_count(&self, dataset: &str) -> Result<i64, StoreError> {
+        let row = sqlx::query("SELECT COUNT(*) AS n FROM dataset_items WHERE dataset = ?1")
+            .bind(dataset)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.get("n"))
+    }
+
+    /// Keyset page of dataset items in stable append order
+    /// `(created_at, seq, url_key)`; `after` is the last row's key.
+    /// Backs REST item streaming + exports (Batch 3).
+    pub async fn list_dataset_items_page(
+        &self,
+        dataset: &str,
+        after: Option<(i64, i64, String)>,
+        limit: usize,
+    ) -> Result<Vec<DatasetItemRecord>, StoreError> {
+        let (a_created, a_seq, a_url) = match &after {
+            Some((c, sq, u)) => (Some(*c), Some(*sq), Some(u.clone())),
+            None => (None, None, None),
+        };
+        let rows = sqlx::query(
+            "SELECT seq, url_key, snapshot_id, payload, created_at FROM dataset_items \
+             WHERE dataset = ?1 \
+               AND (?2 IS NULL OR (created_at, seq, url_key) > (?2, ?3, ?4)) \
+             ORDER BY created_at ASC, seq ASC, url_key ASC LIMIT ?5",
+        )
+        .bind(dataset)
+        .bind(a_created)
+        .bind(a_seq)
+        .bind(a_url)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| DatasetItemRecord {
+                seq: r.get("seq"),
+                url_key: r.get("url_key"),
+                snapshot_id: r.get("snapshot_id"),
+                payload: r.get("payload"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
     }
 
     /// Number of dataset items appended for a job.
@@ -2702,14 +2935,17 @@ impl SqliteStore {
             let rec = rec.clone();
             async move {
                 sqlx::query(
-                    "INSERT OR REPLACE INTO monitors(id, targets_json, threshold, webhook_id, enabled, created_at) \
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT OR REPLACE INTO monitors(id, targets_json, threshold, webhook_id, enabled, check_interval_secs, last_checked_at, last_error, created_at) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )
                 .bind(&rec.id)
                 .bind(serde_json::to_string(&rec.targets).unwrap_or_else(|_| "[]".into()))
                 .bind(rec.threshold as i64)
                 .bind(&rec.webhook_id)
                 .bind(i64::from(rec.enabled))
+                .bind(rec.check_interval_secs)
+                .bind(rec.last_checked_at)
+                .bind(&rec.last_error)
                 .bind(rec.created_at)
                 .execute(&pool)
                 .await?;
@@ -2793,13 +3029,15 @@ impl SqliteStore {
             let rec = rec.clone();
             async move {
                 sqlx::query(
-                    "INSERT OR REPLACE INTO webhooks(id, url, events_json, secret_hash, enabled, created_at) \
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT OR REPLACE INTO webhooks(id, url, events_json, secret_hash, secret, allow_private, enabled, created_at) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )
                 .bind(&rec.id)
                 .bind(&rec.url)
                 .bind(serde_json::to_string(&rec.events).unwrap_or_else(|_| "[]".into()))
                 .bind(&rec.secret_hash)
+                .bind(&rec.secret)
+                .bind(i64::from(rec.allow_private))
                 .bind(i64::from(rec.enabled))
                 .bind(rec.created_at)
                 .execute(&pool)
@@ -3031,6 +3269,282 @@ impl SqliteStore {
             .collect())
     }
 
+    /// Fetch one monitor by id.
+    pub async fn get_monitor(&self, id: &str) -> Result<Option<MonitorRecord>, StoreError> {
+        let row = sqlx::query("SELECT * FROM monitors WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| monitor_row(&r)))
+    }
+
+    /// Record a monitor check outcome (last_checked_at + optional error).
+    pub async fn update_monitor_checked(
+        &self,
+        id: &str,
+        checked_at: i64,
+        last_error: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (id, last_error) = (id.to_string(), last_error.map(str::to_string));
+        let affected = self
+            .retry_busy(move || {
+                let pool = pool.clone();
+                let id = id.clone();
+                let last_error = last_error.clone();
+                async move {
+                    let res = sqlx::query(
+                        "UPDATE monitors SET last_checked_at = ?1, last_error = ?2 WHERE id = ?3",
+                    )
+                    .bind(checked_at)
+                    .bind(&last_error)
+                    .bind(&id)
+                    .execute(&pool)
+                    .await?;
+                    Ok::<u64, sqlx::Error>(res.rows_affected())
+                }
+            })
+            .await?;
+        Ok(affected == 1)
+    }
+
+    /// Latest captured page baseline for a URL across all monitor jobs
+    /// (`pages` rows under `monitor:{id}` job ids, newest fetched_at).
+    pub async fn latest_page_by_url(&self, url: &str) -> Result<Option<PageBaseline>, StoreError> {
+        let row = sqlx::query(
+            "SELECT snapshot_id, simhash, final_url, status FROM pages \
+             WHERE url = ?1 AND snapshot_id IS NOT NULL \
+             ORDER BY fetched_at DESC LIMIT 1",
+        )
+        .bind(url)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| PageBaseline {
+            snapshot_id: r.get("snapshot_id"),
+            simhash: r.get::<i64, _>("simhash") as u64,
+            final_url: r.get("final_url"),
+            status: r.get("status"),
+        }))
+    }
+
+    /// Upsert a page baseline row (monitor captures; job_id is the
+    /// synthetic `monitor:{monitor_id}` job).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_page_baseline(
+        &self,
+        job_id: &str,
+        url: &str,
+        final_url: &str,
+        status: i64,
+        snapshot_id: &str,
+        simhash: u64,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (job_id, url, final_url, snapshot_id) = (
+            job_id.to_string(),
+            url.to_string(),
+            final_url.to_string(),
+            snapshot_id.to_string(),
+        );
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let job_id = job_id.clone();
+            let url = url.clone();
+            let final_url = final_url.clone();
+            let snapshot_id = snapshot_id.clone();
+            async move {
+                sqlx::query(
+                    "INSERT OR REPLACE INTO pages(job_id, url, final_url, status, snapshot_id, simhash, fetched_at) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .bind(&job_id)
+                .bind(&url)
+                .bind(&final_url)
+                .bind(status)
+                .bind(&snapshot_id)
+                .bind(simhash as i64)
+                .bind(now)
+                .execute(&pool)
+                .await?;
+                Ok::<(), sqlx::Error>(())
+            }
+        })
+        .await
+    }
+
+    /// Insert a webhook delivery row (attempt chain start).
+    pub async fn create_delivery(&self, rec: &DeliveryRecord) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let rec = rec.clone();
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let rec = rec.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO deliveries(id, webhook_id, event, payload_json, attempts, last_status, created_at, delivered_at) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .bind(&rec.id)
+                .bind(&rec.webhook_id)
+                .bind(&rec.event)
+                .bind(&rec.payload_json)
+                .bind(rec.attempts)
+                .bind(rec.last_status)
+                .bind(rec.created_at)
+                .bind(rec.delivered_at)
+                .execute(&pool)
+                .await?;
+                Ok::<(), sqlx::Error>(())
+            }
+        })
+        .await
+    }
+
+    /// Update a delivery row after an attempt (or chain completion).
+    pub async fn update_delivery(
+        &self,
+        id: &str,
+        attempts: i64,
+        last_status: i64,
+        delivered_at: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let id = id.to_string();
+        let affected = self
+            .retry_busy(move || {
+                let pool = pool.clone();
+                let id = id.clone();
+                async move {
+                    let res = sqlx::query(
+                        "UPDATE deliveries SET attempts = ?1, last_status = ?2, delivered_at = ?3 WHERE id = ?4",
+                    )
+                    .bind(attempts)
+                    .bind(last_status)
+                    .bind(delivered_at)
+                    .bind(&id)
+                    .execute(&pool)
+                    .await?;
+                    Ok::<u64, sqlx::Error>(res.rows_affected())
+                }
+            })
+            .await?;
+        Ok(affected == 1)
+    }
+
+    /// List deliveries for one webhook, newest first (bounded).
+    pub async fn list_deliveries(
+        &self,
+        webhook_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DeliveryRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, webhook_id, event, payload_json, attempts, last_status, created_at, delivered_at \
+             FROM deliveries WHERE webhook_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2",
+        )
+        .bind(webhook_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| DeliveryRecord {
+                id: r.get("id"),
+                webhook_id: r.get("webhook_id"),
+                event: r.get("event"),
+                payload_json: r.get("payload_json"),
+                attempts: r.get("attempts"),
+                last_status: r.get("last_status"),
+                created_at: r.get("created_at"),
+                delivered_at: r.get("delivered_at"),
+            })
+            .collect())
+    }
+
+    /// Delete deliveries created before `before` (dead-letter retention
+    /// sweep; Batch 3 tick calls with now-7d). Returns rows deleted.
+    pub async fn delete_old_deliveries(&self, before: i64) -> Result<u64, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let affected = self
+            .retry_busy(move || {
+                let pool = pool.clone();
+                async move {
+                    let res = sqlx::query("DELETE FROM deliveries WHERE created_at < ?1")
+                        .bind(before)
+                        .execute(&pool)
+                        .await?;
+                    Ok::<u64, sqlx::Error>(res.rows_affected())
+                }
+            })
+            .await?;
+        Ok(affected)
+    }
+
+    /// Insert (or replace) a recipe row.
+    pub async fn create_recipe(&self, rec: &RecipeRecord) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let rec = rec.clone();
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let rec = rec.clone();
+            async move {
+                sqlx::query(
+                    "INSERT OR REPLACE INTO recipes(id, name, schema_json, created_at) VALUES(?1, ?2, ?3, ?4)",
+                )
+                .bind(&rec.id)
+                .bind(&rec.name)
+                .bind(&rec.schema_json)
+                .bind(rec.created_at)
+                .execute(&pool)
+                .await?;
+                Ok::<(), sqlx::Error>(())
+            }
+        })
+        .await
+    }
+
+    /// Fetch a recipe by id.
+    pub async fn get_recipe(&self, id: &str) -> Result<Option<RecipeRecord>, StoreError> {
+        let row =
+            sqlx::query("SELECT id, name, schema_json, created_at FROM recipes WHERE id = ?1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|r| RecipeRecord {
+            id: r.get("id"),
+            name: r.get("name"),
+            schema_json: r.get("schema_json"),
+            created_at: r.get("created_at"),
+        }))
+    }
+
+    /// Snapshot row metadata by id (artifact download).
+    pub async fn get_snapshot(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<SnapshotRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT snapshot_id, content_type, size_bytes, blob_relpath, created_at \
+             FROM snapshots WHERE snapshot_id = ?1",
+        )
+        .bind(snapshot_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| SnapshotRecord {
+            snapshot_id: r.get("snapshot_id"),
+            content_type: r.get("content_type"),
+            size_bytes: r.get("size_bytes"),
+            blob_relpath: r.get("blob_relpath"),
+            created_at: r.get("created_at"),
+        }))
+    }
+
     /// Startup integrity sweep (R3d): counts snapshot rows whose blob
     /// file is missing — the observable residue of the power-loss
     /// window accepted when per-blob fsync was dropped. Process-crash
@@ -3218,6 +3732,72 @@ pub trait StateStore: Send + Sync {
         &self,
         rec: &DatasetVersionRecord,
     ) -> Result<DatasetVersionRecord, StoreError>;
+    /// Append a dataset item with payload.
+    async fn append_dataset_item_with_payload(
+        &self,
+        job_id: &str,
+        dataset: &str,
+        url_key: &str,
+        snapshot_id: &str,
+        payload: Option<&str>,
+        now: i64,
+    ) -> Result<bool, StoreError>;
+    /// Item count for a dataset name.
+    async fn dataset_item_count(&self, dataset: &str) -> Result<i64, StoreError>;
+    /// Keyset page of dataset items.
+    async fn list_dataset_items_page(
+        &self,
+        dataset: &str,
+        after: Option<(i64, i64, String)>,
+        limit: usize,
+    ) -> Result<Vec<DatasetItemRecord>, StoreError>;
+    /// Fetch one monitor.
+    async fn get_monitor(&self, id: &str) -> Result<Option<MonitorRecord>, StoreError>;
+    /// Stamp a monitor check outcome.
+    async fn update_monitor_checked(
+        &self,
+        id: &str,
+        checked_at: i64,
+        last_error: Option<&str>,
+    ) -> Result<bool, StoreError>;
+    /// Latest page baseline for a URL.
+    async fn latest_page_by_url(&self, url: &str) -> Result<Option<PageBaseline>, StoreError>;
+    /// Upsert a page baseline row.
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_page_baseline(
+        &self,
+        job_id: &str,
+        url: &str,
+        final_url: &str,
+        status: i64,
+        snapshot_id: &str,
+        simhash: u64,
+        now: i64,
+    ) -> Result<(), StoreError>;
+    /// Insert a delivery row.
+    async fn create_delivery(&self, rec: &DeliveryRecord) -> Result<(), StoreError>;
+    /// Update a delivery row.
+    async fn update_delivery(
+        &self,
+        id: &str,
+        attempts: i64,
+        last_status: i64,
+        delivered_at: Option<i64>,
+    ) -> Result<bool, StoreError>;
+    /// List deliveries for a webhook.
+    async fn list_deliveries(
+        &self,
+        webhook_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DeliveryRecord>, StoreError>;
+    /// Retention sweep for old deliveries.
+    async fn delete_old_deliveries(&self, before: i64) -> Result<u64, StoreError>;
+    /// Insert/replace a recipe.
+    async fn create_recipe(&self, rec: &RecipeRecord) -> Result<(), StoreError>;
+    /// Fetch a recipe.
+    async fn get_recipe(&self, id: &str) -> Result<Option<RecipeRecord>, StoreError>;
+    /// Snapshot metadata by id.
+    async fn get_snapshot(&self, snapshot_id: &str) -> Result<Option<SnapshotRecord>, StoreError>;
     /// List a dataset's versions.
     async fn list_dataset_versions(
         &self,
@@ -3450,6 +4030,104 @@ impl StateStore for SqliteStore {
         rec: &DatasetVersionRecord,
     ) -> Result<DatasetVersionRecord, StoreError> {
         SqliteStore::create_dataset_version(self, rec).await
+    }
+    async fn append_dataset_item_with_payload(
+        &self,
+        job_id: &str,
+        dataset: &str,
+        url_key: &str,
+        snapshot_id: &str,
+        payload: Option<&str>,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        SqliteStore::append_dataset_item_with_payload(
+            self,
+            job_id,
+            dataset,
+            url_key,
+            snapshot_id,
+            payload,
+            now,
+        )
+        .await
+    }
+    async fn dataset_item_count(&self, dataset: &str) -> Result<i64, StoreError> {
+        SqliteStore::dataset_item_count(self, dataset).await
+    }
+    async fn list_dataset_items_page(
+        &self,
+        dataset: &str,
+        after: Option<(i64, i64, String)>,
+        limit: usize,
+    ) -> Result<Vec<DatasetItemRecord>, StoreError> {
+        SqliteStore::list_dataset_items_page(self, dataset, after, limit).await
+    }
+    async fn get_monitor(&self, id: &str) -> Result<Option<MonitorRecord>, StoreError> {
+        SqliteStore::get_monitor(self, id).await
+    }
+    async fn update_monitor_checked(
+        &self,
+        id: &str,
+        checked_at: i64,
+        last_error: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        SqliteStore::update_monitor_checked(self, id, checked_at, last_error).await
+    }
+    async fn latest_page_by_url(&self, url: &str) -> Result<Option<PageBaseline>, StoreError> {
+        SqliteStore::latest_page_by_url(self, url).await
+    }
+    async fn upsert_page_baseline(
+        &self,
+        job_id: &str,
+        url: &str,
+        final_url: &str,
+        status: i64,
+        snapshot_id: &str,
+        simhash: u64,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        SqliteStore::upsert_page_baseline(
+            self,
+            job_id,
+            url,
+            final_url,
+            status,
+            snapshot_id,
+            simhash,
+            now,
+        )
+        .await
+    }
+    async fn create_delivery(&self, rec: &DeliveryRecord) -> Result<(), StoreError> {
+        SqliteStore::create_delivery(self, rec).await
+    }
+    async fn update_delivery(
+        &self,
+        id: &str,
+        attempts: i64,
+        last_status: i64,
+        delivered_at: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        SqliteStore::update_delivery(self, id, attempts, last_status, delivered_at).await
+    }
+    async fn list_deliveries(
+        &self,
+        webhook_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DeliveryRecord>, StoreError> {
+        SqliteStore::list_deliveries(self, webhook_id, limit).await
+    }
+    async fn delete_old_deliveries(&self, before: i64) -> Result<u64, StoreError> {
+        SqliteStore::delete_old_deliveries(self, before).await
+    }
+    async fn create_recipe(&self, rec: &RecipeRecord) -> Result<(), StoreError> {
+        SqliteStore::create_recipe(self, rec).await
+    }
+    async fn get_recipe(&self, id: &str) -> Result<Option<RecipeRecord>, StoreError> {
+        SqliteStore::get_recipe(self, id).await
+    }
+    async fn get_snapshot(&self, snapshot_id: &str) -> Result<Option<SnapshotRecord>, StoreError> {
+        SqliteStore::get_snapshot(self, snapshot_id).await
     }
     async fn list_dataset_versions(
         &self,
