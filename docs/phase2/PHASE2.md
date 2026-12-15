@@ -880,7 +880,7 @@ from Batch 5 once the trait is stable.
 | **1 — Platform foundation** | `nyx-iface` platform types (schedule/dataset/monitor/webhook/principal/budget/export/reprocess-if-adopted); store schema v4 (entities above) on SQLite + trait extraction begins (WS4 trait half); `nyx-jobs` lifecycle + scheduler cron; `nyx-auth` core (keys/scopes/budgets/audit) — WS1+WS2 on SQLite, owner mode only | Contract tests per WS1/WS2; v3→v4 migration read-back green in CI; `just gen` clean with new ops on all projections **✅ Done 15 Dec 2026** — see §Batch 1 status below. |
 | **2 — REST live** | WS3 full (`nyx-server` real handlers, SSE replay, idempotency, pagination, metrics, OpenAPI); `serve` as executor + scheduler-lease holder; WS2 middleware enforcing scopes on every route; WS8 incremental (`job ls/get/cancel/logs` real) | REST contract suite green; agent-loop pack **skeleton** (2 hermetic scenarios) green in dispatch job; security review of auth middleware before non-owner paths open **✅ Done 15 Dec 2026** — see §Batch 2 status below. |
 | **3 — Datasets out + monitors + webhooks** | Export formats incl. Parquet (post-probe); `nyx-monitors` diffing + RSS/Atom; webhook dispatcher HMAC/retries/dead-letter + owner-config `file:`/`command:`; P0 reprocess job kind (if adopted); WS8 `dataset/monitor/webhook/store/export` commands | WS1 acceptance suites (exports round-trip, webhook sink, monitor goldens); `nyx export --everything` round-trip on a fixture store **✅ Done 15 Dec 2026** — see §Batch 3 status below. |
-| **4 — MCP complete** | WS5 full tool set on stdio `--agent`; elicitation gate (if S6 passed); HTTP `/mcp` via serve; P7 resources (recall per probe). WS8 `auth` commands + hardened `mcp` CLI | WS5 suites green incl. elicitation (or documented fallback); tool-list snapshot diff reviewed; agent-loop skeleton now runs through the real MCP path |
+| **4 — MCP complete** | WS5 full tool set on stdio `--agent`; elicitation gate (if S6 passed); HTTP `/mcp` via serve; P7 resources (recall per probe). WS8 `auth` commands + hardened `mcp` CLI | WS5 suites green incl. elicitation (or documented fallback); tool-list snapshot diff reviewed; agent-loop skeleton now runs through the real MCP path **✅ Done 15 Dec 2026** — see §Batch 4 status below. |
 | **5 — Postgres + S3** | WS4 completion: PG schema/migrations/claims; `object_store` fs+S3 blob backends; CI service containers; compose smoke. Callers off the concrete SQLite type | Backend-parameterised contract suite green on SQLite+PG+MinIO; v3-fixture migration read-back on PG; compose smoke transcript |
 | **6 — SDKs** | WS6 both clients + launchers + SSE/webhook helpers; `sdks.yml` live-contract job | Live contract suites green vs ephemeral `nyx serve` (py 3.11–3.13, ts build+tests) |
 | **7 — Studio v0** | WS7 scaffold (Vite+React), four screens, server-mode login/CSRF, embed into `nyx-server`, `ui.yml`. U11 protocol drafted; developer rehearsal | `ui.yml` green (lint/build/serve-smoke); parity drift test; rehearsal < 10 min by a developer (not the scored run) |
@@ -1239,3 +1239,51 @@ planner text, this section governs.
   [49591944109](https://github.com/20Youssef10/nyx/actions/runs/49591944109)
   **success** (1 non-blocking audit warning).
 - [ ] Batch 4 (MCP complete) — **not started**, per brief.
+
+## Batch 4 status (15 Dec 2026)
+
+- [x] Step 1 probes recorded in crate docs (`nyx-mcp` lib.rs header):
+  direct `peer.elicit()` errors on 2026-07-28+ peers → gate uses MRTR
+  `InputRequiredResult` + HMAC-sealed `requestState` there, direct
+  `elicit_with_timeout` for 2025 peers; capability via
+  `supported_elicitation_modes()` (fail-closed); HTTP via
+  `StreamableHttpService` + `NeverSessionManager` (stateless) with
+  per-request principal through axum `Extension` → `Parts.extensions`;
+  duplex test harness per upstream `mrtr.rs`. rmcp pinned **=3.13.0**
+  exact (fresh resolves drifted to 3.15 with API changes mid-batch).
+- [x] Full tool set (29 tools: §4.1 incl. `dataset_reprocess`,
+  `recall`, `principal_revoke`) delegating to the same services as
+  REST; §8 JSON errors as tool results (protocol errors only for
+  invalid params); per-tool §10 scopes; budget check on submit-class
+  tools + `budget_remaining` surfaced when bounded. `session_*`,
+  `answer`, `search` advertised returning `configuration_required`.
+- [x] Elicitation gate (FR-48, §4.3 list exact: principal_create/revoke,
+  webhook_register, dataset_export, dataset_reprocess, monitor_create
+  with webhook): scope checked **before** the gate (test-verified),
+  flat approve/deny form (secrets never requested), MRTR-sealed state
+  binding tool+params-hash+principal, approve audits + executes,
+  deny/failures fail closed (`elicitation_declined` 403 /
+  `elicitation_unavailable` 503). Owner via stdio `--as-owner` goes
+  through the same gate (no spec exemption; documented in code).
+- [x] P7 resources: `snapshot://{id}` read + recent list (100,
+  newest first), unknown id → resource-not-found protocol error;
+  `recall` v0 lexical scorer over dataset items + snapshots
+  (embeddings deferred per plan). Note: snapshot ACL is store-local
+  in v0 (no per-principal dataset ownership column yet) — recorded.
+- [x] HTTP `/mcp` mounted in `nyx serve` (stateless streamable HTTP,
+  bearer auth middleware inserting the principal; REST unchanged).
+- [x] CLI `nyx mcp --agent <name>` resolves a live provisioned
+  principal (fail-closed exit 2 when missing/revoked/forgetting the
+  flag); `--as-owner` requires stdin+stdout TTYs.
+- [x] Tests (`mcp_surface.rs`, in-process duplex): full tool list;
+  scrape with scoped `net:private` grant on loopback fixture +
+  `ssrf_blocked` without; elicitation approve (row created) / deny
+  (declined, no row) / incapable (unavailable, no row) / scope-first
+  ordering; `configuration_required` for session×2/answer/search;
+  resources list/read/unknown; recall hit over seeded corpus.
+- [x] Evidence: Rust locked + gen clean
+  [49606346577](https://github.com/20Youssef10/nyx/actions/runs/49606346577)
+  **success** (mcp-tools.json regenerated: 29 tools); Security
+  (lockfile change) [49606346665](https://github.com/20Youssef10/nyx/actions/runs/49606346665)
+  **success**.
+- [ ] Batch 5 (Postgres + S3) — **not started**, per brief.
