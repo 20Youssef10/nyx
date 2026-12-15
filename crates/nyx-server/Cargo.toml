@@ -17,6 +17,7 @@ nyx-fetch = { path = "../nyx-fetch" }
 nyx-extract = { path = "../nyx-extract" }
 nyx-monitors = { path = "../nyx-monitors" }
 nyx-mcp = { path = "../nyx-mcp" }
+rmcp.workspace = true
 rand.workspace = true
 sha2.workspace = true
 axum.workspace = true

@@ -191,8 +191,16 @@ async fn call_tool(
     name: &str,
     args: Value,
 ) -> Result<rmcp::model::CallToolResult, String> {
+    let arguments = match args {
+        Value::Object(m) => m,
+        other => {
+            let mut m = serde_json::Map::new();
+            m.insert("value".to_string(), other);
+            m
+        }
+    };
     client
-        .call_tool(CallToolRequestParams::new(name.to_string()).with_arguments(args))
+        .call_tool(CallToolRequestParams::new(name.to_string()).with_arguments(arguments))
         .await
         .map_err(|e| format!("protocol error: {e}"))
 }
