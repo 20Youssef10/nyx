@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "23 6 * * 1" # Mondays 06:23 UTC (live leg only)
 
 permissions:
   contents: read
@@ -12,6 +15,7 @@ permissions:
 jobs:
   python:
     name: python SDK (${{ matrix.python-version }})
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -19,9 +23,8 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
-      # No pip cache here: this job installs nothing (PYTHONPATH
-      # unittests), and setup-python's cache post-step fails when the
-      # pip cache dir was never created (observed in run 49281668675).
+      # No pip cache here: setup-python's cache post-step fails when
+      # the pip cache dir was never created (observed in run 49281668675).
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -34,7 +37,8 @@ jobs:
         run: python -m unittest discover -s sdks/nyx-python/tests -v
 
   typescript:
-    name: typescript SDK (typecheck)
+    name: typescript SDK (typecheck + unit tests)
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -48,3 +52,89 @@ jobs:
         run: |
           npm install --ignore-scripts
           npm run typecheck
+      - name: Unit tests
+        working-directory: sdks/nyx-ts
+        run: npm test
+
+  live:
+    name: SDK live contract (nyx serve + fixture site)
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python SDK
+        working-directory: sdks/nyx-python
+        run: pip install .
+
+      - name: Install and build TypeScript SDK
+        working-directory: sdks/nyx-ts
+        run: |
+          npm install --ignore-scripts
+          npm run build
+
+      - name: Build nyx binary
+        run: cargo build --release -p nyx-cli
+
+      - name: Start fixture server
+        run: |
+          nohup python3 bench/fixture-server/server.py \
+            > "$RUNNER_TEMP/fixture.log" 2>&1 &
+          deadline=$((SECONDS + 60))
+          port=""
+          while [ -z "$port" ]; do
+            port=$(grep -oE 'NYX_FIXTURE_PORT=[0-9]+' "$RUNNER_TEMP/fixture.log" 2>/dev/null | head -1 | cut -d= -f2 || true)
+            if [ -z "$port" ] && [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::fixture server did not report a port"
+              cat "$RUNNER_TEMP/fixture.log" || true
+              exit 1
+            fi
+            sleep 1
+          done
+          echo "NYX_FIXTURE_URL=http://127.0.0.1:${port}" >> "$GITHUB_ENV"
+          echo "fixture on port ${port}"
+          cat "$RUNNER_TEMP/fixture.log" || true
+
+      - name: Start nyx serve
+        run: |
+          port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+          echo "NYX_URL=http://127.0.0.1:${port}" >> "$GITHUB_ENV"
+          echo "NYX_BINARY=$PWD/target/release/nyx" >> "$GITHUB_ENV"
+          NYX_DB="$RUNNER_TEMP/nyx-live.db" nohup "$PWD/target/release/nyx" serve \
+            --addr "127.0.0.1:${port}" > "$RUNNER_TEMP/serve.log" 2>&1 &
+          deadline=$((SECONDS + 60))
+          until curl -fs "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::nyx serve did not become healthy within 60s"
+              cat "$RUNNER_TEMP/serve.log" || true
+              exit 1
+            fi
+            sleep 1
+          done
+          echo "serve healthy on ${port}"
+          cat "$RUNNER_TEMP/serve.log" || true
+
+      - name: Python live contract
+        run: python3 sdks/nyx-python/tests/live_contract.py
+
+      - name: TypeScript live contract
+        working-directory: sdks/nyx-ts
+        run: node scripts/live-contract.mjs
+
+      - name: Dump logs to summary on failure
+        if: failure()
+        run: |
+          {
+            echo "## nyx serve log (tail)"
+            tail -100 "$RUNNER_TEMP/serve.log" || true
+            echo
+            echo "## fixture server log (tail)"
+            tail -50 "$RUNNER_TEMP/fixture.log" || true
+          } >> "$GITHUB_STEP_SUMMARY"
