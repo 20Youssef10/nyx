@@ -22,16 +22,51 @@
         }
       }
     },
+    "/metrics": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /metrics` (any authenticated principal).",
+        "operationId": "metrics_handler",
+        "responses": {
+          "200": {
+            "description": "Prometheus metrics text",
+            "content": {
+              "text/plain": {}
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/openapi.json": {
       "get": {
         "tags": [],
-        "summary": "`GET /openapi.json` — the rendered document. Auth in server mode lands\nwith principals (Phase 2); Phase 0 serves it openly for the spike.",
-        "operationId": "openapi_json",
+        "summary": "`GET /openapi.json` (real router; any authenticated principal).",
+        "operationId": "openapi_json_auth",
         "responses": {
           "200": {
             "description": "OpenAPI 3.1 document",
             "content": {
               "application/json": {}
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
             }
           }
         }
@@ -76,8 +111,8 @@
     "/v1/crawl": {
       "post": {
         "tags": [],
-        "summary": "`POST /v1/crawl` — start a crawl job (202 + `JobAccepted` shape).",
-        "operationId": "start_crawl",
+        "summary": "`POST /v1/crawl` (real handler; scope `job`; 202 `{job:{…}}`).",
+        "operationId": "crawl_submit",
         "requestBody": {
           "content": {
             "application/json": {
@@ -99,7 +134,244 @@
               }
             }
           },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/extract": {
+      "post": {
+        "tags": [],
+        "summary": "`POST /v1/extract` (scope `extract`).",
+        "operationId": "extract_sync",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExtractRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Extract result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtractResult"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/extract/batch": {
+      "post": {
+        "tags": [],
+        "summary": "`POST /v1/extract/batch` (scope `job`; 202).",
+        "operationId": "extract_batch_submit",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Batch accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrawlStarted"
+                }
+              }
+            }
+          },
           "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /v1/jobs` (scope `job`; keyset cursor pagination).",
+        "operationId": "job_list",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Filter by state",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "op",
+            "in": "query",
+            "description": "Filter by op",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size (default 50, max 200)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque cursor from a previous page",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job page {data, next_cursor}"
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
             "description": "Error",
             "content": {
               "application/json": {
@@ -115,8 +387,8 @@
     "/v1/jobs/{id}": {
       "get": {
         "tags": [],
-        "summary": "`GET /v1/jobs/{id}` — job status.",
-        "operationId": "job_get",
+        "summary": "`GET /v1/jobs/{id}` (real handler; scope `job`).",
+        "operationId": "job_status_get",
         "parameters": [
           {
             "name": "id",
@@ -139,7 +411,7 @@
               }
             }
           },
-          "404": {
+          "401": {
             "description": "Error",
             "content": {
               "application/json": {
@@ -148,33 +420,13 @@
                 }
               }
             }
-          }
-        }
-      }
-    },
-    "/v1/jobs/{id}/events": {
-      "get": {
-        "tags": [],
-        "summary": "`GET /v1/jobs/{id}/events` — SSE job event stream (Spike S2 SSE leg).",
-        "operationId": "job_events",
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "description": "Job identifier",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Job events (Server-Sent Events)",
+          },
+          "403": {
+            "description": "Error",
             "content": {
-              "text/event-stream": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/JobEvent"
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -192,11 +444,200 @@
         }
       }
     },
+    "/v1/jobs/{id}/cancel": {
+      "post": {
+        "tags": [],
+        "summary": "`POST /v1/jobs/{id}/cancel` (scope `job`).",
+        "operationId": "job_cancel",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Job identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job status after cancel request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs/{id}/events": {
+      "get": {
+        "tags": [],
+        "summary": "`GET /v1/jobs/{id}/events` (real SSE tail; scope `job`).\nResume: `?after_seq=N` continues after seq N. Stored kinds map as:\n`page`/`page_failed` → `page`, `failed` → `job.failed`; a synthetic\nterminal event (`job.completed`/`job.failed`/`job.canceled`) follows\nonce the job is terminal and the log is drained, then the stream ends.",
+        "operationId": "job_events_stream",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Job identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after_seq",
+            "in": "query",
+            "description": "Resume after this job_events seq",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job events (Server-Sent Events)",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobEvent"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/map": {
+      "post": {
+        "tags": [],
+        "summary": "`POST /v1/map` (scope `scrape`).",
+        "operationId": "map_sync",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MapRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Map result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MapResult"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/scrape": {
       "post": {
         "tags": [],
-        "summary": "`POST /v1/scrape` — sync scrape (Phase 0 stub result).",
-        "operationId": "scrape",
+        "summary": "`POST /v1/scrape` (real handler; scope `scrape`).",
+        "operationId": "scrape_sync",
         "requestBody": {
           "content": {
             "application/json": {
@@ -219,6 +660,113 @@
             }
           },
           "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/scrape/batch": {
+      "post": {
+        "tags": [],
+        "summary": "`POST /v1/scrape/batch` (scope `job`; 202).",
+        "operationId": "scrape_batch_submit",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Batch accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrawlStarted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
             "description": "Error",
             "content": {
               "application/json": {
@@ -395,6 +943,61 @@
             "format": "int32",
             "description": "HTTP status this error maps to on REST (503 for\n`configuration_required`, 422 for session failures, …).",
             "minimum": 0
+          }
+        }
+      },
+      "ExtractRequest": {
+        "type": "object",
+        "description": "`extract` request: a URL or inline HTML plus a JSON Schema.",
+        "required": [
+          "schema"
+        ],
+        "properties": {
+          "html": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Inline HTML to extract from (mutually exclusive with `url`)."
+          },
+          "schema": {
+            "description": "JSON Schema (draft 2020-12) for the record."
+          },
+          "strategy": {
+            "type": "string",
+            "description": "Extraction strategy. Default: `auto`."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "URL to fetch and extract from (mutually exclusive with `html`)."
+          }
+        }
+      },
+      "ExtractResult": {
+        "type": "object",
+        "description": "`extract` result.",
+        "required": [
+          "records",
+          "usage"
+        ],
+        "properties": {
+          "records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExtractResultData"
+            },
+            "description": "Extracted records (one per matched item)."
+          },
+          "source_trust": {
+            "type": "string",
+            "description": "Always `\"untrusted_web_content\"`."
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage",
+            "description": "Usage accounting."
           }
         }
       },

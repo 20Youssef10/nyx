@@ -26,6 +26,14 @@ class ErrorDetail:
 
 
 @dataclass
+class ExtractRequest:
+    schema: Any
+    html: str | None = None
+    strategy: str | None = None
+    url: str | None = None
+
+
+@dataclass
 class ExtractSpec:
     schema: Any
     strategy: str | None = None
@@ -293,3 +301,10 @@ class ScrapeResult:
 class StartCrawl:
     spec: CrawlSpec
     schedule: str | None = None
+
+
+@dataclass
+class ExtractResult:
+    records: list[ExtractResultData]
+    usage: Usage
+    source_trust: str | None = None
