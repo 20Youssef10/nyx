@@ -202,10 +202,21 @@ impl S3BlobStore {
             builder = builder.with_secret_access_key(secret);
         }
         if let Some(token) = &config.session_token {
-            builder = builder.with_session_token(token);
+            builder = builder.with_token(token);
         }
         if config.force_path_style {
-            builder = builder.with_force_path_style(true);
+            // object_store 0.14 spells path-style negatively:
+            // virtual-hosted-style off == path style (default).
+            builder = builder.with_virtual_hosted_style_request(false);
+        }
+        if config
+            .endpoint
+            .as_deref()
+            .map(|e| e.starts_with("http://"))
+            .unwrap_or(false)
+        {
+            // MinIO/local gateways are typically plain HTTP.
+            builder = builder.with_allow_http(true);
         }
         let client = builder
             .build()
@@ -228,7 +239,7 @@ impl S3BlobStore {
 #[async_trait::async_trait]
 impl BlobStore for S3BlobStore {
     async fn put(&self, _content_type: Option<&str>, bytes: &[u8]) -> Result<String, StoreError> {
-        use object_store::ObjectStore as _;
+        use object_store::ObjectStoreExt as _;
         let snapshot_id = snapshot_id_for(bytes);
         let path = Self::object_path(&snapshot_id)?;
         // Head-check dedup: same content-addressed key+bytes, so a
@@ -244,7 +255,7 @@ impl BlobStore for S3BlobStore {
     }
 
     async fn get(&self, snapshot_id: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        use object_store::ObjectStore as _;
+        use object_store::ObjectStoreExt as _;
         let path = Self::object_path(snapshot_id)?;
         match self.client.get(&path).await {
             Ok(result) => {
@@ -260,7 +271,7 @@ impl BlobStore for S3BlobStore {
     }
 
     async fn exists(&self, snapshot_id: &str) -> Result<bool, StoreError> {
-        use object_store::ObjectStore as _;
+        use object_store::ObjectStoreExt as _;
         let path = Self::object_path(snapshot_id)?;
         Ok(self.client.head(&path).await.is_ok())
     }

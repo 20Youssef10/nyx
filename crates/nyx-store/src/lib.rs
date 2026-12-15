@@ -935,6 +935,11 @@ impl SqliteStore {
         })
     }
 
+    /// Paired local blob handle (same root/lock as this store's blobs).
+    pub fn blob_store(&self) -> LocalBlobStore {
+        self.blobs.clone()
+    }
+
     /// The underlying pool (SPIKE/test access: expiry manipulation, counts).
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
@@ -3681,12 +3686,11 @@ enum FireOutcome {
 
 /// Job/frontier/platform storage surface (Phase 2 Batch 1 trait split).
 ///
-/// Scope note (honest Batch 1 boundary): this trait covers the job
-/// lifecycle + platform entities the platform services use. The crawl
-/// hot path (`complete_page`, frontier batch claims) stays on the
-/// concrete [`SqliteStore`] until the Postgres backend (Batch 5)
-/// completes the extraction — callers there need the single-transaction
-/// shapes the driver already has. [`AuthStore`] is the identity half.
+/// Batch 5 completes the extraction: the crawl hot path (frontier
+/// claims, single-transaction `complete_page`, snapshot blob writes via
+/// each backend's paired blob handle, batched events) is part of this
+/// trait, so the driver/jobs run on any backend. [`AuthStore`] is the
+/// identity half.
 #[async_trait::async_trait]
 pub trait StateStore: Send + Sync {
     /// Create/migrate schema to the current version.
@@ -3909,6 +3913,96 @@ pub trait StateStore: Send + Sync {
         &self,
         dataset_id: &str,
     ) -> Result<Vec<DatasetVersionRecord>, StoreError>;
+    // --- Crawl hot path (Batch 5 trait completion) ---
+    /// Write blob bytes only (no snapshot row); returns the snapshot id.
+    /// Bytes land before any referencing DB transaction (orphan blob,
+    /// never a dangling row).
+    async fn put_blob(&self, bytes: &[u8], now: i64) -> Result<String, StoreError>;
+    /// Store blob bytes + snapshot row (dedup on content hash).
+    async fn put_snapshot(
+        &self,
+        bytes: &[u8],
+        content_type: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError>;
+    /// Blob bytes by snapshot id (`None` when absent).
+    async fn get_snapshot_body(&self, snapshot_id: &str) -> Result<Option<Vec<u8>>, StoreError>;
+    /// Enqueue URLs for a job at `depth`; returns newly inserted count.
+    async fn enqueue_frontier(
+        &self,
+        job_id: &str,
+        urls: &[String],
+        depth: i64,
+        now: i64,
+    ) -> Result<usize, StoreError>;
+    /// Claim the next frontier URL (lease/fencing guarded).
+    async fn claim_frontier(
+        &self,
+        job_id: &str,
+        owner: &str,
+        lease_ttl_secs: i64,
+        now: i64,
+    ) -> Result<Option<FrontierClaim>, StoreError>;
+    /// Claim up to `n` frontier URLs in one transaction.
+    async fn claim_frontier_batch(
+        &self,
+        job_id: &str,
+        owner: &str,
+        n: usize,
+        lease_ttl_secs: i64,
+        now: i64,
+    ) -> Result<Vec<FrontierClaim>, StoreError>;
+    /// Release a claim back to `queued` (fencing-guarded).
+    async fn release_frontier(
+        &self,
+        claim: &FrontierClaim,
+        owner: &str,
+        now: i64,
+    ) -> Result<bool, StoreError>;
+    /// Record a frontier outcome without page-completion bundling.
+    async fn complete_frontier(
+        &self,
+        claim: &FrontierClaim,
+        owner: &str,
+        outcome: &FrontierOutcome,
+        now: i64,
+    ) -> Result<bool, StoreError>;
+    /// Complete one claimed page atomically (frontier + pages +
+    /// snapshot row + dataset append + event + folded links).
+    async fn complete_page(
+        &self,
+        input: &CompletePage<'_>,
+    ) -> Result<CompletePageResult, StoreError>;
+    /// Frontier row counts per state for one job.
+    async fn frontier_counts(&self, job_id: &str) -> Result<FrontierCounts, StoreError>;
+    /// Append one dataset item without payload.
+    async fn append_dataset_item(
+        &self,
+        job_id: &str,
+        dataset: &str,
+        url_key: &str,
+        snapshot_id: &str,
+        now: i64,
+    ) -> Result<bool, StoreError>;
+    /// Append many job events in one transaction.
+    async fn record_events_batch(
+        &self,
+        job_id: &str,
+        events: &[(String, String)],
+        now: i64,
+    ) -> Result<usize, StoreError>;
+    /// All page URLs for a job, sorted ascending.
+    async fn sorted_page_urls(&self, job_id: &str) -> Result<Vec<String>, StoreError>;
+    /// All dataset URL keys for (job, dataset), sorted ascending.
+    async fn sorted_dataset_urls(
+        &self,
+        job_id: &str,
+        dataset: &str,
+    ) -> Result<Vec<String>, StoreError>;
+    /// Per-error-kind page counts for a job.
+    async fn page_failure_counts(&self, job_id: &str) -> Result<Vec<(String, i64)>, StoreError>;
+    /// Snapshot-row/blob integrity sweep (missing-blob count).
+    async fn health(&self) -> Result<StoreHealth, StoreError>;
 }
 
 /// Identity storage surface (principals/keys/audit/usage).
@@ -4258,6 +4352,108 @@ impl StateStore for SqliteStore {
     ) -> Result<Vec<DatasetVersionRecord>, StoreError> {
         SqliteStore::list_dataset_versions(self, dataset_id).await
     }
+    async fn put_blob(&self, bytes: &[u8], now: i64) -> Result<String, StoreError> {
+        SqliteStore::put_blob(self, bytes, now).await
+    }
+    async fn put_snapshot(
+        &self,
+        bytes: &[u8],
+        content_type: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        SqliteStore::put_snapshot(self, bytes, content_type, now).await
+    }
+    async fn get_snapshot_body(&self, snapshot_id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        SqliteStore::get_snapshot_body(self, snapshot_id).await
+    }
+    async fn enqueue_frontier(
+        &self,
+        job_id: &str,
+        urls: &[String],
+        depth: i64,
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        SqliteStore::enqueue_frontier(self, job_id, urls, depth, now).await
+    }
+    async fn claim_frontier(
+        &self,
+        job_id: &str,
+        owner: &str,
+        lease_ttl_secs: i64,
+        now: i64,
+    ) -> Result<Option<FrontierClaim>, StoreError> {
+        SqliteStore::claim_frontier(self, job_id, owner, lease_ttl_secs, now).await
+    }
+    async fn claim_frontier_batch(
+        &self,
+        job_id: &str,
+        owner: &str,
+        n: usize,
+        lease_ttl_secs: i64,
+        now: i64,
+    ) -> Result<Vec<FrontierClaim>, StoreError> {
+        SqliteStore::claim_frontier_batch(self, job_id, owner, n, lease_ttl_secs, now).await
+    }
+    async fn release_frontier(
+        &self,
+        claim: &FrontierClaim,
+        owner: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        SqliteStore::release_frontier(self, claim, owner, now).await
+    }
+    async fn complete_frontier(
+        &self,
+        claim: &FrontierClaim,
+        owner: &str,
+        outcome: &FrontierOutcome,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        SqliteStore::complete_frontier(self, claim, owner, outcome, now).await
+    }
+    async fn complete_page(
+        &self,
+        input: &CompletePage<'_>,
+    ) -> Result<CompletePageResult, StoreError> {
+        SqliteStore::complete_page(self, input).await
+    }
+    async fn frontier_counts(&self, job_id: &str) -> Result<FrontierCounts, StoreError> {
+        SqliteStore::frontier_counts(self, job_id).await
+    }
+    async fn append_dataset_item(
+        &self,
+        job_id: &str,
+        dataset: &str,
+        url_key: &str,
+        snapshot_id: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        SqliteStore::append_dataset_item(self, job_id, dataset, url_key, snapshot_id, now).await
+    }
+    async fn record_events_batch(
+        &self,
+        job_id: &str,
+        events: &[(String, String)],
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        SqliteStore::record_events_batch(self, job_id, events, now).await
+    }
+    async fn sorted_page_urls(&self, job_id: &str) -> Result<Vec<String>, StoreError> {
+        SqliteStore::sorted_page_urls(self, job_id).await
+    }
+    async fn sorted_dataset_urls(
+        &self,
+        job_id: &str,
+        dataset: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        SqliteStore::sorted_dataset_urls(self, job_id, dataset).await
+    }
+    async fn page_failure_counts(&self, job_id: &str) -> Result<Vec<(String, i64)>, StoreError> {
+        SqliteStore::page_failure_counts(self, job_id).await
+    }
+    async fn health(&self) -> Result<StoreHealth, StoreError> {
+        SqliteStore::health(self).await
+    }
 }
 
 #[async_trait::async_trait]
@@ -4320,5 +4516,20 @@ impl AuthStore for SqliteStore {
     }
     async fn get_usage(&self, principal_id: &str, day: &str) -> Result<UsageRecord, StoreError> {
         SqliteStore::get_usage(self, principal_id, day).await
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobStore for SqliteStore {
+    async fn put(&self, content_type: Option<&str>, bytes: &[u8]) -> Result<String, StoreError> {
+        self.blobs.put(content_type, bytes).await
+    }
+
+    async fn get(&self, snapshot_id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        self.blobs.get(snapshot_id).await
+    }
+
+    async fn exists(&self, snapshot_id: &str) -> Result<bool, StoreError> {
+        self.blobs.exists(snapshot_id).await
     }
 }
