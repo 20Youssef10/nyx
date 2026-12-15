@@ -134,7 +134,7 @@ async fn secret_payload_quarantines_export_and_fails_job() {
     seed(&store, "docs", &[Some(&secret)]).await;
 
     // Direct executor: quarantined, no artifact row written.
-    let err = execute_export(&store, "job_q1", "docs", "jsonl", T0)
+    let err = execute_export(&*store, "job_q1", "docs", "jsonl", T0)
         .await
         .unwrap_err();
     match err {
