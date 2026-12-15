@@ -1449,7 +1449,6 @@ impl ChromiumCdpRuntime {
         let host_ip = "10.99.0.1";
         let peer_ip = "10.99.0.2";
         let mut use_sudo = false;
-        let setup_step = |args: &[&str]| ip_mutation(args);
         for args in [
             vec![
                 "link",
@@ -1464,7 +1463,7 @@ impl ChromiumCdpRuntime {
             vec!["addr", "add", "10.99.0.1/30", "dev", host_iface.as_str()],
             vec!["link", "set", host_iface.as_str(), "up"],
         ] {
-            match setup_step(&args).await {
+            match ip_mutation(&args).await {
                 Ok((_out, sudo)) => use_sudo |= sudo,
                 Err(e) => {
                     let _ = run_ip_cmd(&["link", "del", host_iface.as_str()], use_sudo).await;
