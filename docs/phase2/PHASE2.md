@@ -879,7 +879,7 @@ from Batch 5 once the trait is stable.
 | **0 — Adopt & probe** | Spec-adoption PRs: P0/P1/P7 into `api-spec.md` (§2 ops, §4 tools/resources), `data-model.md`, `security-and-compliance.md` §10 (elicitation row) — or recorded deferrals (D3). **Spike S6**: rmcp 3.x MRTR/elicitation + ≥2 real clients (dated evidence). **Parquet probe** (D1), cron-crate check, `object_store` probe, PG dialect inventory, Python-transport probe (D5), Studio embed probe. All probe kill criteria recorded | Merged spec amendments (or deferral notes) + probe records with recommendations accepted/rejected. No code beyond spike branches-or-docs **✅ Done 15 Dec 2026** — see §Batch 0 status below. |
 | **1 — Platform foundation** | `nyx-iface` platform types (schedule/dataset/monitor/webhook/principal/budget/export/reprocess-if-adopted); store schema v4 (entities above) on SQLite + trait extraction begins (WS4 trait half); `nyx-jobs` lifecycle + scheduler cron; `nyx-auth` core (keys/scopes/budgets/audit) — WS1+WS2 on SQLite, owner mode only | Contract tests per WS1/WS2; v3→v4 migration read-back green in CI; `just gen` clean with new ops on all projections **✅ Done 15 Dec 2026** — see §Batch 1 status below. |
 | **2 — REST live** | WS3 full (`nyx-server` real handlers, SSE replay, idempotency, pagination, metrics, OpenAPI); `serve` as executor + scheduler-lease holder; WS2 middleware enforcing scopes on every route; WS8 incremental (`job ls/get/cancel/logs` real) | REST contract suite green; agent-loop pack **skeleton** (2 hermetic scenarios) green in dispatch job; security review of auth middleware before non-owner paths open **✅ Done 15 Dec 2026** — see §Batch 2 status below. |
-| **3 — Datasets out + monitors + webhooks** | Export formats incl. Parquet (post-probe); `nyx-monitors` diffing + RSS/Atom; webhook dispatcher HMAC/retries/dead-letter + owner-config `file:`/`command:`; P0 reprocess job kind (if adopted); WS8 `dataset/monitor/webhook/store/export` commands | WS1 acceptance suites (exports round-trip, webhook sink, monitor goldens); `nyx export --everything` round-trip on a fixture store |
+| **3 — Datasets out + monitors + webhooks** | Export formats incl. Parquet (post-probe); `nyx-monitors` diffing + RSS/Atom; webhook dispatcher HMAC/retries/dead-letter + owner-config `file:`/`command:`; P0 reprocess job kind (if adopted); WS8 `dataset/monitor/webhook/store/export` commands | WS1 acceptance suites (exports round-trip, webhook sink, monitor goldens); `nyx export --everything` round-trip on a fixture store **✅ Done 15 Dec 2026** — see §Batch 3 status below. |
 | **4 — MCP complete** | WS5 full tool set on stdio `--agent`; elicitation gate (if S6 passed); HTTP `/mcp` via serve; P7 resources (recall per probe). WS8 `auth` commands + hardened `mcp` CLI | WS5 suites green incl. elicitation (or documented fallback); tool-list snapshot diff reviewed; agent-loop skeleton now runs through the real MCP path |
 | **5 — Postgres + S3** | WS4 completion: PG schema/migrations/claims; `object_store` fs+S3 blob backends; CI service containers; compose smoke. Callers off the concrete SQLite type | Backend-parameterised contract suite green on SQLite+PG+MinIO; v3-fixture migration read-back on PG; compose smoke transcript |
 | **6 — SDKs** | WS6 both clients + launchers + SSE/webhook helpers; `sdks.yml` live-contract job | Live contract suites green vs ephemeral `nyx serve` (py 3.11–3.13, ts build+tests) |
@@ -1173,3 +1173,69 @@ planner text, this section governs.
   via `StartCrawl.schedule` → `configuration_required` until Batch 3
   schedule endpoints; session/answer/search routes land Batch 3/4 with
   honest 503s (D8).
+
+## Batch 3 status (15 Dec 2026)
+
+- [x] Store schema **v5**: `dataset_items.payload`, `deliveries`,
+  `recipes`, monitor scheduling columns (`check_interval_secs` default
+  3600, `last_checked_at`, `last_error`), webhook `secret` +
+  `allow_private` columns (additive ALTERs). v4→v5 migration test
+  preserves rows; versions [1..5]. Payload plumbed through
+  `complete_page` / append paths (extract.batch records it via the
+  driver schema path; crawl rows stay NULL).
+- [x] Dataset endpoints + export executor (`dataset.export` op):
+  list/get (id or name), NDJSON items page (`X-Next-Cursor`, keyset
+  `(created_at, seq, url)`), export submit (scope `dataset:export`),
+  `GET /v1/jobs/{id}/artifact` download (409 until completed).
+  Streaming jsonl/csv/**parquet** (`parquet =60.2.0` pinned exact,
+  feature-trimmed, no Arrow — fresh resolves drifted to a 60.3 API
+  flip, hence the exact pin) via content-addressed blob. **Secret
+  scan (D10)**: nyx_/sk-/AKIA/PEM detectors quarantine the export
+  (`export_quarantined`, HTTP 422, no artefact written) — asserted at
+  executor and job level, plus REST scope-deny and pagination.
+- [x] Monitors (`nyx-monitors`): `check_once`/`check_all_due` —
+  baseline-only first capture, SimHash `> threshold` fires DiffEvent +
+  `monitor.changed` dispatch, failures stamp `last_error` without
+  diffing. Serve scheduler tick runs due checks inline + dead-letter
+  sweep (7d, hourly gate). REST create/list/diffs (scope `monitor`).
+  Tests: baseline→change, below-threshold silence, signed dispatch
+  capture, failed-fetch stamping.
+- [x] Webhooks: REST register/list/revoke (scope `webhook:register`;
+  HTTPS-only + SSRF-classified registration, secret ≥16 chars).
+  **Secret-storage decision**: the security spec (§10/T11) mandates
+  HTTPS-only + SSRF-guarded delivery but is silent on at-rest storage;
+  HMAC signing needs the key, so the plaintext secret lives in the
+  local DB column `webhooks.secret` (documented local-first tradeoff,
+  `secret_hash` = sha256 fingerprint) and is **never** returned by
+  any API/CLI output (asserted). Dispatcher: `WebhookTransport`
+  trait, reqwest impl with resolve-once classification + pinned-IP
+  connect, `X-Nyx-Signature: sha256=<hmac>` (known-vector test),
+  5 attempts 1/2/4/8/16s backoff, deliveries rows, dead-letter
+  retention. Emitters: job.completed/failed/canceled (executor +
+  cancel), monitor.changed. `budget.threshold` emission **deferred**
+  (would couple nyx-auth recording to dispatch; recorded here per
+  brief allowance — revisit with Batch 4 MCP budget surfacing).
+  Revoke = hard-delete, or disable when delivery history exists (FK
+  retention). Real-loopback-TLS delivery test **not** included —
+  fake-transport coverage only, stated honestly.
+- [x] P0 reprocess (FR-46): `POST /v1/datasets/{id}/reprocess` (scope
+  `dataset:reprocess`, added to security §10 + auth constants).
+  Executor re-runs the ladder over existing snapshots only,
+  deterministic-strategy allowlist (`llm:*`/`plugin:*` →
+  `schema_invalid`), recipe lookup via `recipes` table, new immutable
+  `DatasetVersion` + version-scoped items (`{name}@v{n}`), coverage
+  (`snapshots_missing` counted, never invented). Determinism test:
+  two runs → identical payload sets; llm rejection asserted.
+- [x] CLI: `nyx dataset ls|items|export|reprocess`,
+  `nyx monitor ls|add|diffs`, `nyx webhook ls|add|rm` on the embedded
+  engine (owner principal, JobService for export/reprocess,
+  `--secret-env` supported, secrets never printed).
+- [x] Specs: api-spec §3.5 artefact-download route + §8
+  `export_quarantined`; security §10 `dataset:reprocess` row.
+- [x] Evidence: full-suite green incl. `gen` clean (Batch 3 OpenAPI
+  surface regenerated from CI artefact): Rust
+  [49591944092](https://github.com/20Youssef10/nyx/actions/runs/49591944092)
+  **success**; Security (lockfile change)
+  [49591944109](https://github.com/20Youssef10/nyx/actions/runs/49591944109)
+  **success** (1 non-blocking audit warning).
+- [ ] Batch 4 (MCP complete) — **not started**, per brief.
