@@ -877,7 +877,7 @@ from Batch 5 once the trait is stable.
 | Batch | Content (workstreams) | Exit evidence for the batch |
 |---|---|---|
 | **0 — Adopt & probe** | Spec-adoption PRs: P0/P1/P7 into `api-spec.md` (§2 ops, §4 tools/resources), `data-model.md`, `security-and-compliance.md` §10 (elicitation row) — or recorded deferrals (D3). **Spike S6**: rmcp 3.x MRTR/elicitation + ≥2 real clients (dated evidence). **Parquet probe** (D1), cron-crate check, `object_store` probe, PG dialect inventory, Python-transport probe (D5), Studio embed probe. All probe kill criteria recorded | Merged spec amendments (or deferral notes) + probe records with recommendations accepted/rejected. No code beyond spike branches-or-docs **✅ Done 15 Dec 2026** — see §Batch 0 status below. |
-| **1 — Platform foundation** | `nyx-iface` platform types (schedule/dataset/monitor/webhook/principal/budget/export/reprocess-if-adopted); store schema v4 (entities above) on SQLite + trait extraction begins (WS4 trait half); `nyx-jobs` lifecycle + scheduler cron; `nyx-auth` core (keys/scopes/budgets/audit) — WS1+WS2 on SQLite, owner mode only | Contract tests per WS1/WS2; v3→v4 migration read-back green in CI; `just gen` clean with new ops on all projections |
+| **1 — Platform foundation** | `nyx-iface` platform types (schedule/dataset/monitor/webhook/principal/budget/export/reprocess-if-adopted); store schema v4 (entities above) on SQLite + trait extraction begins (WS4 trait half); `nyx-jobs` lifecycle + scheduler cron; `nyx-auth` core (keys/scopes/budgets/audit) — WS1+WS2 on SQLite, owner mode only | Contract tests per WS1/WS2; v3→v4 migration read-back green in CI; `just gen` clean with new ops on all projections **✅ Done 15 Dec 2026** — see §Batch 1 status below. |
 | **2 — REST live** | WS3 full (`nyx-server` real handlers, SSE replay, idempotency, pagination, metrics, OpenAPI); `serve` as executor + scheduler-lease holder; WS2 middleware enforcing scopes on every route; WS8 incremental (`job ls/get/cancel/logs` real) | REST contract suite green; agent-loop pack **skeleton** (2 hermetic scenarios) green in dispatch job; security review of auth middleware before non-owner paths open |
 | **3 — Datasets out + monitors + webhooks** | Export formats incl. Parquet (post-probe); `nyx-monitors` diffing + RSS/Atom; webhook dispatcher HMAC/retries/dead-letter + owner-config `file:`/`command:`; P0 reprocess job kind (if adopted); WS8 `dataset/monitor/webhook/store/export` commands | WS1 acceptance suites (exports round-trip, webhook sink, monitor goldens); `nyx export --everything` round-trip on a fixture store |
 | **4 — MCP complete** | WS5 full tool set on stdio `--agent`; elicitation gate (if S6 passed); HTTP `/mcp` via serve; P7 resources (recall per probe). WS8 `auth` commands + hardened `mcp` CLI | WS5 suites green incl. elicitation (or documented fallback); tool-list snapshot diff reviewed; agent-loop skeleton now runs through the real MCP path |
@@ -1071,3 +1071,57 @@ planner text, this section governs.
   only (WS9), never a substitute pass.
 - [ ] Batch 1 implementation — **not started**; follows the owner's
   review of this Batch 0 report, per brief.
+
+## Batch 1 status (15 Dec 2026)
+
+- [x] `nyx-iface` platform types: principals/budget, schedules, datasets
+  (+ export/reprocess FR-46), monitors/diffs, webhooks (secret
+  write-only), recall (FR-47) — schemars + utoipa-mirrored, snake_case,
+  no existing type changed.
+- [x] `nyx-store` schema v4 + trait split: `SqliteStore` (alias `Store`
+  kept), `StateStore` (job lifecycle + platform entities) / `AuthStore`
+  (principals/audit/usage) traits; principals (argon2 PHC + sha256
+  lookup), dual-read schedules (transactional rebuild; legacy
+  `every_seconds` rows preserved, NO silent cron invention), monitors/
+  diffs, webhooks, `audit_log`, `usage_daily`, `datasets` +
+  `dataset_versions` tables (FR-46 §2.3). Migration test: hand-built v3
+  DB upgrades preserving jobs/frontier/schedules; versions [1,2,3,4];
+  init twice idempotent. Honest boundary: the frontier hot path
+  (`complete_page`, batch claims) stays on the concrete store until
+  Batch 5 completes trait extraction.
+- [x] `nyx-auth` `PrincipalService`: bootstrap owner (idempotent,
+  explicit-principal owner semantics — no ambient identity), argon2id
+  keys (`nyx_<32B hex>`, plaintext once, hashes only stored; argon2
+  0.6.0 + rand 0.10 licence/MSRV verified on crates.io 15 Dec 2026),
+  authenticate (constant-ish + failure audit), `require_scope` with
+  exact §10 strings, budget check/record (UTC-day windows), audit on
+  create/revoke. Tests: key round-trip/wrong/revoked, scope deny,
+  budget deny at limit, audit rows, owner bypass documented + tested.
+- [x] `nyx-jobs` `JobService`: submit (scope+budget+audit+idempotent
+  replay), get/list/cancel; executor `run_worker_once` — `crawl` via
+  `nyx_crawl::run_crawl`, `scrape.batch`/`extract.batch` via shared
+  `run_batch` (extract ladder runs per page when schema set; record
+  payload persistence is Batch 3 dataset work), unsupported ops fail
+  with recorded `configuration_required`; scheduler `tick` (lease,
+  exactly one job per due schedule per tick — missed instants skipped,
+  documented catch-up policy — croner 5.0.2 next-due / interval
+  dual-read, deterministic idempotency keys); `run_worker_loop` with
+  Notify cancel + bounded iterations. check-deps: jobs→{crawl,auth,
+  fetch} same-layer platform edges documented in the gate.
+- [x] Tests green in CI: store `v3_database_upgrades_preserving_rows`,
+  `platform_crud_round_trips`; auth `key_round_trip_wrong_key_and_revocation`,
+  `scope_deny_and_admin_creation_gate`, `budget_deny_at_limit_and_audit_rows`,
+  `bootstrap_owner_is_idempotent_and_implicit_scoped`; jobs
+  `submit_crawl_executes_and_writes_dataset`, `cancel_queued_prevents_claim`,
+  `unsupported_op_fails_with_configuration_required`,
+  `scheduler_tick_fires_exactly_once_per_due_schedule`,
+  `worker_loop_bounded_iterations`. Existing S1/driver/bench suites green.
+- [x] Evidence runs: fresh-resolve full green
+  [49561118874](https://github.com/20Youssef10/nyx/actions/runs/49561118874)
+  (lockfile regenerated via CI artefact after new deps:
+  argon2/rand/croner/async-trait); `--locked` rerun
+  [49561686495](https://github.com/20Youssef10/nyx/actions/runs/49561686495)
+  **success**; Security (path-filtered, triggered by `Cargo.lock` change)
+  [49561686405](https://github.com/20Youssef10/nyx/actions/runs/49561686405)
+  **success** (cargo audit reported 1 warning, non-blocking).
+- [ ] Batch 2 (REST live) — **not started**, per brief.
