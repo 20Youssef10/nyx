@@ -52,6 +52,10 @@ jobs:
           NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
           NYX_CHROMIUM_NO_SANDBOX=1 \
             cargo test -p nyx-render launch_and_navigate_real_chromium -- --ignored --nocapture
+          # R1 netns containment leg (Linux): isolated launch + zero-UDP assert.
+          NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
+          NYX_CHROMIUM_NO_SANDBOX=1 \
+            cargo test -p nyx-render isolated_netns_launch_and_udp_containment -- --ignored --nocapture
 
       - name: Sandbox-on launch attempt (environment finding, non-blocking)
         if: always()

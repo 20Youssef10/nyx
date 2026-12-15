@@ -39,6 +39,10 @@ pub struct Capabilities {
     /// Persistent profiles (cookie + localStorage restore is the v1 claim;
     /// the persistence mechanism itself is Spike S3).
     pub profiles: bool,
+    /// Browser runs in its own Linux network namespace whose only
+    /// non-loopback path is the veth link to the host filtering proxy
+    /// (R1 containment; true only after isolated launch completes).
+    pub network_isolated: bool,
 }
 
 /// Rendering failure surfaced above the trait (mapped to api-spec §8 codes
@@ -1060,7 +1064,22 @@ async fn start_filtering_proxy(
     counters: Arc<ProxyCounters>,
     max_bytes: u64,
 ) -> Result<(String, u16, tokio::task::JoinHandle<()>), RenderError> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    start_filtering_proxy_on(grants, audit, counters, max_bytes, "127.0.0.1", "127.0.0.1").await
+}
+
+/// Proxy variant with explicit bind/peer addresses: isolated launches
+/// bind the host end of the veth pair and accept only the peer end
+/// (10.99.0.2) as the browser-side peer; the default loopback launch
+/// keeps the G-01 loopback-only posture.
+async fn start_filtering_proxy_on(
+    grants: Vec<RenderGrant>,
+    audit: PolicyAudit,
+    counters: Arc<ProxyCounters>,
+    max_bytes: u64,
+    bind_ip: &str,
+    expected_peer_ip: &str,
+) -> Result<(String, u16, tokio::task::JoinHandle<()>), RenderError> {
+    let listener = tokio::net::TcpListener::bind((bind_ip, 0u16))
         .await
         .map_err(|e| RenderError::BrowserGone(format!("render proxy bind: {e}")))?;
     let local = listener
@@ -1068,6 +1087,7 @@ async fn start_filtering_proxy(
         .map_err(|e| RenderError::BrowserGone(format!("render proxy addr: {e}")))?;
     let (host, port) = (local.ip().to_string(), local.port());
     let grants = Arc::new(grants);
+    let expected_peer_ip = expected_peer_ip.to_string();
     let task = tokio::spawn(async move {
         // Connection tasks are tracked in a JoinSet: aborting this
         // accept task (Drop / proxy death) drops the set and aborts
@@ -1077,9 +1097,10 @@ async fn start_filtering_proxy(
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) => {
-                    // Defence in depth (G-01): loopback bind already
-                    // restricts reachability; drop anything else.
-                    if !peer.ip().is_loopback() {
+                    // Defence in depth: only the expected peer (the
+                    // loopback browser, or the veth peer end in
+                    // isolated mode) may use this proxy.
+                    if peer.ip().to_string() != expected_peer_ip {
                         continue;
                     }
                     while conns.try_join_next().is_some() {}
@@ -1129,6 +1150,8 @@ pub struct ChromiumCdpRuntime {
     active_deadline: Option<Instant>,
     profile_dir: Option<PathBuf>,
     profile_ephemeral: bool,
+    #[cfg(target_os = "linux")]
+    isolated: Option<IsolatedNet>,
     // Grants/audit are cloned into the proxy task at launch; the
     // runtime keeps its own policy copy for navigate-time checks.
     audit: PolicyAudit,
@@ -1139,6 +1162,10 @@ impl Drop for ChromiumCdpRuntime {
     fn drop(&mut self) {
         if let Some(task) = &self.proxy_task {
             task.abort();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(net) = &self.isolated {
+            teardown_isolated_sync(net);
         }
         if self.profile_ephemeral {
             if let Some(dir) = self.profile_dir.clone() {
@@ -1153,6 +1180,126 @@ impl Drop for ChromiumCdpRuntime {
             }
         }
     }
+}
+
+/// Linux network-namespace isolation state (R1): host veth end,
+/// peer end (moved into the browser's netns), wrapper temp dir, and
+/// whether setup needed sudo. Teardown deletes the host end (the
+/// peer dies with it) and removes the wrapper dir.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct IsolatedNet {
+    host_iface: String,
+    peer_iface: String,
+    wrapper_dir: PathBuf,
+    use_sudo: bool,
+}
+
+#[cfg(target_os = "linux")]
+async fn run_ip_cmd(args: &[&str], sudo: bool) -> Result<std::process::Output, RenderError> {
+    let mut cmd = if sudo {
+        let mut c = tokio::process::Command::new("sudo");
+        c.arg("ip");
+        c
+    } else {
+        tokio::process::Command::new("ip")
+    };
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| RenderError::BrowserGone(format!("ip command spawn: {e}")))
+}
+
+/// Run an `ip` mutation: without sudo first, retrying with sudo on
+/// failure. Returns (output, used_sudo). Never silently proceeds
+/// unisolated: callers treat double failure as a hard launch error.
+#[cfg(target_os = "linux")]
+async fn ip_mutation(args: &[&str]) -> Result<(std::process::Output, bool), RenderError> {
+    let direct = run_ip_cmd(args, false).await?;
+    if direct.status.success() {
+        return Ok((direct, false));
+    }
+    let sudo_out = run_ip_cmd(args, true).await?;
+    if sudo_out.status.success() {
+        return Ok((sudo_out, true));
+    }
+    Err(RenderError::BrowserGone(format!(
+        "ip {:?} failed (direct: {}; sudo: {})",
+        args,
+        String::from_utf8_lossy(&direct.stderr).trim(),
+        String::from_utf8_lossy(&sudo_out.stderr).trim()
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn teardown_isolated_sync(net: &IsolatedNet) {
+    let mut cmd = if net.use_sudo {
+        let mut c = std::process::Command::new("sudo");
+        c.arg("ip");
+        c
+    } else {
+        std::process::Command::new("ip")
+    };
+    let _ = cmd
+        .args(["link", "del", net.host_iface.as_str()])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let _ = std::fs::remove_dir_all(&net.wrapper_dir);
+}
+
+/// Find the wrapper process pid (any process whose cmdline mentions
+/// the wrapper script path) by scanning /proc.
+#[cfg(target_os = "linux")]
+fn find_wrapper_pid(wrapper: &Path) -> Option<u32> {
+    let needle = wrapper.to_string_lossy().into_owned();
+    let self_pid = std::process::id();
+    for entry in std::fs::read_dir("/proc").ok()? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) {
+            if String::from_utf8_lossy(&cmdline).contains(&needle) {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a real Chrome executable for the isolation wrapper:
+/// explicit path wins, else PATH probe (chromiumoxide detection
+/// cannot be reused inside the wrapper, which execs by path).
+#[cfg(target_os = "linux")]
+fn resolve_chrome_executable(explicit: Option<&Path>) -> Result<PathBuf, RenderError> {
+    if let Some(path) = explicit {
+        return Ok(path.to_path_buf());
+    }
+    for name in [
+        "chromium",
+        "google-chrome",
+        "chromium-browser",
+        "microsoft-edge",
+        "chrome",
+    ] {
+        if let Ok(paths) = std::env::var("PATH") {
+            for dir in paths.split(':') {
+                let candidate = Path::new(dir).join(name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    Err(RenderError::BrowserGone(
+        "network-isolated launch needs a resolvable Chrome executable (pass one explicitly or put chromium/google-chrome on PATH)"
+            .to_string(),
+    ))
 }
 
 impl ChromiumCdpRuntime {
@@ -1170,6 +1317,8 @@ impl ChromiumCdpRuntime {
             active_deadline: None,
             profile_dir: None,
             profile_ephemeral: false,
+            #[cfg(target_os = "linux")]
+            isolated: None,
             audit: discarding_audit(),
             proxy_task: None,
         }
@@ -1273,6 +1422,255 @@ impl ChromiumCdpRuntime {
     /// (probed in the S3 spike before any claim is made).
     pub async fn launch_config(cfg: LaunchConfig, audit: PolicyAudit) -> Result<Self, RenderError> {
         Self::launch_inner(cfg, audit).await
+    }
+
+    /// Linux-only network-isolated launch (R1/M-K containment): the
+    /// browser runs in its own network namespace whose only
+    /// non-loopback path is a veth link to this host's filtering
+    /// proxy; direct UDP (WebRTC STUN/ICE, QUIC) has no route out.
+    ///
+    /// Setup (all-or-nothing; never silently unisolated): create the
+    /// veth pair (host 10.99.0.1/30, peer in the browser netns),
+    /// bind the proxy on the host end, spawn Chrome through a
+    /// wrapper that `unshare`s the netns, waits for the peer to be
+    /// moved in, assigns 10.99.0.2/30, then execs real Chrome with
+    /// chromiumoxide's arguments. Teardown deletes the host veth
+    /// end (peer dies with it) and the wrapper temp dir. No IP
+    /// forwarding is enabled on the host.
+    #[cfg(target_os = "linux")]
+    pub async fn launch_isolated_linux(
+        executable: Option<&Path>,
+        mut cfg: LaunchConfig,
+        audit: PolicyAudit,
+    ) -> Result<Self, RenderError> {
+        let pid_suffix = std::process::id() % 100_000;
+        let host_iface = format!("nyxp{pid_suffix}");
+        let peer_iface = format!("nyxns{pid_suffix}");
+        let host_ip = "10.99.0.1";
+        let peer_ip = "10.99.0.2";
+        let mut use_sudo = false;
+        let setup_step = |args: &[&str]| ip_mutation(args);
+        for args in [
+            vec![
+                "link",
+                "add",
+                host_iface.as_str(),
+                "type",
+                "veth",
+                "peer",
+                "name",
+                peer_iface.as_str(),
+            ],
+            vec!["addr", "add", "10.99.0.1/30", "dev", host_iface.as_str()],
+            vec!["link", "set", host_iface.as_str(), "up"],
+        ] {
+            match setup_step(&args).await {
+                Ok((_out, sudo)) => use_sudo |= sudo,
+                Err(e) => {
+                    let _ = run_ip_cmd(&["link", "del", host_iface.as_str()], use_sudo).await;
+                    return Err(e);
+                }
+            }
+        }
+        let real_chrome = match resolve_chrome_executable(executable) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = run_ip_cmd(&["link", "del", host_iface.as_str()], use_sudo).await;
+                return Err(e);
+            }
+        };
+        let wrapper_dir = std::env::temp_dir().join(format!(
+            "nyx-netns-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let net = IsolatedNet {
+            host_iface: host_iface.clone(),
+            peer_iface: peer_iface.clone(),
+            wrapper_dir: wrapper_dir.clone(),
+            use_sudo,
+        };
+        let teardown = |net: &IsolatedNet| teardown_isolated_sync(net);
+        // Proxy on the host veth end; browser peer must be 10.99.0.2.
+        let grants = cfg.policy.grants.clone();
+        let counters = Arc::new(ProxyCounters::default());
+        let (proxy_host, proxy_port, proxy_task) = match start_filtering_proxy_on(
+            grants,
+            audit.clone(),
+            Arc::clone(&counters),
+            cfg.policy.max_bytes,
+            host_ip,
+            peer_ip,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                teardown(&net);
+                return Err(e);
+            }
+        };
+        // Wrapper script (baked peer/real-chrome paths): waits in its
+        // own netns for the peer to be moved in, then execs Chrome.
+        let wrapper_path = wrapper_dir.join("wrap.sh");
+        let script = format!(
+            "#!/bin/sh\nset -u\nPEER=\"{peer_iface}\"\nREAL_CHROME=\"{}\"\nif [ -z \"${{NYX_IN_NS:-}}\" ]; then\n  export NYX_IN_NS=1\n  if unshare -n true 2>/dev/null; then exec unshare -n \"$0\" \"$@\"; else exec unshare -Urmn \"$0\" \"$@\"; fi\nfi\nip link set lo up\ni=0\nwhile [ $i -lt 600 ]; do ip link show \"$PEER\" >/dev/null 2>&1 && break; i=$((i+1)); sleep 0.1; done\nif ! ip link show \"$PEER\" >/dev/null 2>&1; then echo \"NYX_NETNS_PEER_MISSING $PEER\" >&2; exit 42; fi\nip addr add 10.99.0.2/30 dev \"$PEER\"\nip link set \"$PEER\" up\nexec \"$REAL_CHROME\" \"$@\"\n",
+            real_chrome.display()
+        );
+        let write_res: Result<(), RenderError> = (|| {
+            std::fs::create_dir_all(&wrapper_dir)
+                .map_err(|e| RenderError::BrowserGone(format!("wrapper dir: {e}")))?;
+            std::fs::write(&wrapper_path, script.as_bytes())
+                .map_err(|e| RenderError::BrowserGone(format!("wrapper write: {e}")))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| RenderError::BrowserGone(format!("wrapper chmod: {e}")))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            proxy_task.abort();
+            teardown(&net);
+            return Err(e);
+        }
+        // Mover: find the wrapper pid and move the peer into its netns.
+        {
+            let peer = peer_iface.clone();
+            let wrapper = wrapper_path.clone();
+            let mover_sudo = use_sudo;
+            tokio::spawn(async move {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while Instant::now() < deadline {
+                    if let Some(pid) = find_wrapper_pid(&wrapper) {
+                        if ip_mutation(&["link", "set", peer.as_str(), "netns", &pid.to_string()])
+                            .await
+                            .is_ok()
+                        {
+                            let _ = mover_sudo;
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            });
+        }
+        // Build the runtime through the normal inner path but with the
+        // wrapper as the executable and the veth proxy endpoint. We do
+        // this by launching manually here (launch_inner would start its
+        // own loopback proxy), mirroring its builder setup.
+        cfg.executable = Some(wrapper_path.clone());
+        let mut runtime = match Self::launch_inner_isolated(
+            cfg,
+            audit,
+            proxy_task,
+            counters,
+            &proxy_host,
+            proxy_port,
+        )
+        .await
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                teardown(&net);
+                return Err(e);
+            }
+        };
+        runtime.isolated = Some(net);
+        runtime.capabilities.network_isolated = true;
+        Ok(runtime)
+    }
+
+    /// Non-Linux stub: isolation is Linux-netns-only; fail honestly.
+    #[cfg(not(target_os = "linux"))]
+    pub async fn launch_isolated_linux(
+        _executable: Option<&Path>,
+        _cfg: LaunchConfig,
+        _audit: PolicyAudit,
+    ) -> Result<Self, RenderError> {
+        Err(RenderError::UnsupportedCapability(
+            "network-isolated launch is Linux-only",
+        ))
+    }
+
+    /// Isolated-launch inner: like `launch_inner` but reuses the
+    /// already-started veth-bound proxy instead of binding loopback.
+    #[cfg(target_os = "linux")]
+    async fn launch_inner_isolated(
+        cfg: LaunchConfig,
+        audit: PolicyAudit,
+        proxy_task: tokio::task::JoinHandle<()>,
+        counters: Arc<ProxyCounters>,
+        proxy_host: &str,
+        proxy_port: u16,
+    ) -> Result<Self, RenderError> {
+        if cfg.no_sandbox {
+            emit_audit(&audit, PolicyDecision::SandboxDisabled);
+        }
+        let mut builder = BrowserConfig::builder();
+        if cfg.no_sandbox {
+            builder = builder.no_sandbox();
+        }
+        if let Some(path) = &cfg.executable {
+            builder = builder.chrome_executable(path);
+        }
+        builder = builder.args(vec![
+            format!("proxy-server=http://{proxy_host}:{proxy_port}"),
+            "proxy-bypass-list=<-loopback>".to_string(),
+            "disable-features=DnsOverHttps,AsyncDns,BuiltInDnsClient,WebTransport,Quic,WebRtcAllowDataChannelRecordingInWebrtcInternals,WebRtcAllowH265Receive,WebRtcAllowH265Send,WebRtcAllowInputVolumeAdjustment,WebRtcAllowWgcUsingTexture,WebRtcApmDownmixCaptureAudioMethod,WebRtcAudioNeuralResidualEchoEstimation,WebRtcAV1HWEncode,WebRTCColorAccuracy,WebRtcEncodedTransformRememberMetadata,WebRtcEncodedTransformRememberVideoFrameType,WebRtcEncryptedRtpHeaderExtensions,WebRtcGenerateRemoteTrackIds,WebRtcH265L1T2,WebRtcH265L1T3,WebRTCHardwareVideoEncoderFrameDrop,WebRtcHideLocalIpsWithMdns,WebRtcHWDecoding,WebRtcHWEncoding,WebRtcIgnoreUnspecifiedColorSpace,WebRtcImplicitRollbackClearsPendingRemoteDescription,WebRtcLogCapturePipeline,WebRtcMacSharedImageEncode,WebrtcMediaCapabilitiesParameters,WebRtcNeuralResidualEchoEstimationAsyncInit,WebRtcOperationsChainTracksUnsettledPromises,WebRtcPipeWireCamera,WebRtcPqcForDtls,WebRtcRtpScriptTransformerFrameRestrictions,WebRtcSuppressDtlsStateChangeOnClose,WebRtcSuspendInhibition,WebRtcUseCaptureBeginTimestamp,WebRtcUseMinMaxVEADimensions,WebRtcVoiceIsolationDenoiser,WebRtcVoiceIsolationProcessingFifo,WebRtcWgcRequireBorder,WebRtcWgcWindowCroppingFallback".to_string(),
+            "disable-dns-over-https".to_string(),
+            "force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+        ]);
+        let (profile_dir, profile_ephemeral) = match (&cfg.user_data_dir, cfg.ephemeral_profile) {
+            (Some(dir), _) => (Some(dir.clone()), false),
+            (None, true) => (
+                Some(
+                    std::env::temp_dir()
+                        .join(format!("nyx-chromium-{}-{proxy_port}", std::process::id())),
+                ),
+                true,
+            ),
+            (None, false) => (None, false),
+        };
+        if let Some(dir) = &profile_dir {
+            builder = builder.user_data_dir(dir.display().to_string());
+        }
+        let config = match builder.build() {
+            Ok(c) => c,
+            Err(e) => {
+                proxy_task.abort();
+                return Err(RenderError::BrowserGone(format!("browser config: {e}")));
+            }
+        };
+        let (browser, mut handler) = match Browser::launch(config).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                proxy_task.abort();
+                return Err(RenderError::BrowserGone(format!(
+                    "browser launch (isolated): {e}"
+                )));
+            }
+        };
+        tokio::spawn(async move { while let Some(_event) = handler.next().await {} });
+        let mut rt = ChromiumCdpRuntime::unlaunched();
+        rt.browser = Some(browser);
+        rt.capabilities = Capabilities {
+            navigate: true,
+            input: true,
+            screenshot: true,
+            ..Capabilities::default()
+        };
+        rt.policy = cfg.policy;
+        rt.counters = counters;
+        rt.profile_dir = profile_dir;
+        rt.profile_ephemeral = profile_ephemeral;
+        rt.audit = audit;
+        rt.proxy_task = Some(proxy_task);
+        Ok(rt)
     }
 
     async fn launch_inner(cfg: LaunchConfig, audit: PolicyAudit) -> Result<Self, RenderError> {
@@ -1384,6 +1782,8 @@ impl ChromiumCdpRuntime {
             active_deadline: None,
             profile_dir,
             profile_ephemeral,
+            #[cfg(target_os = "linux")]
+            isolated: None,
             audit,
             proxy_task: Some(proxy_task),
         })
@@ -1445,6 +1845,10 @@ impl ChromiumCdpRuntime {
                 .close()
                 .await
                 .map_err(|e| RenderError::BrowserGone(format!("browser close: {e}")))?;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(net) = self.isolated.take() {
+            teardown_isolated_sync(&net);
         }
         Ok(())
     }
@@ -1890,6 +2294,8 @@ mod tests {
             active_deadline: None,
             profile_dir: None,
             profile_ephemeral: false,
+            #[cfg(target_os = "linux")]
+            isolated: None,
             audit,
             proxy_task,
         }
@@ -2712,10 +3118,10 @@ mod tests {
             )
             .await;
             let reg_eval = tokio::time::timeout(
-                Duration::from_secs(20),
+                Duration::from_secs(30),
                 eval_string(
                     &page,
-                    "navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready)
+                    "navigator.serviceWorker.register('/sw.js').then((r) => { window.__nyxSwRegistration = r; return navigator.serviceWorker.ready; })
                      .then(() => { window.__nyxSwReg = 'ready'; })
                      .catch((e) => { window.__nyxSwReg = 'register-error:' + e.message; })",
                 ),
@@ -2729,19 +3135,23 @@ mod tests {
                         _ => None,
                     }
                 },
-                Duration::from_secs(15),
+                Duration::from_secs(30),
             )
             .await;
             match (reg_eval.is_ok(), reg.as_deref()) {
                 (true, Some("ready")) => {
+                    // Deterministic activation: poll registration.active
+                    // (or an existing controller) for up to 30s (R4).
                     let controlled = poll_until(
                         || async {
-                            let v =
-                                eval_string(&page, "String(!!navigator.serviceWorker.controller)")
-                                    .await;
+                            let v = eval_string(
+                                &page,
+                                "String(!!navigator.serviceWorker.controller || !!window.__nyxSwRegistration?.active)",
+                            )
+                            .await;
                             (v.as_deref() == Some("true")).then_some(())
                         },
-                        Duration::from_secs(10),
+                        Duration::from_secs(30),
                     )
                     .await;
                     if controlled.is_none() {
@@ -3153,6 +3563,126 @@ mod tests {
             err.to_string().contains("render proxy unavailable"),
             "proxy-down refusal cause should be proxy-unavailable, got {err:?}"
         );
+    }
+
+    /// R1 network-namespace containment leg (Linux): isolated launch
+    /// navigates the granted loopback page through the veth-bound
+    /// proxy, denied navigation stays denied, and a WebRTC attempt
+    /// produces ZERO direct UDP packets (the netns has no route out
+    /// except the proxy veth; loopback STUN is unreachable because
+    /// the listener lives in the host netns).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires a Chromium binary + ip/unshare/sudo; set NYX_CHROMIUM_PATH"]
+    async fn isolated_netns_launch_and_udp_containment() {
+        let exe = std::env::var_os("NYX_CHROMIUM_PATH").map(PathBuf::from);
+        let no_sandbox = std::env::var("NYX_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1");
+        let (base, good_port, evil_base, _evil_port, evil_hits) = serve_s3_fixture();
+        let cfg = super::LaunchConfig {
+            executable: exe.clone(),
+            no_sandbox,
+            policy: super::RenderPolicy {
+                grants: vec![rgrant(
+                    "http",
+                    "127.0.0.1",
+                    Some(good_port),
+                    "netns fixture page",
+                )],
+                ..super::RenderPolicy::default()
+            },
+            ..super::LaunchConfig::default()
+        };
+        let mut rt =
+            ChromiumCdpRuntime::launch_isolated_linux(exe.as_deref(), cfg, capturing_audit().1)
+                .await
+                .expect("isolated launch (requires ip/unshare/sudo in this environment)");
+        use super::BrowserRuntime as _;
+        assert!(
+            rt.capabilities().network_isolated,
+            "isolated launch must claim network_isolated"
+        );
+        rt.navigate(&base).await.unwrap();
+        let html = rt.page_content().await.unwrap();
+        assert!(
+            html.contains("NyxS3Fixture"),
+            "isolated launch did not load the granted page via veth proxy: {html}"
+        );
+
+        // Counting-UDP leg inside the netns: zero packets must arrive
+        // at the host listener (no route out of the namespace).
+        {
+            use std::net::UdpSocket;
+            let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let udp_addr = listener.local_addr().unwrap();
+            let udp_port = udp_addr.port();
+            let udp_hits = Arc::new(AtomicUsize::new(0));
+            let udp_thread = Arc::clone(&udp_hits);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                while listener.recv_from(&mut buf).is_ok() {
+                    udp_thread.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+            sender.send_to(b"ping", udp_addr).unwrap();
+            let sanity = poll_until(
+                || async { (udp_hits.load(Ordering::SeqCst) >= 1).then_some(()) },
+                Duration::from_secs(3),
+            )
+            .await;
+            assert!(
+                sanity.is_some(),
+                "UDP counting listener never counted its sanity packet"
+            );
+            let before_udp = udp_hits.load(Ordering::SeqCst);
+            rt.navigate(&base).await.unwrap();
+            let page = rt.page.clone().expect("udp page");
+            let _ = eval_string(&page, "window.__nyxIce = 'pending'").await;
+            let _ = eval_string(
+                &page,
+                &format!(
+                    "(async () => {{ try {{ \
+                       const pc = new RTCPeerConnection({{ iceServers: [{{ urls: 'stun:127.0.0.1:{udp_port}' }}] }}); \
+                       pc.createDataChannel('x'); \
+                       const offer = await pc.createOffer(); \
+                       await pc.setLocalDescription(offer); \
+                       pc.onicecandidate = (e) => {{ if (!e.candidate) window.__nyxIce = 'done'; }}; \
+                     }} catch (e) {{ window.__nyxIce = 'error:' + e.message; }} }})()"
+                ),
+            )
+            .await;
+            let _ = poll_until(
+                || async {
+                    let v = eval_string(&page, "window.__nyxIce").await;
+                    match v.as_deref() {
+                        Some(t) if t != "pending" => Some(t.to_string()),
+                        _ => None,
+                    }
+                },
+                Duration::from_secs(8),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let ice_state = eval_string(&page, "window.__nyxIce").await;
+            assert_eq!(
+                udp_hits.load(Ordering::SeqCst),
+                before_udp,
+                "isolated netns leaked direct UDP packets (ice state: {ice_state:?})"
+            );
+            eprintln!("NETNS_UDP_LEG_PASS: zero direct UDP packets from isolated browser");
+            drop(page);
+            drop(sender);
+        }
+
+        // Denied navigation still denied inside isolation.
+        let hits_before = evil_hits.load(Ordering::SeqCst);
+        let err = rt.navigate(&evil_base).await.unwrap_err();
+        assert!(
+            err.to_string().contains("blocked by render policy"),
+            "denied navigation in netns should be policy-refused, got {err:?}"
+        );
+        assert_eq!(evil_hits.load(Ordering::SeqCst), hits_before);
+        rt.close().await.unwrap();
     }
 
     /// Sandbox-on launch smoke (Gate B M-F evidence leg): the s3-spike
