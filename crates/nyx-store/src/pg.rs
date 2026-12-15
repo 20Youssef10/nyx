@@ -78,7 +78,7 @@ impl PgStore {
     pub async fn ping(&self) -> Result<(), StoreError> {
         match tokio::time::timeout(
             Duration::from_secs(5),
-            sqlx::query_scalar("SELECT 1").fetch_one(&self.pool),
+            sqlx::query_scalar::<sqlx::Postgres, i64>("SELECT 1").fetch_one(&self.pool),
         )
         .await
         {
@@ -133,7 +133,7 @@ async fn alloc_seq_tx(
          ON CONFLICT(scope) DO UPDATE SET \"next\" = seq_counters.\"next\" + 1 RETURNING \"next\"",
     )
     .bind(scope)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     Ok(row.get("next"))
 }
@@ -438,12 +438,24 @@ fn pg_principal_row(r: &PgRow) -> PrincipalRecord {
     }
 }
 
-const JOB_COUNTERS_SELECT: &str = "SELECT j.id, j.op, j.state, j.spec, j.submitted_by, j.dataset, \
+const PG_JOB_BY_ID_SQL: &str = "SELECT j.id, j.op, j.state, j.spec, j.submitted_by, j.dataset, \
         j.created_at, j.updated_at, \
         (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'done') AS pages, \
         (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'queued') AS queued, \
         (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'failed') AS errors \
-     FROM jobs j";
+     FROM jobs j WHERE j.id = $1";
+const PG_JOB_LIST_SQL: &str = "SELECT j.id, j.op, j.state, j.spec, j.submitted_by, j.dataset, \
+        j.created_at, j.updated_at, \
+        (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'done') AS pages, \
+        (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'queued') AS queued, \
+        (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'failed') AS errors \
+     FROM jobs j WHERE ($1::TEXT IS NULL OR j.state = $1::TEXT) ORDER BY j.created_at DESC, j.id DESC LIMIT $2";
+const PG_JOB_KEYSET_SQL: &str = "SELECT j.id, j.op, j.state, j.spec, j.submitted_by, j.dataset, \
+        j.created_at, j.updated_at, \
+        (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'done') AS pages, \
+        (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'queued') AS queued, \
+        (SELECT COUNT(*) FROM frontier f WHERE f.job_id = j.id AND f.state = 'failed') AS errors \
+     FROM jobs j WHERE ($1::TEXT IS NULL OR j.state = $1::TEXT) AND ($2::TEXT IS NULL OR j.op = $2::TEXT) AND ($3::BIGINT IS NULL OR (j.created_at < $3::BIGINT OR (j.created_at = $3::BIGINT AND j.id < $4::TEXT))) ORDER BY j.created_at DESC, j.id DESC LIMIT $5";
 
 impl PgStore {
     async fn init_schema_inner(&self) -> Result<(), StoreError> {
@@ -457,7 +469,7 @@ impl PgStore {
         let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM schema_migrations")
             .fetch_all(pool)
             .await?;
-        let mut mark = |v: i64| async move {
+        let mark = |v: i64| async move {
             sqlx::query(
                 "INSERT INTO schema_migrations(version, applied_at) VALUES($1, $2) \
                  ON CONFLICT(version) DO NOTHING",
@@ -677,7 +689,7 @@ impl StateStore for PgStore {
     }
 
     async fn get_job(&self, job_id: &str) -> Result<Option<JobRecord>, StoreError> {
-        let row = sqlx::query(&format!("{JOB_COUNTERS_SELECT} WHERE j.id = $1"))
+        let row = sqlx::query(PG_JOB_BY_ID_SQL)
             .bind(job_id)
             .fetch_optional(&self.pool)
             .await?;
@@ -689,14 +701,11 @@ impl StateStore for PgStore {
         limit: usize,
         state: Option<&str>,
     ) -> Result<Vec<JobRecord>, StoreError> {
-        let rows = sqlx::query(&format!(
-            "{JOB_COUNTERS_SELECT} WHERE ($1::TEXT IS NULL OR j.state = $1::TEXT) \
-             ORDER BY j.created_at DESC, j.id DESC LIMIT $2"
-        ))
-        .bind(state)
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = sqlx::query(PG_JOB_LIST_SQL)
+            .bind(state)
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows.iter().map(pg_job_row).collect())
     }
 
@@ -765,21 +774,14 @@ impl StateStore for PgStore {
             Some((at, id)) => (Some(*at), Some(id.clone())),
             None => (None, None),
         };
-        let rows = sqlx::query(&format!(
-            "{JOB_COUNTERS_SELECT} \
-             WHERE ($1::TEXT IS NULL OR j.state = $1::TEXT) \
-               AND ($2::TEXT IS NULL OR j.op = $2::TEXT) \
-               AND ($3::BIGINT IS NULL OR (j.created_at < $3::BIGINT \
-                    OR (j.created_at = $3::BIGINT AND j.id < $4::TEXT))) \
-             ORDER BY j.created_at DESC, j.id DESC LIMIT $5"
-        ))
-        .bind(state)
-        .bind(op)
-        .bind(after_at)
-        .bind(after_id)
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = sqlx::query(PG_JOB_KEYSET_SQL)
+            .bind(state)
+            .bind(op)
+            .bind(after_at)
+            .bind(after_id)
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows.iter().map(pg_job_row).collect())
     }
 
