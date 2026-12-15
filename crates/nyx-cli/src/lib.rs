@@ -2300,13 +2300,6 @@ mod tests {
         dir.join("nyx.db")
     }
 
-    fn loopback_grants() -> Vec<PrivateHostGrant> {
-        vec![PrivateHostGrant {
-            hosts: vec!["127.0.0.1".to_string()],
-            reason: "hermetic loopback fixture".to_string(),
-        }]
-    }
-
     #[tokio::test]
     async fn job_ls_get_cancel_logs_on_completed_crawl() {
         let db = temp_db_path("jobs");

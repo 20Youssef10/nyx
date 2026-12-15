@@ -575,6 +575,57 @@ enum ConfigAction {
     Profile,
 }
 
+/// Build grant-scoped fetch powers from CLI flags (shared by scrape/
+/// map/extract): private fetching and robots bypass require recorded
+/// reason (+ attestation) and are off by default; misuse exits 2.
+fn build_grants(
+    allow_private_host: &[String],
+    allow_private_reason: &Option<String>,
+    override_robots: bool,
+    reason: &Option<String>,
+    robots_attestation: &Option<String>,
+) -> (Vec<PrivateHostGrant>, Option<RobotsOverride>) {
+    let private_grants: Vec<PrivateHostGrant> = if allow_private_host.is_empty() {
+        Vec::new()
+    } else {
+        match allow_private_reason
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+        {
+            Some(grant_reason) => vec![PrivateHostGrant {
+                hosts: allow_private_host.to_vec(),
+                reason: grant_reason.to_string(),
+            }],
+            None => {
+                eprintln!("nyx: --allow-private-host requires --allow-private-reason \"...\"");
+                std::process::exit(2);
+            }
+        }
+    };
+    let robots_override: Option<RobotsOverride> = if override_robots {
+        match (
+            reason.as_deref().filter(|r| !r.trim().is_empty()),
+            robots_attestation
+                .as_deref()
+                .filter(|a| !a.trim().is_empty()),
+        ) {
+            (Some(grant_reason), Some(attestation)) => Some(RobotsOverride {
+                reason: grant_reason.to_string(),
+                attestation: attestation.to_string(),
+            }),
+            _ => {
+                eprintln!(
+                    "nyx: --override-robots requires --reason \"...\" and --robots-attestation \"...\""
+                );
+                std::process::exit(2);
+            }
+        }
+    } else {
+        None
+    };
+    (private_grants, robots_override)
+}
+
 fn parse_render(value: &Option<String>) -> RenderMode {
     match value.as_deref() {
         Some("never") => RenderMode::Never,
