@@ -422,8 +422,7 @@ fn parse_format(value: &Option<String>) -> Vec<OutputFormat> {
     }
 }
 
-#[tokio::main]
-async fn platform_exit(e: &nyx_cli::PlatformCliError) -> i32 {
+fn platform_exit(e: &nyx_cli::PlatformCliError) -> i32 {
     match e {
         nyx_cli::PlatformCliError::Store(_) => 5,
         nyx_cli::PlatformCliError::Message(_) => 2,
@@ -431,7 +430,8 @@ async fn platform_exit(e: &nyx_cli::PlatformCliError) -> i32 {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         None => {

@@ -13,10 +13,12 @@ use nyx_store::{Store, WebhookRecord};
 
 const T0: i64 = 1_782_000_000;
 
+type CapturedCalls = Arc<Mutex<Vec<(String, Vec<(String, String)>, Vec<u8>)>>>;
+
 #[derive(Default)]
 struct FakeTransport {
     responses: Mutex<VecDeque<Result<u16, String>>>,
-    calls: Arc<Mutex<Vec<(String, Vec<(String, String)>, Vec<u8>)>>>,
+    calls: CapturedCalls,
 }
 
 impl FakeTransport {
