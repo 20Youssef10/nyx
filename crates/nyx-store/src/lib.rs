@@ -3656,6 +3656,20 @@ impl SqliteStore {
             .collect())
     }
 
+    /// Latest page URL recorded for a snapshot (recall corpus join).
+    pub async fn page_url_by_snapshot(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let row = sqlx::query_scalar(
+            "SELECT url FROM pages WHERE snapshot_id = ?1 ORDER BY fetched_at DESC LIMIT 1",
+        )
+        .bind(snapshot_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
     /// Startup integrity sweep (R3d): counts snapshot rows whose blob
     /// file is missing — the observable residue of the power-loss
     /// window accepted when per-blob fsync was dropped. Process-crash
@@ -3916,6 +3930,8 @@ pub trait StateStore: Send + Sync {
     /// Fetch a recipe.
     async fn get_recipe(&self, id: &str) -> Result<Option<RecipeRecord>, StoreError>;
     /// Recent snapshots newest-first (MCP resources).
+    /// Latest page URL for a snapshot.
+    async fn page_url_by_snapshot(&self, snapshot_id: &str) -> Result<Option<String>, StoreError>;
     async fn list_recent_snapshots(&self, limit: usize) -> Result<Vec<SnapshotRecord>, StoreError>;
     /// Snapshot metadata by id.
     async fn get_snapshot(&self, snapshot_id: &str) -> Result<Option<SnapshotRecord>, StoreError>;
@@ -4257,6 +4273,9 @@ impl StateStore for SqliteStore {
     }
     async fn get_recipe(&self, id: &str) -> Result<Option<RecipeRecord>, StoreError> {
         SqliteStore::get_recipe(self, id).await
+    }
+    async fn page_url_by_snapshot(&self, snapshot_id: &str) -> Result<Option<String>, StoreError> {
+        SqliteStore::page_url_by_snapshot(self, snapshot_id).await
     }
     async fn list_recent_snapshots(&self, limit: usize) -> Result<Vec<SnapshotRecord>, StoreError> {
         SqliteStore::list_recent_snapshots(self, limit).await
