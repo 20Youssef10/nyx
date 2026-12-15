@@ -1,50 +1,47 @@
 name: Store contract (Postgres + S3)
 
 # Backend-parameterised nyx-store contract suite against a Postgres
-# service container + a MinIO server binary (Phase 2 Batch 5, D7:
-# dispatch/weekly tier, not per-push). PR CI runs the SQLite+local
-# variant of the same suite in the workspace test job.
+# service container + a SeaweedFS S3 gateway binary (Phase 2 Batch 5,
+# D7: dispatch/weekly tier, not per-push). PR CI runs the
+# SQLite+local variant of the same suite in the workspace test job.
 #
-# Why a binary step instead of a MinIO service container: both image
-# pulls failed at container init — Docker Hub `minio/minio:latest`
-# ("pull access denied … repository does not exist", run 49622788815)
-# and `quay.io/minio/minio:latest` (401 on manifest HEAD, run
-# 49623159191); `postgres:17` pulled fine. The legacy download paths
-# `dl.min.io/server/minio/release/...` and `dl.min.io/client/mc/...`
-# now return 410 Gone (verified 15 Dec 2026); binaries live under
-# `dl.min.io/products/{minio,mc}/release/linux-amd64/` with published
-# `.sha256sum` companions. Versions + hashes below are pinned from
-# those companions (fetched 15 Dec 2026) and re-verified with
-# `sha256sum -c` after download. The current (2026-09) server binary
-# is licence-gated — it denies all S3 operations without a paid
-# licence (observed in run 49628997022; the 2025-08-29 build aborts
-# at startup with the same check, run 49629405461) — so the pins are
-# the last pre-licence-gating community builds (server 2024-12-31,
-# mc 2025-01-29, era-matched).
+# Why SeaweedFS: the MinIO leg is blocked upstream on every route
+# tried — Docker Hub `minio/minio` pulls denied and `quay.io/minio`
+# 401 (runs 49622788815/49623159191), legacy dl.min.io paths 410,
+# and every dl.min.io server binary is now licence-gated (2026-09
+# denies all S3 ops offline; 2025-08-29 / 2024-12-31 abort at
+# startup; runs 49628997022/49629405461/49630160713). SeaweedFS
+# (Apache-2.0) is a single licence-free binary.
+#
+# Pin provenance: SeaweedFS 4.58 (published 2026-12-14), asset
+# `linux_amd64.tar.gz` from github.com/seaweedfs/seaweedfs releases
+# (the project moved from chrislusf/seaweedfs to the seaweedfs org;
+# the old repo serves tags but no release assets). The sha256 below
+# is the GitHub API release-asset digest fetched 15 Dec 2026 and
+# re-verified in-run with `sha256sum -c`. CLI flags verified against
+# the 4.58 `weed/command/server.go` source.
 #
 # Bucket creation note: object_store 0.14.2's AmazonS3 exposes no
-# create-bucket API (docs.rs verified 15 Dec 2026), so the bucket is
-# created with the pinned `mc` client in a setup step.
+# create-bucket API (docs.rs verified 15 Dec 2026); the bucket is
+# created with a plain path-style `PUT /nyx-contract` (SeaweedFS S3
+# without `-s3.config` runs allow-all auth — verified in the 4.58
+# `auth_credentials.go` source).
 
 on:
   workflow_dispatch:
-  # Weekly cron removed 15 Dec 2026: every MinIO server binary tried
-  # is licence-gated upstream (see header + PHASE2 Batch 5 status).
-  # Re-enable once an alternative S3-compatible server is pinned.
+  # Weekly cron re-enabled only after a green live leg (see header).
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  MINIO_VERSION: RELEASE.2024-12-31T04-11-53Z
-  MINIO_SHA256: ffebae5212dd373d2f4931ba23f5a07a19369d02cbf6d1559c4baca870b05322
-  MC_VERSION: RELEASE.2025-01-29T20-10-44Z
-  MC_SHA256: adfec441ab5202eb4b002a80f5a00ac1c71ece1628bdeec4a62b6bd9831a257c
+  SEAWEEDFS_VERSION: "4.58"
+  SEAWEEDFS_SHA256: 3cb3b788cd8fee3405599af32ac06a47f19d9087b4beed57239befe765f2b7d7
 
 jobs:
   contract:
-    name: nyx-store contract (postgres + minio)
+    name: nyx-store contract (postgres + seaweedfs)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -64,51 +61,48 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download pinned MinIO server binary
+      - name: Download pinned SeaweedFS binary
         run: |
-          bindir="$RUNNER_TEMP/miniobin"
+          bindir="$RUNNER_TEMP/seaweedfsbin"
           mkdir -p "$bindir"
-          curl -fsSL --retry 3 -o "$bindir/minio" \
-            "https://dl.min.io/products/minio/release/linux-amd64/archive/minio.${MINIO_VERSION}"
-          echo "${MINIO_SHA256}  $bindir/minio" | sha256sum -c -
-          chmod +x "$bindir/minio"
-          "$bindir/minio" --version
+          curl -fsSL --retry 3 -o "$bindir/seaweedfs.tar.gz" \
+            "https://github.com/seaweedfs/seaweedfs/releases/download/${SEAWEEDFS_VERSION}/linux_amd64.tar.gz"
+          echo "${SEAWEEDFS_SHA256}  $bindir/seaweedfs.tar.gz" | sha256sum -c -
+          tar -xzf "$bindir/seaweedfs.tar.gz" -C "$bindir"
+          chmod +x "$bindir/weed"
+          "$bindir/weed" version
+          "$bindir/weed" server -h 2>&1 | grep -E '^-(s3|ip\.bind|master\.port|volume\.port|dir)\b' || true
 
-      - name: Start MinIO server
-        env:
-          MINIO_ROOT_USER: nyxaccess
-          MINIO_ROOT_PASSWORD: nyx-secret-test
+      - name: Start SeaweedFS server
         run: |
-          mkdir -p "$RUNNER_TEMP/minio-data"
-          nohup "$RUNNER_TEMP/miniobin/minio" server "$RUNNER_TEMP/minio-data" \
-            --address 127.0.0.1:9000 --console-address 127.0.0.1:9001 \
-            > "$RUNNER_TEMP/minio.log" 2>&1 &
-          echo $! > "$RUNNER_TEMP/minio.pid"
-          deadline=$((SECONDS + 90))
-          until curl -fs http://127.0.0.1:9000/minio/health/live >/dev/null 2>&1; do
+          mkdir -p "$RUNNER_TEMP/seaweedfs-data"
+          nohup "$RUNNER_TEMP/seaweedfsbin/weed" server \
+            -s3 -s3.port=9000 -s3.port.iceberg=0 -s3.port.lance=0 \
+            -ip.bind=127.0.0.1 \
+            -dir="$RUNNER_TEMP/seaweedfs-data" \
+            -master.port=9333 -volume.port=18080 \
+            > "$RUNNER_TEMP/seaweedfs.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/seaweedfs.pid"
+          deadline=$((SECONDS + 120))
+          until curl -fs http://127.0.0.1:9000/ >/dev/null 2>&1; do
             if [ "$SECONDS" -ge "$deadline" ]; then
-              echo "::error::MinIO did not become healthy within 90s"
-              cat "$RUNNER_TEMP/minio.log" || true
+              echo "::error::SeaweedFS S3 did not become healthy within 120s"
+              cat "$RUNNER_TEMP/seaweedfs.log" || true
               exit 1
             fi
             sleep 2
           done
-          echo "minio healthy"
-          cat "$RUNNER_TEMP/minio.log" || true
+          echo "seaweedfs s3 healthy"
+          curl -fs http://127.0.0.1:9000/ || true
+          echo
+          tail -20 "$RUNNER_TEMP/seaweedfs.log" || true
 
-      - name: Create MinIO bucket with mc
-        env:
-          MC_CONFIG_DIR: ${{ runner.temp }}/mc-config
+      - name: Create S3 bucket
         run: |
-          bindir="$RUNNER_TEMP/miniobin"
-          curl -fsSL --retry 3 -o "$bindir/mc" \
-            "https://dl.min.io/products/mc/release/linux-amd64/archive/mc.${MC_VERSION}"
-          echo "${MC_SHA256}  $bindir/mc" | sha256sum -c -
-          chmod +x "$bindir/mc"
-          "$bindir/mc" --version
-          "$bindir/mc" alias set local http://127.0.0.1:9000 nyxaccess nyx-secret-test
-          "$bindir/mc" mb --ignore-existing local/nyx-contract
-          "$bindir/mc" ls local/nyx-contract
+          curl -fsS -X PUT http://127.0.0.1:9000/nyx-contract
+          echo "bucket created; verifying list:"
+          curl -fsS http://127.0.0.1:9000/nyx-contract
+          echo
 
       - name: Contract tests (Postgres + S3)
         env:
@@ -126,13 +120,13 @@ jobs:
           # run keep the claim/lease scenarios deterministic).
           cargo test -p nyx-store --test contract -- --nocapture --test-threads=1 2>&1 | tee contract-test.log
 
-      - name: Dump MinIO log on failure
+      - name: Dump SeaweedFS log on failure
         if: failure()
         run: |
-          echo "--- minio server log ---"
-          cat "$RUNNER_TEMP/minio.log" || true
-          echo "--- minio processes ---"
-          ps aux | grep '[m]inio' || true
+          echo "--- seaweedfs log (tail) ---"
+          tail -100 "$RUNNER_TEMP/seaweedfs.log" || true
+          echo "--- weed processes ---"
+          ps aux | grep '[w]eed' || true
 
       - name: Upload test log on failure
         if: failure()
