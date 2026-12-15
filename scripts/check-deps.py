@@ -67,7 +67,7 @@ ALLOWED: dict[str, set[str]] = {
     # link engine crates directly for embedded replay measurement.
     # Batch 9 agent-experiment additionally links nyx-mcp/nyx-auth for
     # the in-process MCP surface (measurement only, bench-v0 §1.1).
-    "nyx-bench": {"nyx-iface", "nyx-extract", "nyx-fetch", "nyx-crawl", "nyx-store", "nyx-mcp", "nyx-auth"},
+    "nyx-bench": {"nyx-iface", "nyx-extract", "nyx-fetch", "nyx-crawl", "nyx-store", "nyx-mcp", "nyx-auth", "nyx-jobs"},
 }
 
 IFACE_DEFAULT_ALLOWED_EXTERNAL = {"serde", "serde_json", "schemars"}

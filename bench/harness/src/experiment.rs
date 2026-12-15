@@ -37,7 +37,6 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
-use nyx_auth::PrincipalService;
 use nyx_fetch::FetchOptions;
 use nyx_iface::{Budget, CreatePrincipalRequest, PrincipalKind};
 use nyx_jobs::WorkerConfig;
