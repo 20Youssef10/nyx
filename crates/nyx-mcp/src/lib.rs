@@ -953,7 +953,13 @@ impl NyxMcp {
             .submit(&principal, "crawl", spec, dataset.as_deref())
             .await
         {
-            Ok(status) => Ok(ok_json(&CrawlStarted { job: status })),
+            Ok(status) => {
+                let v = serde_json::to_value(&CrawlStarted { job: status })
+                    .unwrap_or(serde_json::Value::Null);
+                Ok(ok_json(
+                    &add_budget_remaining(&self.services, &principal, v).await,
+                ))
+            }
             Err(e) => Ok(err_result("crawl", e)),
         }
     }
@@ -1518,7 +1524,13 @@ impl NyxMcp {
             .submit(&principal, "dataset.export", spec, Some(&rec.name))
             .await
         {
-            Ok(status) => Ok(ok_json(&CrawlStarted { job: status })),
+            Ok(status) => {
+                let v = serde_json::to_value(&CrawlStarted { job: status })
+                    .unwrap_or(serde_json::Value::Null);
+                Ok(ok_json(
+                    &add_budget_remaining(&self.services, &principal, v).await,
+                ))
+            }
             Err(e) => Ok(err_result("dataset.export", e)),
         }
     }
@@ -1560,7 +1572,13 @@ impl NyxMcp {
             .submit(&principal, "dataset.reprocess", spec, Some(&rec.name))
             .await
         {
-            Ok(status) => Ok(ok_json(&CrawlStarted { job: status })),
+            Ok(status) => {
+                let v = serde_json::to_value(&CrawlStarted { job: status })
+                    .unwrap_or(serde_json::Value::Null);
+                Ok(ok_json(
+                    &add_budget_remaining(&self.services, &principal, v).await,
+                ))
+            }
             Err(e) => Ok(err_result("dataset.reprocess", e)),
         }
     }
