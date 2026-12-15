@@ -248,7 +248,7 @@ impl BlobStore for S3BlobStore {
             return Ok(snapshot_id);
         }
         self.client
-            .put(&path, bytes.to_vec())
+            .put(&path, bytes.to_vec().into())
             .await
             .map_err(|e| StoreError::Blob(format!("s3 put: {e}")))?;
         Ok(snapshot_id)

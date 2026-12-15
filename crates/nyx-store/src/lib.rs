@@ -31,7 +31,6 @@ pub mod blob;
 
 pub use blob::{AnyBlobStore, BlobStore, LocalBlobStore, S3BlobStore, S3Config};
 
-use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
