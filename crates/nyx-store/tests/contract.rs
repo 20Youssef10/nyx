@@ -407,6 +407,7 @@ async fn schedules_fire_once_under_lease() {
             enabled: true,
             next_due: T0,
             created_at: T0,
+            created_by: None,
         })
         .await
         .unwrap();

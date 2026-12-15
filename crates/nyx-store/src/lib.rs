@@ -274,6 +274,9 @@ pub struct ScheduleRecord {
     pub next_due: i64,
     /// Creation time (unix seconds; 0 for pre-v4 rows).
     pub created_at: i64,
+    /// Creating principal id (schema v6; execution grant derivation
+    /// for scheduled jobs — see `nyx-jobs` tick/grant_fetch).
+    pub created_by: Option<String>,
 }
 
 /// A monitor row (FR-32).
@@ -862,6 +865,7 @@ fn schedule_row(r: &sqlx::sqlite::SqliteRow) -> ScheduleRecord {
         enabled: r.get::<i64, _>("enabled") != 0,
         next_due: r.get("next_due"),
         created_at: r.get("created_at"),
+        created_by: r.try_get("created_by").ok().flatten(),
     }
 }
 
@@ -1161,6 +1165,26 @@ impl SqliteStore {
                 }
                 sqlx::query(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(5, ?1)",
+                )
+                .bind(now_unix())
+                .execute(&pool)
+                .await?;
+            }
+            if !applied.contains(&6) {
+                // v6 (Batch 7): schedule creator principal for
+                // execution-time grant derivation (scheduled jobs
+                // otherwise lose the creator's net:private grant).
+                let cols: Vec<String> =
+                    sqlx::query_scalar("SELECT name FROM pragma_table_info('schedules')")
+                        .fetch_all(&pool)
+                        .await?;
+                if !cols.iter().any(|c| c == "created_by") {
+                    sqlx::query("ALTER TABLE schedules ADD COLUMN created_by TEXT")
+                        .execute(&pool)
+                        .await?;
+                }
+                sqlx::query(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(6, ?1)",
                 )
                 .bind(now_unix())
                 .execute(&pool)
@@ -2857,8 +2881,8 @@ impl SqliteStore {
             let rec = rec.clone();
             async move {
                 sqlx::query(
-                    "INSERT OR REPLACE INTO schedules(id, op, spec, cron_expr, every_seconds, dataset, next_due, enabled, created_at) \
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT OR REPLACE INTO schedules(id, op, spec, cron_expr, every_seconds, dataset, next_due, enabled, created_at, created_by) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 )
                 .bind(&rec.id)
                 .bind(&rec.op)
@@ -2869,6 +2893,7 @@ impl SqliteStore {
                 .bind(rec.next_due)
                 .bind(i64::from(rec.enabled))
                 .bind(rec.created_at)
+                .bind(&rec.created_by)
                 .execute(&pool)
                 .await?;
                 Ok::<(), sqlx::Error>(())

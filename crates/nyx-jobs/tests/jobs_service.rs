@@ -260,6 +260,7 @@ async fn scheduler_tick_fires_exactly_once_per_due_schedule() {
             enabled: true,
             next_due: T0 - 3600,
             created_at: T0,
+            created_by: None,
         })
         .await
         .unwrap();

@@ -24,9 +24,11 @@ use serde_json::Value;
 pub const CRATE_NAME: &str = "nyx-jobs";
 
 pub mod export;
+pub mod recall;
 pub mod reprocess;
 pub mod scrape;
 pub mod webhooks;
+pub use recall::recall_text;
 pub use scrape::{
     execute_map, execute_scrape, execute_scrape_no_store, fetch_error_code, host_of_url, JobError,
     MapExecutionOptions, ScrapeExecutionOptions,
@@ -725,7 +727,15 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                     &sched.op,
                     &sched.spec,
                     Some(&key),
-                    Some("scheduler"),
+                    // Creator principal (v6) so execution-time grant
+                    // derivation sees the schedule creator, not a
+                    // synthetic scheduler identity; legacy rows fall
+                    // back to "scheduler".
+                    sched
+                        .created_by
+                        .as_deref()
+                        .filter(|x| !x.is_empty())
+                        .or(Some("scheduler")),
                     sched.dataset.as_deref(),
                     now,
                 )

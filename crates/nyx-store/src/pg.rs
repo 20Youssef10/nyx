@@ -380,6 +380,7 @@ fn pg_schedule_row(r: &PgRow) -> ScheduleRecord {
         enabled: r.get::<i64, _>("enabled") != 0,
         next_due: r.get("next_due"),
         created_at: r.get("created_at"),
+        created_by: r.try_get("created_by").ok().flatten(),
     }
 }
 
@@ -559,6 +560,13 @@ impl PgStore {
                 sqlx::query(stmt).execute(pool).await?;
             }
             mark(5).await?;
+        }
+        if !applied.contains(&6) {
+            // v6 (Batch 7): schedule creator principal (see lib.rs).
+            sqlx::query("ALTER TABLE schedules ADD COLUMN IF NOT EXISTS created_by TEXT")
+                .execute(pool)
+                .await?;
+            mark(6).await?;
         }
         Ok(())
     }
@@ -848,7 +856,7 @@ impl StateStore for PgStore {
              ON CONFLICT(id) DO UPDATE SET op = EXCLUDED.op, spec = EXCLUDED.spec, \
                  cron_expr = NULL, every_seconds = EXCLUDED.every_seconds, \
                  dataset = NULL, next_due = EXCLUDED.next_due, \
-                 enabled = EXCLUDED.enabled, created_at = 0",
+                 enabled = EXCLUDED.enabled, created_at = 0, created_by = NULL",
         )
         .bind(id)
         .bind(op)
@@ -953,12 +961,13 @@ impl StateStore for PgStore {
 
     async fn create_schedule_full(&self, rec: &ScheduleRecord) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO schedules(id, op, spec, cron_expr, every_seconds, dataset, next_due, enabled, created_at) \
-             VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+            "INSERT INTO schedules(id, op, spec, cron_expr, every_seconds, dataset, next_due, enabled, created_at, created_by) \
+             VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              ON CONFLICT(id) DO UPDATE SET op = EXCLUDED.op, spec = EXCLUDED.spec, \
                  cron_expr = EXCLUDED.cron_expr, every_seconds = EXCLUDED.every_seconds, \
                  dataset = EXCLUDED.dataset, next_due = EXCLUDED.next_due, \
-                 enabled = EXCLUDED.enabled, created_at = EXCLUDED.created_at",
+                 enabled = EXCLUDED.enabled, created_at = EXCLUDED.created_at, \
+                 created_by = EXCLUDED.created_by",
         )
         .bind(&rec.id)
         .bind(&rec.op)
@@ -969,6 +978,7 @@ impl StateStore for PgStore {
         .bind(rec.next_due)
         .bind(i64::from(rec.enabled))
         .bind(rec.created_at)
+        .bind(&rec.created_by)
         .execute(&self.pool)
         .await?;
         Ok(())
