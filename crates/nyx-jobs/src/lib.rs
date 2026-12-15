@@ -720,6 +720,17 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
             let instant = sched.next_due;
             let job_id = format!("job_{}_{instant}", sched.id);
             let key = format!("schedule:{}:{instant}", sched.id);
+            // Dataset entity + job-row dataset stamp (mirrors
+            // `JobService::submit`): without this, scheduled crawl
+            // output lands under a bare name with no dataset entity
+            // and is invisible to dataset listing/resolution. The
+            // job-id fallback matches the driver's own default.
+            let dataset_name = sched.dataset.clone().or_else(|| Some(job_id.clone()));
+            if let Some(ds) = &dataset_name {
+                self.store
+                    .create_dataset(&format!("ds_{ds}"), ds, now)
+                    .await?;
+            }
             let id = self
                 .store
                 .enqueue_job_for_principal(
@@ -736,7 +747,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                         .as_deref()
                         .filter(|x| !x.is_empty())
                         .or(Some("scheduler")),
-                    sched.dataset.as_deref(),
+                    dataset_name.as_deref(),
                     now,
                 )
                 .await?;

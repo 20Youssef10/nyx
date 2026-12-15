@@ -24,6 +24,7 @@ test("U11 smoke: schedule crawl of fixture site, then export CSV", async ({ page
   await page.getByTestId("nav-schedules").click();
   await page.getByTestId("schedule-op").selectOption("crawl");
   await page.getByTestId("schedule-cron").fill("* * * * *");
+  await page.getByTestId("schedule-dataset").fill("u11-ds");
   await page.getByTestId("schedule-spec").fill(
     JSON.stringify({ seeds: [`${fixture}/`] }),
   );
