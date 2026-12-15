@@ -309,12 +309,8 @@ jobs:
           $script = @'
           #!/usr/bin/env bash
           set -u
-          if [ -z "${WSROOT:-}" ]; then
-            for d in /mnt/*/a/nyx/nyx /mnt/*/Users/*/a/nyx/nyx /mnt/*/home/*/a/nyx/nyx /mnt/*/a/*/nyx; do
-              if [ -f "$d/Cargo.toml" ]; then WSROOT="$d"; break; fi
-            done
-          fi
-          if [ -z "${WSROOT:-}" ] || [ ! -f "$WSROOT/Cargo.toml" ]; then echo "WSL2-SMOKE-BLOCKED: cannot derive workspace inside distro (no Cargo.toml under /mnt/*/a/nyx/nyx candidates)"; exit 1; fi
+          WSROOT=$(pwd)
+          if [ ! -f "$WSROOT/Cargo.toml" ]; then echo "WSL2-SMOKE-BLOCKED: pwd $WSROOT has no Cargo.toml (--cd did not land in the workspace)"; exit 1; fi
           echo "WSL2-SMOKE: workspace in distro: $WSROOT"
           cd "$WSROOT" || { echo "WSL2-SMOKE-BLOCKED: cannot cd to workspace"; exit 1; }
           if ! command -v cargo >/dev/null 2>&1; then
@@ -352,12 +348,10 @@ jobs:
           [IO.File]::WriteAllText("$env:GITHUB_WORKSPACE\wsl-smoke.sh", $script)
           $userArgs = @()
           if ($env:WSL_AS_ROOT -eq 'true') { $userArgs = @('-u', 'root') }
-          # Derive the workspace INSIDE the distro (Batch D): every path-transport
-          # mechanism from the host side failed across four dispatches (pwsh arg
-          # mangling, UTF-16 captures, --env unsupported, WSLENV empty). The GH
-          # windows workspace layout is <drive>:\a\nyx\nyx, so glob candidates
-          # under /mnt and verify Cargo.toml; pipefail keeps failures loud.
-          wsl -d $env:WSL_DISTRO @userArgs -- bash -lc 'WSROOT=""; for i in $(seq 1 30); do for d in /mnt/*/a/nyx/nyx /mnt/*/Users/*/a/nyx/nyx /mnt/*/home/*/a/nyx/nyx /mnt/*/a/*/nyx; do if [ -f "$d/Cargo.toml" ]; then WSROOT="$d"; break 2; fi; done; sleep 2; done; echo "WSROOT=$WSROOT"; ls -la /mnt 2>&1 | head -20; test -n "$WSROOT" || { echo "WSL2-SMOKE-BLOCKED: no workspace candidate with Cargo.toml under /mnt after 60s"; exit 1; }; set -o pipefail; tr -d "\r" < "$WSROOT/wsl-smoke.sh" | WSROOT="$WSROOT" bash -s'
+          # --cd lands the shell in the workspace without transporting
+          # paths through pwsh/wsl arg handling (the failure mode of
+          # every prior attempt); the script verifies pwd/Cargo.toml.
+          wsl -d $env:WSL_DISTRO @userArgs --cd "$env:GITHUB_WORKSPACE" -- bash -lc "set -o pipefail; tr -d '\r' < wsl-smoke.sh | bash -s"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   gen:
