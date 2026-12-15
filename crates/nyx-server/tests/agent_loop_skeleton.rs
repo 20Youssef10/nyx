@@ -286,8 +286,7 @@ async fn agent_loop_skeleton_scenarios_a_b_c() {
 
     // Poll until completed (bounded).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    let mut final_status = Value::Null;
-    loop {
+    let final_status = loop {
         let (s, body) = call(
             &state,
             "GET",
@@ -298,9 +297,8 @@ async fn agent_loop_skeleton_scenarios_a_b_c() {
         )
         .await;
         assert_eq!(s, StatusCode::OK);
-        final_status = body.clone();
         if body["state"] == "completed" {
-            break;
+            break body;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
