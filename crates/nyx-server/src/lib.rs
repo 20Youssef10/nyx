@@ -451,17 +451,30 @@ pub async fn state_for_with_options(
     })
 }
 
-type ApiResult<T> = Result<T, Box<(StatusCode, Json<ErrorBody>)>>;
+/// Boxed §8 error response (keeps `ApiResult`'s Err variant small for
+/// clippy while implementing `IntoResponse` directly).
+pub struct ApiErrorResponse(Box<(StatusCode, Json<ErrorBody>)>);
 
-fn err(op: &str, e: JobError) -> Box<(StatusCode, Json<ErrorBody>)> {
-    let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    Box::new((status, Json(e.into_error_body(op))))
+impl axum::response::IntoResponse for ApiErrorResponse {
+    fn into_response(self) -> axum::response::Response {
+        (*self.0).into_response()
+    }
 }
 
-fn not_found(op: &str, what: &str) -> Box<(StatusCode, Json<ErrorBody>)> {
+type ApiResult<T> = Result<T, ApiErrorResponse>;
+
+fn err(op: &str, e: JobError) -> ApiErrorResponse {
+    let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    ApiErrorResponse(Box::new((status, Json(e.into_error_body(op)))))
+}
+
+fn not_found(op: &str, what: &str) -> ApiErrorResponse {
     let mut detail = nyx_iface::ErrorDetail::new("not_found", &format!("{what} not found"), 404);
     detail.op = Some(op.to_string());
-    Box::new((StatusCode::NOT_FOUND, Json(ErrorBody::new(detail))))
+    ApiErrorResponse(Box::new((
+        StatusCode::NOT_FOUND,
+        Json(ErrorBody::new(detail)),
+    )))
 }
 
 async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Principal, JobError> {
