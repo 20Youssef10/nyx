@@ -1471,14 +1471,11 @@ impl ChromiumCdpRuntime {
                 }
             }
         }
-        let teardown = |host: &str, ns: &str, sudo: bool| async move {
-            let _ = run_ip_cmd(&["link", "del", host], sudo).await;
-            let _ = run_ip_cmd(&["netns", "delete", ns], sudo).await;
-        };
         let real_chrome = match resolve_chrome_executable(executable) {
             Ok(p) => p,
             Err(e) => {
-                teardown(&host_iface, &netns_name, use_sudo).await;
+                let _ = run_ip_cmd(&["link", "del", host_iface.as_str()], use_sudo).await;
+                let _ = run_ip_cmd(&["netns", "delete", netns_name.as_str()], use_sudo).await;
                 return Err(e);
             }
         };
