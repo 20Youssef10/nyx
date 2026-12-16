@@ -212,7 +212,7 @@ async fn escaped_secret_payload_quarantines_export() {
     // \u006e is 'n': the raw stored payload contains no "nyx_"
     // substring, but export re-serialisation would emit the decoded
     // bearer token literally. The decoded scan must quarantine (§5).
-    let escaped = format!("{{\"key\":\"\\u006exyx_{}\"}}", "b".repeat(64));
+    let escaped = format!("{{\"key\":\"\\u006eyx_{}\"}}", "b".repeat(64));
     seed(&store, "docs", &[Some(&escaped)]).await;
     let err = execute_export(&*store, "job_qesc", "docs", "jsonl", T0)
         .await
