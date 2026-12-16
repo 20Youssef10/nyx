@@ -33,23 +33,36 @@ fn page(title: &str, body: &str, links: &[&str]) -> String {
 }
 
 fn serve_site() -> String {
-    serve_site_with("the quixotic zephyr danced over quiet harbors")
+    serve_site_with(
+        "welcome words",
+        "the quixotic zephyr danced over quiet harbors",
+        "mundane quarterly ledgers",
+    )
 }
 
 fn serve_site_b() -> String {
-    // Distinct page bodies -> distinct content-addressed snapshots,
-    // so the two principals' corpora are snapshot-disjoint.
-    serve_site_with("a zebra xylophone unfurled bright banners")
+    // Distinct page bodies on every route -> distinct
+    // content-addressed snapshots, so the two principals' corpora
+    // are snapshot-disjoint.
+    serve_site_with(
+        "greetings traveler",
+        "a zebra xylophone unfurled bright banners",
+        "busy harbor traffic report",
+    )
 }
 
-fn serve_site_with(alpha_body: &str) -> String {
+fn serve_site_with(home_body: &str, alpha_body: &str, beta_body: &str) -> String {
+    let home_body = home_body.to_string();
     let alpha_body = alpha_body.to_string();
+    let beta_body = beta_body.to_string();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
+            let home_body = home_body.clone();
             let alpha_body = alpha_body.clone();
+            let beta_body = beta_body.clone();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 8192];
                 let n = stream.read(&mut buf).unwrap_or(0);
@@ -58,9 +71,9 @@ fn serve_site_with(alpha_body: &str) -> String {
                 let clean = path.split('?').next().unwrap_or("/").to_string();
                 let body = match clean.as_str() {
                     "/robots.txt" => "User-agent: *\nAllow: /\n".to_string(),
-                    "/" => page("Home", "welcome words", &["/a", "/b"]),
+                    "/" => page("Home", &home_body, &["/a", "/b"]),
                     "/a" => page("Alpha", &alpha_body, &[]),
-                    "/b" => page("Beta", "mundane quarterly ledgers", &[]),
+                    "/b" => page("Beta", &beta_body, &[]),
                     _ => "not found".to_string(),
                 };
                 let status = if body == "not found" { 404 } else { 200 };
