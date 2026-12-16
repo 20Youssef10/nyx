@@ -1729,3 +1729,62 @@ planner text, this section governs.
     49698428708 (items 1–3) and 49704055192 (items 1–10 at final
     code head); store-contract + security dispatches cited in
     `docs/phase2/agent-loop-results.md` §6.
+
+## Phase 2 exit declaration — 16 December 2026
+
+Phase 2 is declared exited on 16 December 2026, on the evidence
+recorded in this file and `docs/phase2/agent-loop-results.md`,
+with the criterion wordings below exactly as arbitrated:
+
+1. **U11 (non-developer, <10 min, zero terminal): UNMET pending a
+   real non-developer run** — the scripted substitute is met
+   (Studio form → scheduled crawl → CSV export; green scripted
+   smoke runs 49655974492 / 49676318499, supporting evidence
+   only); the real-user U11 remains outstanding per owner
+   decision D4.
+2. **MCP agent-loop pack: Met** — 10/10 scenarios (100%),
+   budget-stop hard gate mechanically asserted, 7,245
+   token-bytes total after the corpus-scoping reseed (original
+   Batch 9 scoring of 6,746 bytes preserved in
+   `agent-loop-results.md` §1; hardening rescore in §6). Runs
+   49675451579 (Batch 9), 49704055192 (hardening).
+3. **Cross-surface identity: Met with Studio-leg residual** —
+   CLI/REST/MCP/SDK are hash-identical in one CI test (identical
+   dataset URL sets, per-URL snapshot SHA-256, terminal stats;
+   run 49704055192); Studio via e2e evidence (run 49655974492
+   `ui-e2e` job), not in-test content-hash equality.
+
+Security sign-off: **YES** (`docs/phase2/reviews/security-phase2-delta.md`
+§7 final statement; the accepted residual list there is part of
+this declaration by reference — budget-estimate integrity
+follow-up; audit-append failures swallowed at most sites; stdio
+startup authn unaudited; cross-process audit rotation race;
+implicit-owner edges (non-UTF8 `Authorization` closed in the
+closing micro-batch; peer-`None` in-process embedding
+trusted-local by documented construction); corpus boundaries
+(sync-scrape snapshots owner-visible only, dataset entity
+metadata readable by `dataset`-scoped principals); DB
+`-wal`/`-shm` permission window until reconnect; plaintext
+webhook secrets at rest (documented tradeoff); operator-configured
+PG/S3 TLS; export whole-file memory read; Studio CSP
+`unsafe-inline` bootstrap residual).
+
+QA sign-off: `docs/phase2/reviews/qa-phase2-closeout.md` as
+updated by `docs/phase2/reviews/qa-phase2-delta.md` (final QA
+position: criterion 1 UNMET, criterion 2 MET, criterion 3
+MET-WITH-STUDIO-LEG-RESIDUAL; evidence package accurate).
+
+This exit does **not** flip anything public-facing beyond
+current visibility (the repository is already public per the
+owner). Professional trademark clearance for the publication
+names (`nyx-py`, `@nyx-js/sdk`, `nyx-*` crates, `shinzero/nyx`
+Docker) remains outstanding as a pre-publication gate and is
+not discharged by this declaration.
+
+Closing micro-batch (last two Low security residuals from the
+delta review): consumed gate-state pruning (`421b2b8`, bounded by
+the live 300s window) and non-UTF8 Authorization rejection
+(`1e1af9d`, explicit 401, never implicit-owner fallthrough);
+final Rust run 49718430956 (success, at `2afb741` after two
+test-only fixes: consumed-state guard scoping `70855a7`, obs-text
+header bytes `2afb741`).
