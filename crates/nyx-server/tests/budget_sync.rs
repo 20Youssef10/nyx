@@ -23,7 +23,10 @@ fn temp_db(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("nyx-budget-sync-{tag}-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "nyx-budget-sync-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("test.db")
@@ -96,17 +99,16 @@ async fn concurrent_sync_extracts_admit_exactly_cap_many() {
         }
     }
     assert_eq!(ok, 2, "exactly cap-many concurrent sync requests execute");
-    assert_eq!(denied, 4, "the rest are rejected at reservation, before execution");
+    assert_eq!(
+        denied, 4,
+        "the rest are rejected at reservation, before execution"
+    );
 
     // Sequential over-budget rejection: no further work admitted.
     let status = extract_html(state.clone(), key.clone()).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     // The denied attempts recorded nothing beyond the 2 admitted.
-    let principal = state
-        .auth
-        .authenticate(&key, T0)
-        .await
-        .unwrap();
+    let principal = state.auth.authenticate(&key, T0).await.unwrap();
     // Handlers stamp usage with the real clock; read today back.
     let usage = state
         .auth

@@ -23,6 +23,7 @@
 //! hash (salted argon2 cannot be looked up by equality). The plaintext
 //! is returned exactly once, from [`PrincipalService::create_principal`].
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use argon2::{
@@ -260,12 +261,21 @@ pub fn require_scope(principal: &Principal, scope: &str) -> Result<(), AuthError
 /// Principal/key/audit/usage service over an [`AuthStore`].
 pub struct PrincipalService<S: AuthStore + ?Sized> {
     store: Arc<S>,
+    /// Audit appends that failed in this process (R4): every failure
+    /// is counted here and logged at error level by [`Self::audit`]
+    /// before the error propagates, so a distressed DB can never
+    /// silently eat the security trail. Surfaces expose the count
+    /// (`nyx_audit_dropped_total` on `nyx-server`'s `/metrics`).
+    audit_failures: AtomicU64,
 }
 
 impl<S: AuthStore + ?Sized> PrincipalService<S> {
     /// Wrap a store (concrete `SqliteStore` or a trait object).
     pub fn new(store: Arc<S>) -> Self {
-        PrincipalService { store }
+        PrincipalService {
+            store,
+            audit_failures: AtomicU64::new(0),
+        }
     }
 
     /// The implicit local owner principal (id `"owner"`), created on
@@ -534,6 +544,12 @@ impl<S: AuthStore + ?Sized> PrincipalService<S> {
     }
 
     /// Append an audit row (service-level helper for job surfaces).
+    ///
+    /// Failure visibility (R4, Phase 3 Batch 0): an append failure
+    /// increments [`Self::audit_failure_count`], logs at error level
+    /// to stderr, and only then propagates — there is no path through
+    /// this service on which an audit loss is silent. The log line
+    /// carries action/target/error only, never `detail_json`.
     pub async fn audit(
         &self,
         principal_id: &str,
@@ -543,10 +559,51 @@ impl<S: AuthStore + ?Sized> PrincipalService<S> {
         detail_json: &str,
         now: i64,
     ) -> Result<i64, AuthError> {
-        Ok(self
+        match self
             .store
             .append_audit(principal_id, action, target, decision, detail_json, now)
-            .await?)
+            .await
+        {
+            Ok(id) => Ok(id),
+            Err(e) => {
+                self.audit_failures.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "error: nyx-auth: audit append failed action={action} target={target}: {e}"
+                );
+                Err(AuthError::from(e))
+            }
+        }
+    }
+
+    /// Best-effort audit append for paths that must not fail the
+    /// caller's operation (e.g. deny-path audit rows): the failure
+    /// is still counted and logged by [`Self::audit`] — "best
+    /// effort" here means the caller proceeds, never that the loss
+    /// is silent (Phase 3 Batch 0, R4; replaces the Phase 2
+    /// `let _ = …audit(…)` swallows).
+    pub async fn audit_best_effort(
+        &self,
+        principal_id: &str,
+        action: &str,
+        target: &str,
+        decision: &str,
+        detail_json: &str,
+        now: i64,
+    ) {
+        match self
+            .audit(principal_id, action, target, decision, detail_json, now)
+            .await
+        {
+            Ok(_) => {}
+            Err(_) => {
+                // Already counted + logged inside `audit`.
+            }
+        }
+    }
+
+    /// Audit appends dropped by this service instance/process.
+    pub fn audit_failure_count(&self) -> u64 {
+        self.audit_failures.load(Ordering::Relaxed)
     }
 }
 

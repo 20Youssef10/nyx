@@ -1562,8 +1562,8 @@ pub async fn schedule_add(
         created_by: Some(owner.id.clone()),
     };
     store.create_schedule_full(&rec).await?;
-    let _ = auth
-        .audit(
+    auth
+        .audit_best_effort(
             &owner.id,
             "schedule.create",
             &rec.id,
@@ -2284,6 +2284,15 @@ pub async fn studio_open(
 /// Resolve the MCP stdio principal (Batch 4): `--as-owner` only on a
 /// TTY (stdin+stdout), `--agent <name>` must exist and be live;
 /// neither is a usage error (fail closed, never silently owner).
+///
+/// Startup authentication is audited (R4, Phase 3 Batch 0): every
+/// resolution outcome lands an `authn.success` / `authn.failure` row
+/// (target `mcp.stdio`) before this function returns or fails, so
+/// stdio launches are as accountable as HTTP bearer authentication.
+/// Unresolved-agent failures audit under principal `unresolved`
+/// with the attempted name in the detail (ids only, no secrets);
+/// if the audit append itself fails, `audit_best_effort` still
+/// counts/logs it (the launch error follows either way).
 pub async fn mcp_principal(
     db_path: &Path,
     agent: Option<&str>,
@@ -2292,37 +2301,105 @@ pub async fn mcp_principal(
     use std::io::IsTerminal as _;
     let store = open_platform_store(db_path).await?;
     let auth = PrincipalService::new(std::sync::Arc::clone(&store));
+    let now = nyx_store::now_unix();
     if as_owner {
         if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+            auth.audit_best_effort(
+                "unresolved",
+                "authn.failure",
+                "mcp.stdio",
+                "deny",
+                "{\"via\":\"stdio_owner\",\"reason\":\"tty_required\"}",
+                now,
+            )
+            .await;
             return Err(PlatformCliError::Message(
                 "--as-owner requires an interactive TTY (stdin and stdout); use --agent for non-interactive launches"
                     .into(),
             ));
         }
-        return Ok(auth.bootstrap_owner(nyx_store::now_unix()).await?);
+        let owner = auth.bootstrap_owner(now).await?;
+        auth.audit_best_effort(
+            &owner.id,
+            "authn.success",
+            "mcp.stdio",
+            "allow",
+            "{\"via\":\"stdio_owner\"}",
+            now,
+        )
+        .await;
+        return Ok(owner);
     }
     let Some(name) = agent else {
+        auth.audit_best_effort(
+            "unresolved",
+            "authn.failure",
+            "mcp.stdio",
+            "deny",
+            "{\"via\":\"stdio_agent\",\"reason\":\"missing_agent\"}",
+            now,
+        )
+        .await;
         return Err(PlatformCliError::Message(
             "nyx mcp requires --agent <name> (provisioned agent principal) or --as-owner on a TTY"
                 .into(),
         ));
     };
-    let rec = store.get_principal_by_name(name).await?.ok_or_else(|| {
-        PlatformCliError::Message(format!(
+    let Some(rec) = store.get_principal_by_name(name).await? else {
+        auth.audit_best_effort(
+            "unresolved",
+            "authn.failure",
+            "mcp.stdio",
+            "deny",
+            &format!(
+                "{{\"via\":\"stdio_agent\",\"reason\":\"agent_not_found\",\"agent\":\"{name}\"}}"
+            ),
+            now,
+        )
+        .await;
+        return Err(PlatformCliError::Message(format!(
             "agent principal '{name}' not found; provision it first (nyx auth key create)"
-        ))
-    })?;
+        )));
+    };
     if rec.revoked {
+        auth.audit_best_effort(
+            &rec.id,
+            "authn.failure",
+            "mcp.stdio",
+            "deny",
+            "{\"via\":\"stdio_agent\",\"reason\":\"revoked\"}",
+            now,
+        )
+        .await;
         return Err(PlatformCliError::Message(format!(
             "agent principal '{name}' is revoked"
         )));
     }
     if rec.kind == "owner" {
+        auth.audit_best_effort(
+            &rec.id,
+            "authn.failure",
+            "mcp.stdio",
+            "deny",
+            "{\"via\":\"stdio_agent\",\"reason\":\"owner_via_agent_forbidden\"}",
+            now,
+        )
+        .await;
         return Err(PlatformCliError::Message(
             "the owner principal is only available via --as-owner on a TTY".into(),
         ));
     }
-    Ok(nyx_auth::principal_from_record(&rec))
+    let principal = nyx_auth::principal_from_record(&rec);
+    auth.audit_best_effort(
+        &principal.id,
+        "authn.success",
+        "mcp.stdio",
+        "allow",
+        "{\"via\":\"stdio_agent\"}",
+        now,
+    )
+    .await;
+    Ok(principal)
 }
 
 #[cfg(test)]

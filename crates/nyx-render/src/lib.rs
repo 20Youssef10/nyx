@@ -322,6 +322,17 @@ struct FileSinkState {
 /// per decision to `path`, rotating once at [`FILE_AUDIT_CAP_BYTES`].
 /// Write failures increment `dropped` instead of panicking the proxy
 /// path (auditing must never take down enforcement).
+///
+/// Cross-process residual (documented, Phase 2 delta §4 / Phase 3
+/// R4): rotation is serialised only within one process (the
+/// `state` mutex + single `write_all` per record prevent line
+/// interleaving in-process). Two processes sharing one audit file
+/// can race rotation and split lines across the archive; there is
+/// deliberately no inter-process file lock here (the spawn model
+/// gives each long-lived personality its own sink file — that is
+/// the supported topology). Re-assessed in Phase 3 Batch 0: no
+/// cheap correct fix exists without a lock-file protocol, so the
+/// residual stands as documented here and in `PHASE3.md`.
 pub struct FileAuditSink {
     path: PathBuf,
     state: std::sync::Mutex<FileSinkState>,

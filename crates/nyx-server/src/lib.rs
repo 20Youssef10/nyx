@@ -599,9 +599,9 @@ async fn authenticate(
             .authenticate(value, now_unix())
             .await
             .map_err(JobError::from)?;
-        let _ = state
+        state
             .auth
-            .audit(
+            .audit_best_effort(
                 &principal.id,
                 "authn.success",
                 target,
@@ -623,9 +623,9 @@ async fn authenticate(
             .bootstrap_owner(now_unix())
             .await
             .map_err(JobError::from)?;
-        let _ = state
+        state
             .auth
-            .audit(
+            .audit_best_effort(
                 &principal.id,
                 "authn.success",
                 target,
@@ -647,9 +647,9 @@ async fn authorize(
     let principal = authenticate(state, headers, scope).await?;
     if let Err(e) = require_scope(&principal, scope) {
         // Scope denies are audited (F2-04): principal + required scope.
-        let _ = state
+        state
             .auth
-            .audit(
+            .audit_best_effort(
                 &principal.id,
                 "authz.scope_deny",
                 scope,
@@ -832,8 +832,10 @@ async fn scrape_sync(
             // a capped hold simply stands (already counted), an
             // uncapped principal records the actuals directly.
             if !sync_reserved {
-                if let Err(record_err) =
-                    state.auth.record_usage(&principal.id, 1, 1, now_unix()).await
+                if let Err(record_err) = state
+                    .auth
+                    .record_usage(&principal.id, 1, 1, now_unix())
+                    .await
                 {
                     eprintln!(
                         "error: nyx-server: scrape failure usage record failed for {}: {record_err}",
@@ -913,8 +915,10 @@ async fn map_sync(
         Ok(result) => result,
         Err(e) => {
             if !sync_reserved {
-                if let Err(record_err) =
-                    state.auth.record_usage(&principal.id, 1, 1, now_unix()).await
+                if let Err(record_err) = state
+                    .auth
+                    .record_usage(&principal.id, 1, 1, now_unix())
+                    .await
                 {
                     eprintln!(
                         "error: nyx-server: map failure usage record failed for {}: {record_err}",
@@ -991,7 +995,7 @@ async fn extract_sync(
                         );
                     }
                 }
-                return Err(e);
+                return Err(err("extract", e));
             }
         };
         let cache = nyx_fetch::RobotsCache::new();
@@ -1001,8 +1005,10 @@ async fn extract_sync(
                 // The fetch was attempted: a capped hold stands as
                 // the counted actual; uncapped records it directly.
                 if !sync_reserved {
-                    if let Err(record_err) =
-                        state.auth.record_usage(&principal.id, 1, 1, now_unix()).await
+                    if let Err(record_err) = state
+                        .auth
+                        .record_usage(&principal.id, 1, 1, now_unix())
+                        .await
                     {
                         eprintln!(
                             "error: nyx-server: extract failure usage record failed for {}: {record_err}",
@@ -1479,7 +1485,11 @@ async fn metrics_handler(
             axum::http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        state.metrics.render(),
+        format!(
+            "{}# HELP nyx_audit_dropped_total DB audit appends that failed in this process (R4)\n# TYPE nyx_audit_dropped_total counter\nnyx_audit_dropped_total {}\n",
+            state.metrics.render(),
+            state.auth.audit_failure_count()
+        ),
     ))
 }
 
@@ -2375,9 +2385,9 @@ async fn schedules_create(
         .create_schedule_full(&rec)
         .await
         .map_err(|e| err("schedule.create", JobError::from(e)))?;
-    let _ = state
+    state
         .auth
-        .audit(
+        .audit_best_effort(
             &principal.id,
             "schedule.create",
             &rec.id,
@@ -2441,9 +2451,9 @@ async fn schedules_delete(
     if !deleted {
         return Err(not_found("schedule.delete", "schedule"));
     }
-    let _ = state
+    state
         .auth
-        .audit(
+        .audit_best_effort(
             &principal.id,
             "schedule.delete",
             &id,

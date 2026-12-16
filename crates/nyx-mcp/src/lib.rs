@@ -427,9 +427,9 @@ async fn build_fetch(
                 hosts: vec![host],
                 reason: format!("mcp net:private principal {}", principal.id),
             });
-            let _ = services
+            services
                 .auth
-                .audit(
+                .audit_best_effort(
                     &principal.id,
                     "scrape.net_private",
                     target_url,
@@ -447,9 +447,9 @@ async fn build_fetch(
             reason: stamp.clone(),
             attestation: stamp,
         });
-        let _ = services
+        services
             .auth
-            .audit(
+            .audit_best_effort(
                 &principal.id,
                 "scrape.robots_override",
                 target_url,
@@ -614,10 +614,10 @@ impl NyxMcp {
     /// (capability/seal/tamper/expiry/replay/malformed outcomes were
     /// previously unaudited, §3c).
     async fn audit_gate_deny(&self, principal: &Principal, tool: &str, scope: &str, reason: &str) {
-        let _ = self
+        self
             .services
             .auth
-            .audit(
+            .audit_best_effort(
                 &principal.id,
                 "elicitation.decision",
                 tool,
@@ -629,10 +629,10 @@ impl NyxMcp {
     }
 
     async fn audit_gate(&self, principal: &Principal, tool: &str, scope: &str, approved: bool) {
-        let _ = self
+        self
             .services
             .auth
-            .audit(
+            .audit_best_effort(
                 &principal.id,
                 "elicitation.decision",
                 tool,
@@ -655,10 +655,10 @@ impl NyxMcp {
     ) -> GateVerdict {
         let tool = request.name.to_string();
         if let Err(e) = require_scope(principal, scope) {
-            let _ = self
+            self
                 .services
                 .auth
-                .audit(
+                .audit_best_effort(
                     &principal.id,
                     "authz.scope_deny",
                     &tool,
@@ -1266,8 +1266,7 @@ impl NyxMcp {
         };
         match nyx_jobs::execute_map(&req.url, &req, &opts).await {
             Ok(result) => {
-                let (delta_pages, delta_requests) =
-                    if sync_reserved { (0, 0) } else { (1, 1) };
+                let (delta_pages, delta_requests) = if sync_reserved { (0, 0) } else { (1, 1) };
                 if let Err(record_err) = self
                     .services
                     .auth
@@ -2039,10 +2038,10 @@ impl NyxMcp {
         };
         match self.services.store.create_webhook(&rec).await {
             Ok(()) => {
-                let _ = self
+                self
                     .services
                     .auth
-                    .audit(
+                    .audit_best_effort(
                         &principal.id,
                         "webhook.register",
                         &rec.id,
@@ -2121,10 +2120,10 @@ impl NyxMcp {
         }
         match self.services.store.delete_webhook(&req.id).await {
             Ok(_) => {
-                let _ = self
+                self
                     .services
                     .auth
-                    .audit(
+                    .audit_best_effort(
                         &principal.id,
                         "webhook.revoke",
                         &req.id,
@@ -2366,10 +2365,10 @@ impl ServerHandler for NyxMcp {
             // scope-deny error code visible inside it).
             let denied = format!("{response:?}").contains("authz_scope_missing");
             if denied {
-                let _ = self
+                self
                     .services
                     .auth
-                    .audit(
+                    .audit_best_effort(
                         &principal.id,
                         "authz.scope_deny",
                         &tool_name,

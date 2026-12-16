@@ -573,7 +573,10 @@ async fn declared_low_max_pages_cannot_under_reserve() {
     .await
     .expect("seed floor 3 fits cap 5");
     let status = auth.check_budget(&agent, 0, 0, T0).await.unwrap();
-    assert_eq!(status.pages_used, 3, "hold is the seed floor, not declared 1");
+    assert_eq!(
+        status.pages_used, 3,
+        "hold is the seed floor, not declared 1"
+    );
     assert!(
         jobs.submit(
             "crawl",

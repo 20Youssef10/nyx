@@ -248,10 +248,7 @@ pub fn estimate_from_spec(op: &str, spec: &Value) -> (i64, i64) {
         "crawl" => {
             let seeds = distinct_count(core, "seeds");
             let floor = seeds.max(1);
-            let depth = core
-                .get("depth")
-                .and_then(Value::as_u64)
-                .unwrap_or(3);
+            let depth = core.get("depth").and_then(Value::as_u64).unwrap_or(3);
             let engine_cap = match core.get("max_pages").and_then(Value::as_u64) {
                 None => ENGINE_DEFAULT_MAX_PAGES,
                 Some(0) => UNBOUNDED_ESTIMATE_PAGES,
@@ -451,12 +448,9 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                     // the pages it already incurred. The worker's
                     // completion path records nothing for a stale
                     // (canceled) claim, so this is the single settle.
-                    let spec_val: Value =
-                        serde_json::from_str(&rec.spec).unwrap_or(Value::Null);
-                    let (est_pages, est_requests) =
-                        estimate_from_spec(&rec.op, &spec_val);
-                    let (actual_pages, actual_requests) =
-                        self.frontier_actuals(&rec.id).await;
+                    let spec_val: Value = serde_json::from_str(&rec.spec).unwrap_or(Value::Null);
+                    let (est_pages, est_requests) = estimate_from_spec(&rec.op, &spec_val);
+                    let (actual_pages, actual_requests) = self.frontier_actuals(&rec.id).await;
                     if self.principal_capped(pid).await {
                         self.record_delta(
                             pid,
@@ -530,9 +524,9 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
         if let Some(pid) = rec.submitted_by.as_deref().filter(|x| !x.is_empty()) {
             let (rejection, capped) = self.claim_recheck(pid, now).await;
             if let Some((error_kind, detail)) = rejection {
-                let _ = self
+                self
                     .auth
-                    .audit(
+                    .audit_best_effort(
                         pid,
                         "job.claim_reject",
                         &claim.job_id,
@@ -547,8 +541,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                 // Settle against actuals (0 for a never-executed
                 // queued job; frontier rows already done still
                 // count): failure must not refund incurred work.
-                let (actual_pages, actual_requests) =
-                    self.frontier_actuals(&claim.job_id).await;
+                let (actual_pages, actual_requests) = self.frontier_actuals(&claim.job_id).await;
                 if capped {
                     let (est_pages, est_requests) = estimate_from_spec(&op, &spec);
                     self.record_delta(
@@ -615,8 +608,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                             // Only on a fencing-accepted completion —
                             // a canceled/stale claim was already
                             // settled by the cancel path.
-                            let (est_pages, est_requests) =
-                                estimate_from_spec(&op, &spec);
+                            let (est_pages, est_requests) = estimate_from_spec(&op, &spec);
                             self.record_delta(
                                 pid,
                                 pages_done as i64 - est_pages,
@@ -673,9 +665,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                     .await;
                 let failed_transition = self.store.fail_job(&claim, owner, now).await?;
                 if failed_transition {
-                    if let Some(pid) =
-                        rec.submitted_by.as_deref().filter(|p| !p.is_empty())
-                    {
+                    if let Some(pid) = rec.submitted_by.as_deref().filter(|p| !p.is_empty()) {
                         // Record actual usage incurred before the
                         // failure (frontier done/failed), settling
                         // the submit-time hold to actuals instead of
@@ -684,8 +674,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                         let (actual_pages, actual_requests) =
                             self.frontier_actuals(&claim.job_id).await;
                         if self.principal_capped(pid).await {
-                            let (est_pages, est_requests) =
-                                estimate_from_spec(&op, &spec);
+                            let (est_pages, est_requests) = estimate_from_spec(&op, &spec);
                             self.record_delta(
                                 pid,
                                 actual_pages - est_pages,
@@ -803,9 +792,9 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                 Ok(true)
             }
             None => {
-                let _ = self
+                self
                     .auth
-                    .audit(
+                    .audit_best_effort(
                         "scheduler",
                         "schedule.invalid_cron",
                         &sched.id,
@@ -861,9 +850,9 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
         if hosts.is_empty() {
             return out;
         }
-        let _ = self
+        self
             .auth
-            .audit(
+            .audit_best_effort(
                 pid,
                 "job.net_private_grant",
                 &rec.id,
@@ -1130,8 +1119,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
             let mut skip_reason: Option<(&'static str, String)> = None;
             if let Some(pid) = creator_pid {
                 let spec_val: Value = serde_json::from_str(&sched.spec).unwrap_or(Value::Null);
-                let (est_pages, est_requests) =
-                    estimate_from_spec(&sched.op, &spec_val);
+                let (est_pages, est_requests) = estimate_from_spec(&sched.op, &spec_val);
                 match self.store.get_principal(pid).await {
                     Ok(Some(record)) => {
                         let creator = nyx_auth::principal_from_record(&record);
@@ -1167,9 +1155,9 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                 }
             }
             if let Some((action, detail)) = &skip_reason {
-                let _ = self
+                self
                     .auth
-                    .audit(
+                    .audit_best_effort(
                         "scheduler",
                         action,
                         &sched.id,
@@ -1216,9 +1204,9 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
             if !self.advance_schedule(sched, now).await? {
                 continue;
             }
-            let _ = self
+            self
                 .auth
-                .audit(
+                .audit_best_effort(
                     "scheduler",
                     "schedule.fire",
                     &sched.id,
