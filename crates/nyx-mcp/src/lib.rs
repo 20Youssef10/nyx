@@ -790,15 +790,15 @@ impl NyxMcp {
                 }
                 // Single-use: a presented, valid state is consumed
                 // whatever the decision; replays decline (§4.3).
-                {
+                let replayed = {
                     let key = sha256_hex(sealed);
                     let mut consumed = self.services.consumed_gate_states.lock().unwrap();
-                    if !consumed.insert(key) {
-                        drop(consumed);
-                        self.audit_gate_deny(principal, &tool, scope, "state_replayed")
-                            .await;
-                        return gate_declined(&tool);
-                    }
+                    !consumed.insert(key)
+                };
+                if replayed {
+                    self.audit_gate_deny(principal, &tool, scope, "state_replayed")
+                        .await;
+                    return gate_declined(&tool);
                 }
                 let response = request
                     .input_responses
