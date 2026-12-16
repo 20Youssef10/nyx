@@ -120,6 +120,20 @@ a {
 
 .wordmark {
   display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.wordmark-logo {
+  display: block;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+}
+
+.wordmark-text {
+  display: flex;
   flex-direction: column;
   gap: 2px;
 }

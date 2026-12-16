@@ -23,6 +23,7 @@ import {
   type Schedule,
   type WebhookRegistration,
 } from "./api";
+import logoUrl from "./assets/nyx-logo.png";
 
 type Screen = "jobs" | "datasets" | "schedules" | "monitors";
 
@@ -1042,8 +1043,17 @@ export default function App() {
     <div className="app">
       <aside className="sidebar">
         <div className="wordmark">
-          <span className="wordmark-name">Nyx Studio</span>
-          <span className="wordmark-sub">The night crawler</span>
+          <img
+            className="wordmark-logo"
+            src={logoUrl}
+            alt=""
+            width={28}
+            height={28}
+          />
+          <span className="wordmark-text">
+            <span className="wordmark-name">Nyx</span>
+            <span className="wordmark-sub">The night crawler</span>
+          </span>
         </div>
         <nav aria-label="Studio sections" className="side-nav">
           {navButton("jobs", "Jobs")}

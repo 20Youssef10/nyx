@@ -1,3 +1,5 @@
+<p align="left"><img src="brand/nyx-logo.png" alt="Nyx logo" width="120"></p>
+
 # Nyx
 
 > **The night crawler.**

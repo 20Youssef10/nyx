@@ -60,6 +60,39 @@ rounded:
   pill: 999px
 ```
 
+## Brand assets
+
+The Nyx mark (selected December 2026, exploration round v3) is a
+bold moon-silver **N** monogram on a deep ink-navy square tile: the
+N diagonal sweeps into a crescent moon with a small steel-blue
+four-point star in the negative space. Full rules, sampled colours
+and the pre-adoption exploration record live in
+[`brand/README.md`](brand/README.md); the summary contract is:
+
+- **Master:** `brand/nyx-logo.png` (1254 × 1254). Always derive new
+  sizes from the master; never redraw or recolour the mark (no
+  rotation, stretching, effects, or stripping the navy tile — on
+  light backgrounds the tile is shown as-is).
+- **Derivatives:** `brand/favicon-32.png` (32 × 32),
+  `brand/favicon-16.png` (16 × 16) and
+  `brand/apple-touch-icon.png` (180 × 180), Lanczos-downscaled from
+  the master. Minimum size for the master as a logo is 24px
+  digital; clear space on all sides is at least the height of the
+  star.
+- **Studio:** the sidebar wordmark shows the mark at 28px with 6px
+  radius beside the word “Nyx” and the “The night crawler” sub-line
+  (the document title remains “Nyx Studio”). Icon copies in
+  `ui/public/` (`favicon.png` = the 32 × 32 derivative,
+  `favicon-16.png`, `apple-touch-icon.png`) are copied by Vite to
+  the `dist/` root, so `nyx serve` serves them under `/ui/` with an
+  `image/png` content type; `ui/index.html` references them
+  relatively. The sidebar image itself is imported from
+  `ui/src/assets/nyx-logo.png` (56 × 56, 2× the display size).
+- **Exploration record:** the v1–v8 variants considered before
+  adoption are not retained in the repository (see
+  `brand/README.md` for the per-round dismissal rationale); only
+  the adopted master and its derivatives are committed.
+
 ## Colours
 
 All colours are OKLCH custom properties, selected by

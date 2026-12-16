@@ -8,6 +8,10 @@ export default defineConfig({
   base: "/ui/",
   build: {
     outDir: "dist",
+    // Never inline assets as data URIs: every bundled file is emitted
+    // as a hashed file under dist/assets/ so the embedded responder
+    // can serve it with immutable caching (e.g. the sidebar logo).
+    assetsInlineLimit: 0,
   },
   server: {
     proxy: {
