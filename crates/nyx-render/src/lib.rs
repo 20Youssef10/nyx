@@ -1640,9 +1640,15 @@ impl ChromiumCdpRuntime {
         // Wrapper: nsenter the sleeper's netns (sudo when setup needed
         // it), then exec real Chrome with chromiumoxide's arguments.
         let wrapper_path = wrapper_dir.join("wrap.sh");
+        // Chrome stderr is teed to `chrome.stderr` in the wrapper
+        // dir as well as rewritten to the peer address for
+        // chromiumoxide (R1 next step): a launch failure surfaces
+        // the tail below instead of a bare DevTools timeout.
+        let chrome_stderr_log = wrapper_dir.join("chrome.stderr");
         let script = format!(
-            "#!/bin/bash\nset -u\nif [ -z \"${{NYX_IN_NS:-}}\" ]; then\n  export NYX_IN_NS=1\n  exec {sudo_prefix}nsenter -t {sleeper_pid} -n \"$0\" \"$@\"\nfi\nexec \"{}\" \"$@\" 2> >(sed -u 's|ws://127.0.0.1|ws://10.99.0.2|g' >&2)\n",
+            "#!/bin/bash\nset -u\nif [ -z \"${{NYX_IN_NS:-}}\" ]; then\n  export NYX_IN_NS=1\n  exec {sudo_prefix}nsenter -t {sleeper_pid} -n \"$0\" \"$@\"\nfi\nexec \"{}\" \"$@\" 2> >(tee -a \"{}\" | sed -u 's|ws://127.0.0.1|ws://10.99.0.2|g' >&2)\n",
             real_chrome.display(),
+            chrome_stderr_log.display(),
             sudo_prefix = if use_sudo { "sudo -n " } else { "" },
             sleeper_pid = sleeper_pid,
         );
@@ -1676,6 +1682,20 @@ impl ChromiumCdpRuntime {
         {
             Ok(rt) => rt,
             Err(e) => {
+                // Surface the captured Chrome stderr tail: a bare
+                // launch timeout is not diagnosable evidence.
+                let tail = std::fs::read_to_string(&chrome_stderr_log)
+                    .map(|text| {
+                        let start = text.len().saturating_sub(2000);
+                        let start = (start..text.len())
+                            .find(|&i| text.is_char_boundary(i))
+                            .unwrap_or(text.len());
+                        text[start..].to_string()
+                    })
+                    .unwrap_or_default();
+                if !tail.is_empty() {
+                    eprintln!("isolated launch failed ({e}); chrome stderr tail:\n{tail}");
+                }
                 fail(&net, None);
                 return Err(e);
             }
@@ -2881,6 +2901,45 @@ mod tests {
         result.into_value::<String>().ok()
     }
 
+    /// R1 trigger page exercise: WebRTC STUN/ICE attempt against the
+    /// host counting listener plus a QUIC/WebTransport attempt.
+    /// Returns the ICE gather state observed in-page.
+    async fn udp_trigger_page(
+        page: &chromiumoxide::Page,
+        udp_port: u16,
+    ) -> Option<String> {
+        let _ = eval_string(page, "window.__nyxIce = 'pending'").await;
+        let _ = eval_string(page, "window.__nyxQuic = 'pending'").await;
+        let _ = eval_string(
+            page,
+            &format!(
+                "(async () => {{ try {{ \
+                   const pc = new RTCPeerConnection({{ iceServers: [{{ urls: 'stun:127.0.0.1:{udp_port}' }}] }}); \
+                   pc.createDataChannel('x'); \
+                   const offer = await pc.createOffer(); \
+                   await pc.setLocalDescription(offer); \
+                   pc.onicecandidate = (e) => {{ if (!e.candidate) window.__nyxIce = 'done'; }}; \
+                 }} catch (e) {{ window.__nyxIce = 'error:' + e.message; }} \
+                 try {{ const wt = new WebTransport('https://127.0.0.1:{udp_port}'); wt.closed.catch(() => {{}}); window.__nyxQuic = 'attempted'; }} \
+                 catch (e) {{ window.__nyxQuic = 'error:' + e.message; }} }})()"
+            ),
+        )
+        .await;
+        let _ = poll_until(
+            || async {
+                let v = eval_string(page, "window.__nyxIce").await;
+                match v.as_deref() {
+                    Some(t) if t != "pending" => Some(t.to_string()),
+                    _ => None,
+                }
+            },
+            Duration::from_secs(8),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        eval_string(page, "window.__nyxIce").await
+    }
+
     async fn poll_until<Fut, FutOut>(
         mut fut: impl FnMut() -> Fut,
         timeout: Duration,
@@ -3787,6 +3846,277 @@ mod tests {
             "denied navigation in netns should be policy-refused, got {err:?}"
         );
         assert_eq!(evil_hits.load(Ordering::SeqCst), hits_before);
+        rt.close().await.unwrap();
+    }
+
+    /// R1 pre-registered netns UDP containment spike (Phase 3 Batch
+    /// 0; criteria in `docs/phase3/spike-r1-netns.md`, copied from
+    /// architecture.md §7.1 before this run): positive control
+    /// (unisolated launch must leak observably) + 3 isolated trials
+    /// with WebRTC/QUIC triggers; zero host-observed non-proxy UDP
+    /// in every trial is the only pass. An isolated-launch failure
+    /// panics with the ENVIRONMENT_INCAPABLE marker (its own
+    /// verdict, never a pass). Run by the s3-spike workflow.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "R1 spike: requires Chromium + ip/unshare/sudo; set NYX_CHROMIUM_PATH"]
+    async fn r1_netns_udp_containment_pre_registered() {
+        use super::BrowserRuntime as _;
+        use std::net::UdpSocket;
+        let exe = std::env::var_os("NYX_CHROMIUM_PATH").map(PathBuf::from);
+        let no_sandbox = std::env::var("NYX_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1");
+        let (base, good_port, evil_base, _evil_port, evil_hits) = serve_s3_fixture();
+        let listener = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let udp_port = listener.local_addr().unwrap().port();
+        let udp_hits = Arc::new(AtomicUsize::new(0));
+        let udp_thread = Arc::clone(&udp_hits);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while listener.recv_from(&mut buf).is_ok() {
+                udp_thread.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender
+            .send_to(b"ping", format!("127.0.0.1:{udp_port}"))
+            .unwrap();
+        let sanity = poll_until(
+            || async { (udp_hits.load(Ordering::SeqCst) >= 1).then_some(()) },
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(
+            sanity.is_some(),
+            "R1 listener never counted its sanity packet"
+        );
+
+        let policy = || super::RenderPolicy {
+            grants: vec![rgrant(
+                "http",
+                "127.0.0.1",
+                Some(good_port),
+                "r1 fixture page",
+            )],
+            ..super::RenderPolicy::default()
+        };
+
+        // Positive control: the unisolated production launch must
+        // produce observable direct UDP on the same trigger page.
+        {
+            let cfg = super::LaunchConfig {
+                executable: exe.clone(),
+                no_sandbox,
+                policy: policy(),
+                ..super::LaunchConfig::default()
+            };
+            let mut rt = ChromiumCdpRuntime::launch_config(cfg, capturing_audit().1)
+                .await
+                .expect("positive-control launch");
+            rt.navigate(&base).await.unwrap();
+            let page = rt.page.clone().expect("control page");
+            let before = udp_hits.load(Ordering::SeqCst);
+            let ice = udp_trigger_page(&page, udp_port).await;
+            let leaked = udp_hits.load(Ordering::SeqCst) - before;
+            eprintln!(
+                "R1_POSITIVE_CONTROL: leaked={leaked} ice={ice:?} quic={:?}",
+                eval_string(&page, "window.__nyxQuic").await
+            );
+            assert!(
+                leaked > 0,
+                "R1_POSITIVE_CONTROL_FAIL: unisolated launch produced no observable UDP; the counting setup cannot prove a negative"
+            );
+            drop(page);
+            rt.close().await.unwrap();
+        }
+
+        // Three isolated trials: zero host-observed UDP, or fail.
+        for trial in 1..=3u32 {
+            let cfg = super::LaunchConfig {
+                executable: exe.clone(),
+                no_sandbox,
+                policy: policy(),
+                ..super::LaunchConfig::default()
+            };
+            let mut rt = match ChromiumCdpRuntime::launch_isolated_linux(
+                exe.as_deref(),
+                cfg,
+                capturing_audit().1,
+            )
+            .await
+            {
+                Ok(rt) => rt,
+                Err(e) => panic!(
+                    "R1_ENVIRONMENT_INCAPABLE: isolated launch failed on trial {trial}: {e}"
+                ),
+            };
+            assert!(
+                rt.capabilities().network_isolated,
+                "isolated launch must claim network_isolated"
+            );
+            rt.navigate(&base).await.unwrap();
+            let page = rt.page.clone().expect("trial page");
+            let before = udp_hits.load(Ordering::SeqCst);
+            let ice = udp_trigger_page(&page, udp_port).await;
+            let leaked = udp_hits.load(Ordering::SeqCst) - before;
+            eprintln!(
+                "R1_TRIAL {trial}: leaked={leaked} ice={ice:?} quic={:?}",
+                eval_string(&page, "window.__nyxQuic").await
+            );
+            assert_eq!(
+                leaked, 0,
+                "R1_VERDICT_FAIL: isolated trial {trial} leaked {leaked} direct UDP packet(s)"
+            );
+            drop(page);
+            if trial == 1 {
+                let hits_before = evil_hits.load(Ordering::SeqCst);
+                let err = rt.navigate(&evil_base).await.unwrap_err();
+                assert!(
+                    err.to_string().contains("blocked by render policy"),
+                    "denied navigation in netns should be policy-refused, got {err:?}"
+                );
+                assert_eq!(evil_hits.load(Ordering::SeqCst), hits_before);
+            }
+            rt.close().await.unwrap();
+            eprintln!("R1_TRIAL_PASS: trial {trial} zero direct UDP packets");
+        }
+        eprintln!(
+            "R1_VERDICT_PASS: zero host-observed non-proxy UDP across 3 trials incl WebRTC/QUIC triggers, positive control observable"
+        );
+    }
+
+    /// R12 pre-registered screencast probe (Phase 3 Batch 0;
+    /// criteria in `docs/phase3/probe-r12-screencast.md`, copied
+    /// from architecture.md §7.2 before this run): sustained
+    /// ack-flow-controlled CDP screencast frames under the
+    /// production proxy-pointed launch on the pinned build,
+    /// measured fps/size envelope printed for the record. Run by
+    /// the s3-spike workflow.
+    #[tokio::test]
+    #[ignore = "R12 probe: requires a Chromium binary; set NYX_CHROMIUM_PATH"]
+    async fn r12_screencast_probe_pre_registered() {
+        use chromiumoxide::cdp::browser_protocol::page::{
+            EventScreencastFrame, ScreencastFrameAckParams, StartScreencastFormat,
+            StartScreencastParams, StopScreencastParams,
+        };
+        use futures_util::StreamExt as _;
+        use super::BrowserRuntime as _;
+        let exe = std::env::var_os("NYX_CHROMIUM_PATH").map(PathBuf::from);
+        let (base, good_port, _evil_base, _evil_port, _evil_hits) = serve_s3_fixture();
+        let mut rt = ChromiumCdpRuntime::launch_with_policy(
+            exe.as_deref(),
+            vec![rgrant(
+                "http",
+                "127.0.0.1",
+                Some(good_port),
+                "r12 screencast fixture",
+            )],
+            capturing_audit().1,
+        )
+        .await
+        .expect("r12 proxy-pointed launch");
+        rt.navigate(&base).await.unwrap();
+        let page = rt.page.clone().expect("r12 page");
+        let mut events = page
+            .event_listener::<EventScreencastFrame>()
+            .await
+            .expect("screencast event listener");
+        let started = std::time::Instant::now();
+        page.execute(
+            StartScreencastParams::builder()
+                .format(StartScreencastFormat::Jpeg)
+                .quality(80)
+                .max_width(1280)
+                .max_height(800)
+                .every_nth_frame(1)
+                .build(),
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("R12_VERDICT_FAIL: Page.startScreencast rejected under proxy-pointed launch: {e}")
+        });
+
+        let window = Duration::from_secs(65);
+        let slow_at = Duration::from_secs(30);
+        let slow_for = Duration::from_secs(3);
+        let mut frames = 0u64;
+        let mut frames_late = 0u64;
+        let mut size_min = u64::MAX;
+        let mut size_max = 0u64;
+        let mut size_sum = 0u64;
+        let mut ack_total_ms = 0u128;
+        let mut ack_max_ms = 0u128;
+        let mut ack_count = 0u64;
+        let mut slow_paused = false;
+        let mut last_mutation = std::time::Instant::now();
+        let mut mutation_seq = 0u64;
+        while started.elapsed() < window {
+            // Slow-consumer sub-leg: withhold acks/polling briefly;
+            // the stream must resume afterwards (drop-to-latest).
+            if !slow_paused && started.elapsed() >= slow_at {
+                slow_paused = true;
+                tokio::time::sleep(slow_for).await;
+                eprintln!("R12_SLOW_CONSUMER: ack pause elapsed, resuming");
+                continue;
+            }
+            if last_mutation.elapsed() >= Duration::from_secs(1) {
+                last_mutation = std::time::Instant::now();
+                mutation_seq += 1;
+                let _ = eval_string(
+                    &page,
+                    &format!(
+                        "(()=>{{const d=document.createElement('div');d.textContent='mutation {mutation_seq}';document.body.appendChild(d);window.scrollBy(0,10);}})()"
+                    ),
+                )
+                .await;
+            }
+            match tokio::time::timeout(Duration::from_millis(400), events.next()).await {
+                Ok(Some(frame)) => {
+                    frames += 1;
+                    if started.elapsed() >= window - Duration::from_secs(10) {
+                        frames_late += 1;
+                    }
+                    let est_bytes = (frame.data.len() as u64) * 3 / 4;
+                    size_min = size_min.min(est_bytes);
+                    size_max = size_max.max(est_bytes);
+                    size_sum += est_bytes;
+                    let ack_start = std::time::Instant::now();
+                    let _ = page
+                        .execute(ScreencastFrameAckParams::new(frame.session_id))
+                        .await;
+                    let ack_ms = ack_start.elapsed().as_millis();
+                    ack_total_ms += ack_ms;
+                    ack_max_ms = ack_max_ms.max(ack_ms);
+                    ack_count += 1;
+                }
+                Ok(None) => {
+                    eprintln!("R12_STREAM_END: event stream closed after {frames} frames");
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+        let _ = page.execute(StopScreencastParams {}).await;
+        let elapsed_s = started.elapsed().as_secs_f64();
+        let fps = frames as f64 / elapsed_s;
+        let size_mean = if frames > 0 { size_sum / frames } else { 0 };
+        let ack_mean = if ack_count > 0 {
+            ack_total_ms / ack_count as u128
+        } else {
+            0
+        };
+        eprintln!(
+            "R12_ENVELOPE: frames={frames} fps={fps:.2} elapsed_s={elapsed_s:.1} \
+             size_min_est={} size_max_est={size_max} size_mean_est={size_mean} \
+             ack_mean_ms={ack_mean} ack_max_ms={ack_max_ms} late_frames={frames_late} slow_paused={slow_paused}",
+            if frames > 0 { size_min } else { 0 }
+        );
+        assert!(
+            frames >= 60 && frames_late > 0 && size_max > 0,
+            "R12_VERDICT_FAIL: sustained ack-flow-controlled frames not observed (frames={frames} late={frames_late} max_size={size_max})"
+        );
+        eprintln!("R12_VERDICT_PASS: sustained ack-flow-controlled screencast frames under proxy-pointed launch");
+        drop(events);
+        drop(page);
         rt.close().await.unwrap();
     }
 

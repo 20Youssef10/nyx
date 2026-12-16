@@ -60,8 +60,22 @@ jobs:
           NYX_CHROMIUM_NO_SANDBOX=1 \
             cargo test -p nyx-render isolated_netns_launch_and_udp_containment -- --ignored --nocapture
           RC_ISO=$?
-          echo "MAIN_TEST_EXIT=$RC_MAIN ISOLATED_TEST_EXIT=$RC_ISO"
-          if [ "$RC_MAIN" -ne 0 ] || [ "$RC_ISO" -ne 0 ]; then exit 1; fi
+          # Phase 3 Batch 0 pre-registered legs (docs/phase3/
+          # spike-r1-netns.md, probe-r12-screencast.md): the R1
+          # test prints its own verdict marker (PASS / FAIL /
+          # ENVIRONMENT_INCAPABLE) and R12 its envelope + verdict;
+          # the workflow conclusion is not the verdict — read the
+          # markers in the log.
+          NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
+          NYX_CHROMIUM_NO_SANDBOX=1 \
+            cargo test -p nyx-render r1_netns_udp_containment_pre_registered -- --ignored --nocapture
+          RC_R1=$?
+          NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
+          NYX_CHROMIUM_NO_SANDBOX=1 \
+            cargo test -p nyx-render r12_screencast_probe_pre_registered -- --ignored --nocapture
+          RC_R12=$?
+          echo "MAIN_TEST_EXIT=$RC_MAIN ISOLATED_TEST_EXIT=$RC_ISO R1_TEST_EXIT=$RC_R1 R12_TEST_EXIT=$RC_R12"
+          if [ "$RC_MAIN" -ne 0 ] || [ "$RC_ISO" -ne 0 ] || [ "$RC_R1" -ne 0 ] || [ "$RC_R12" -ne 0 ]; then exit 1; fi
 
       - name: Sandbox-on launch attempt (environment finding, non-blocking)
         if: always()
