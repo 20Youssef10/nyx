@@ -4098,12 +4098,8 @@ mod tests {
         let _ = page.execute(StopScreencastParams {}).await;
         let elapsed_s = started.elapsed().as_secs_f64();
         let fps = frames as f64 / elapsed_s;
-        let size_mean = if frames > 0 { size_sum / frames } else { 0 };
-        let ack_mean = if ack_count > 0 {
-            ack_total_ms / ack_count as u128
-        } else {
-            0
-        };
+        let size_mean = size_sum.checked_div(frames).unwrap_or(0);
+        let ack_mean = ack_total_ms.checked_div(ack_count as u128).unwrap_or(0);
         eprintln!(
             "R12_ENVELOPE: frames={frames} fps={fps:.2} elapsed_s={elapsed_s:.1} \
              size_min_est={} size_max_est={size_max} size_mean_est={size_mean} \
