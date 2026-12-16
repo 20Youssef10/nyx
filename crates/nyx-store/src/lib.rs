@@ -2263,6 +2263,51 @@ impl SqliteStore {
             .collect())
     }
 
+    /// Corpus-scoped items page: `caller` None = unscoped
+    /// (owner/operator); Some(pid) keeps only items whose producing
+    /// job was submitted by that principal (§6 corpus rule: items
+    /// carry job_id, jobs carry submitted_by).
+    pub async fn list_dataset_items_page_scoped(
+        &self,
+        caller: Option<&str>,
+        dataset: &str,
+        after: Option<(i64, i64, String)>,
+        limit: usize,
+    ) -> Result<Vec<DatasetItemRecord>, StoreError> {
+        let Some(pid) = caller else {
+            return self.list_dataset_items_page(dataset, after, limit).await;
+        };
+        let (a_created, a_seq, a_url) = match &after {
+            Some((c, sq, u)) => (Some(*c), Some(*sq), Some(u.clone())),
+            None => (None, None, None),
+        };
+        let rows = sqlx::query(
+            "SELECT di.seq, di.url_key, di.snapshot_id, di.payload, di.created_at \
+             FROM dataset_items di JOIN jobs j ON j.id = di.job_id \
+             WHERE di.dataset = ?1 AND j.submitted_by = ?6 \
+               AND (?2 IS NULL OR (di.created_at, di.seq, di.url_key) > (?2, ?3, ?4)) \
+             ORDER BY di.created_at ASC, di.seq ASC, di.url_key ASC LIMIT ?5",
+        )
+        .bind(dataset)
+        .bind(a_created)
+        .bind(a_seq)
+        .bind(a_url)
+        .bind(limit as i64)
+        .bind(pid)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| DatasetItemRecord {
+                seq: r.get("seq"),
+                url_key: r.get("url_key"),
+                snapshot_id: r.get("snapshot_id"),
+                payload: r.get("payload"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
     /// Number of dataset items appended for a job.
     pub async fn dataset_count(&self, job_id: &str) -> Result<i64, StoreError> {
         let row = sqlx::query("SELECT COUNT(*) AS n FROM dataset_items WHERE job_id = ?1")
@@ -3680,6 +3725,74 @@ impl SqliteStore {
         }))
     }
 
+    /// Corpus-scoped recent snapshots: None caller = unscoped;
+    /// Some(pid) keeps snapshots reachable from that principal's
+    /// jobs via pages or dataset items (sync-scrape snapshots with
+    /// no job attribution are owner-visible only).
+    pub async fn list_recent_snapshots_scoped(
+        &self,
+        caller: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SnapshotRecord>, StoreError> {
+        let Some(pid) = caller else {
+            return self.list_recent_snapshots(limit).await;
+        };
+        let rows = sqlx::query(
+            "SELECT s.snapshot_id, s.content_type, s.size_bytes, s.blob_relpath, s.created_at \
+             FROM snapshots s \
+             WHERE EXISTS (SELECT 1 FROM pages p JOIN jobs j ON j.id = p.job_id \
+                           WHERE p.snapshot_id = s.snapshot_id AND j.submitted_by = ?1) \
+                OR EXISTS (SELECT 1 FROM dataset_items i JOIN jobs j ON j.id = i.job_id \
+                           WHERE i.snapshot_id = s.snapshot_id AND j.submitted_by = ?1) \
+             ORDER BY s.created_at DESC, s.snapshot_id DESC LIMIT ?2",
+        )
+        .bind(pid)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| SnapshotRecord {
+                snapshot_id: r.get("snapshot_id"),
+                content_type: r.get("content_type"),
+                size_bytes: r.get("size_bytes"),
+                blob_relpath: r.get("blob_relpath"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    /// Whether a snapshot exists in `caller`'s corpus (None caller:
+    /// plain existence). Used by MCP `snapshot://` resource reads so
+    /// other principals' snapshots surface as not-found.
+    pub async fn snapshot_visible_to(
+        &self,
+        caller: Option<&str>,
+        snapshot_id: &str,
+    ) -> Result<bool, StoreError> {
+        let row = match caller {
+            None => {
+                sqlx::query("SELECT EXISTS(SELECT 1 FROM snapshots WHERE snapshot_id = ?1) AS v")
+                    .bind(snapshot_id)
+                    .fetch_one(&self.pool)
+                    .await?
+            }
+            Some(pid) => {
+                sqlx::query(
+                    "SELECT (EXISTS (SELECT 1 FROM pages p JOIN jobs j ON j.id = p.job_id \
+                                     WHERE p.snapshot_id = ?1 AND j.submitted_by = ?2) \
+                     OR EXISTS (SELECT 1 FROM dataset_items i JOIN jobs j ON j.id = i.job_id \
+                                WHERE i.snapshot_id = ?1 AND j.submitted_by = ?2)) AS v",
+                )
+                .bind(snapshot_id)
+                .bind(pid)
+                .fetch_one(&self.pool)
+                .await?
+            }
+        };
+        Ok(row.get::<i64, _>("v") != 0)
+    }
+
     /// Most recent snapshot rows, newest first (MCP resources, P7).
     pub async fn list_recent_snapshots(
         &self,
@@ -4023,6 +4136,15 @@ pub trait StateStore: Send + Sync {
         after: Option<(i64, i64, String)>,
         limit: usize,
     ) -> Result<Vec<DatasetItemRecord>, StoreError>;
+    /// Corpus-scoped items page (§6): None caller = unscoped
+    /// (owner/operator); Some(pid) filters to that principal's jobs.
+    async fn list_dataset_items_page_scoped(
+        &self,
+        caller: Option<&str>,
+        dataset: &str,
+        after: Option<(i64, i64, String)>,
+        limit: usize,
+    ) -> Result<Vec<DatasetItemRecord>, StoreError>;
     /// Fetch one monitor.
     async fn get_monitor(&self, id: &str) -> Result<Option<MonitorRecord>, StoreError>;
     /// Stamp a monitor check outcome.
@@ -4072,6 +4194,18 @@ pub trait StateStore: Send + Sync {
     /// Latest page URL for a snapshot.
     async fn page_url_by_snapshot(&self, snapshot_id: &str) -> Result<Option<String>, StoreError>;
     async fn list_recent_snapshots(&self, limit: usize) -> Result<Vec<SnapshotRecord>, StoreError>;
+    /// Corpus-scoped recent snapshots + visibility (§6; see SQLite
+    /// inherent docs for the exact rules).
+    async fn list_recent_snapshots_scoped(
+        &self,
+        caller: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SnapshotRecord>, StoreError>;
+    async fn snapshot_visible_to(
+        &self,
+        caller: Option<&str>,
+        snapshot_id: &str,
+    ) -> Result<bool, StoreError>;
     /// Snapshot metadata by id.
     async fn get_snapshot(&self, snapshot_id: &str) -> Result<Option<SnapshotRecord>, StoreError>;
     /// List a dataset's versions.
@@ -4446,6 +4580,15 @@ impl StateStore for SqliteStore {
     ) -> Result<Vec<DatasetItemRecord>, StoreError> {
         SqliteStore::list_dataset_items_page(self, dataset, after, limit).await
     }
+    async fn list_dataset_items_page_scoped(
+        &self,
+        caller: Option<&str>,
+        dataset: &str,
+        after: Option<(i64, i64, String)>,
+        limit: usize,
+    ) -> Result<Vec<DatasetItemRecord>, StoreError> {
+        SqliteStore::list_dataset_items_page_scoped(self, caller, dataset, after, limit).await
+    }
     async fn get_monitor(&self, id: &str) -> Result<Option<MonitorRecord>, StoreError> {
         SqliteStore::get_monitor(self, id).await
     }
@@ -4515,6 +4658,20 @@ impl StateStore for SqliteStore {
     }
     async fn list_recent_snapshots(&self, limit: usize) -> Result<Vec<SnapshotRecord>, StoreError> {
         SqliteStore::list_recent_snapshots(self, limit).await
+    }
+    async fn list_recent_snapshots_scoped(
+        &self,
+        caller: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SnapshotRecord>, StoreError> {
+        SqliteStore::list_recent_snapshots_scoped(self, caller, limit).await
+    }
+    async fn snapshot_visible_to(
+        &self,
+        caller: Option<&str>,
+        snapshot_id: &str,
+    ) -> Result<bool, StoreError> {
+        SqliteStore::snapshot_visible_to(self, caller, snapshot_id).await
     }
     async fn get_snapshot(&self, snapshot_id: &str) -> Result<Option<SnapshotRecord>, StoreError> {
         SqliteStore::get_snapshot(self, snapshot_id).await
@@ -5134,6 +5291,22 @@ impl StateStore for AnyStore {
             }
         }
     }
+    async fn list_dataset_items_page_scoped(
+        &self,
+        caller: Option<&str>,
+        dataset: &str,
+        after: Option<(i64, i64, String)>,
+        limit: usize,
+    ) -> Result<Vec<DatasetItemRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                StateStore::list_dataset_items_page_scoped(s, caller, dataset, after, limit).await
+            }
+            AnyStore::Postgres(p) => {
+                StateStore::list_dataset_items_page_scoped(p, caller, dataset, after, limit).await
+            }
+        }
+    }
     async fn get_monitor(&self, id: &str) -> Result<Option<MonitorRecord>, StoreError> {
         match self {
             AnyStore::Sqlite(s) => StateStore::get_monitor(s, id).await,
@@ -5261,6 +5434,28 @@ impl StateStore for AnyStore {
         match self {
             AnyStore::Sqlite(s) => StateStore::list_recent_snapshots(s, limit).await,
             AnyStore::Postgres(p) => StateStore::list_recent_snapshots(p, limit).await,
+        }
+    }
+    async fn list_recent_snapshots_scoped(
+        &self,
+        caller: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SnapshotRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::list_recent_snapshots_scoped(s, caller, limit).await,
+            AnyStore::Postgres(p) => {
+                StateStore::list_recent_snapshots_scoped(p, caller, limit).await
+            }
+        }
+    }
+    async fn snapshot_visible_to(
+        &self,
+        caller: Option<&str>,
+        snapshot_id: &str,
+    ) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::snapshot_visible_to(s, caller, snapshot_id).await,
+            AnyStore::Postgres(p) => StateStore::snapshot_visible_to(p, caller, snapshot_id).await,
         }
     }
     async fn get_snapshot(&self, snapshot_id: &str) -> Result<Option<SnapshotRecord>, StoreError> {

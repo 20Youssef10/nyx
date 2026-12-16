@@ -3,14 +3,29 @@
 //! Factored out of `nyx-mcp` so the MCP `recall` tool and REST
 //! `GET /v1/recall` share one implementation. v0 lexical scorer:
 //! token-overlap over dataset items' payloads + snapshot text
-//! (embeddings deferred per plan). Corpus = operator-local store;
-//! document-level ACL arrives with per-principal dataset ownership
-//! (schema has no owner column yet).
+//! (embeddings deferred per plan).
+//!
+//! Corpus rule (§6 closeout, api-spec §4.3): the searched corpus is
+//! scoped to the caller — `caller` None means owner/operator
+//! (everything); Some(principal_id) restricts to dataset items and
+//! snapshots produced by jobs that principal submitted
+//! (`jobs.submitted_by`). Sync-scrape snapshots carry no job
+//! attribution and are therefore owner-visible only.
 
-use nyx_iface::{RecallHit, RecallRequest, RecallResult};
+use nyx_iface::{Principal, PrincipalKind, RecallHit, RecallRequest, RecallResult};
 use nyx_store::StateStore;
 
 use crate::JobError;
+
+/// Corpus scope for a principal: owner-kind sees the whole store
+/// (None); any other principal is scoped to their own jobs' corpus.
+pub fn recall_scope(principal: &Principal) -> Option<String> {
+    if principal.kind == PrincipalKind::Owner {
+        None
+    } else {
+        Some(principal.id.clone())
+    }
+}
 
 /// Search the caller's corpus: dataset items first (url + payload +
 /// snapshot blob), then snapshots not covered by items. Dedup by
@@ -20,6 +35,7 @@ pub async fn recall_text<S: StateStore>(
     store: &S,
     req: &RecallRequest,
     dataset: Option<&str>,
+    caller: Option<&str>,
 ) -> Result<RecallResult, JobError> {
     let tokens: Vec<String> = {
         let mut seen = std::collections::HashSet::new();
@@ -72,7 +88,7 @@ pub async fn recall_text<S: StateStore>(
         let mut after: Option<(i64, i64, String)> = None;
         loop {
             let page = store
-                .list_dataset_items_page(&ds.name, after.clone(), 200)
+                .list_dataset_items_page_scoped(caller, &ds.name, after.clone(), 200)
                 .await?;
             if page.is_empty() {
                 break;
@@ -123,7 +139,7 @@ pub async fn recall_text<S: StateStore>(
     }
     // The uncovered-snapshot sweep only applies to unfiltered recall.
     let recent = if dataset.is_none() {
-        store.list_recent_snapshots(1000).await?
+        store.list_recent_snapshots_scoped(caller, 1000).await?
     } else {
         Vec::new()
     };

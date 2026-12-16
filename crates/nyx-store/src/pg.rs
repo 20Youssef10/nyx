@@ -1348,6 +1348,47 @@ impl StateStore for PgStore {
             .collect())
     }
 
+    async fn list_dataset_items_page_scoped(
+        &self,
+        caller: Option<&str>,
+        dataset: &str,
+        after: Option<(i64, i64, String)>,
+        limit: usize,
+    ) -> Result<Vec<DatasetItemRecord>, StoreError> {
+        let Some(pid) = caller else {
+            return self.list_dataset_items_page(dataset, after, limit).await;
+        };
+        let (a_created, a_seq, a_url) = match &after {
+            Some((c, sq, u)) => (Some(*c), Some(*sq), Some(u.clone())),
+            None => (None, None, None),
+        };
+        let rows = sqlx::query(
+            "SELECT di.seq, di.url_key, di.snapshot_id, di.payload, di.created_at \
+             FROM dataset_items di JOIN jobs j ON j.id = di.job_id \
+             WHERE di.dataset = $1 AND j.submitted_by = $6 \
+               AND ($2::BIGINT IS NULL OR (di.created_at, di.seq, di.url_key) > ($2::BIGINT, $3::BIGINT, $4::TEXT)) \
+             ORDER BY di.created_at ASC, di.seq ASC, di.url_key ASC LIMIT $5",
+        )
+        .bind(dataset)
+        .bind(a_created)
+        .bind(a_seq)
+        .bind(a_url)
+        .bind(limit as i64)
+        .bind(pid)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| DatasetItemRecord {
+                seq: r.get("seq"),
+                url_key: r.get("url_key"),
+                snapshot_id: r.get("snapshot_id"),
+                payload: r.get("payload"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
     async fn latest_page_by_url(&self, url: &str) -> Result<Option<PageBaseline>, StoreError> {
         let row = sqlx::query(
             "SELECT snapshot_id, simhash, final_url, status FROM pages \
@@ -1504,6 +1545,58 @@ impl StateStore for PgStore {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.iter().map(pg_snapshot_row).collect())
+    }
+
+    async fn list_recent_snapshots_scoped(
+        &self,
+        caller: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SnapshotRecord>, StoreError> {
+        let Some(pid) = caller else {
+            return self.list_recent_snapshots(limit).await;
+        };
+        let rows = sqlx::query(
+            "SELECT s.snapshot_id, s.content_type, s.size_bytes, s.blob_relpath, s.created_at \
+             FROM snapshots s \
+             WHERE EXISTS (SELECT 1 FROM pages p JOIN jobs j ON j.id = p.job_id \
+                           WHERE p.snapshot_id = s.snapshot_id AND j.submitted_by = $1) \
+                OR EXISTS (SELECT 1 FROM dataset_items i JOIN jobs j ON j.id = i.job_id \
+                           WHERE i.snapshot_id = s.snapshot_id AND j.submitted_by = $1) \
+             ORDER BY s.created_at DESC, s.snapshot_id DESC LIMIT $2",
+        )
+        .bind(pid)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(pg_snapshot_row).collect())
+    }
+
+    async fn snapshot_visible_to(
+        &self,
+        caller: Option<&str>,
+        snapshot_id: &str,
+    ) -> Result<bool, StoreError> {
+        let row = match caller {
+            None => {
+                sqlx::query("SELECT EXISTS(SELECT 1 FROM snapshots WHERE snapshot_id = $1) AS v")
+                    .bind(snapshot_id)
+                    .fetch_one(&self.pool)
+                    .await?
+            }
+            Some(pid) => {
+                sqlx::query(
+                    "SELECT (EXISTS (SELECT 1 FROM pages p JOIN jobs j ON j.id = p.job_id \
+                                     WHERE p.snapshot_id = $1 AND j.submitted_by = $2) \
+                     OR EXISTS (SELECT 1 FROM dataset_items i JOIN jobs j ON j.id = i.job_id \
+                                WHERE i.snapshot_id = $1 AND j.submitted_by = $2)) AS v",
+                )
+                .bind(snapshot_id)
+                .bind(pid)
+                .fetch_one(&self.pool)
+                .await?
+            }
+        };
+        Ok(row.get::<bool, _>("v"))
     }
 
     async fn get_snapshot(&self, snapshot_id: &str) -> Result<Option<SnapshotRecord>, StoreError> {

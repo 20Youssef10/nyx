@@ -11,6 +11,7 @@ use std::sync::Arc;
 use nyx_auth::PrincipalService;
 use nyx_fetch::FetchOptions;
 use nyx_iface::{Budget, CreatePrincipalRequest, Principal, PrincipalKind};
+use nyx_jobs::WorkerConfig;
 use nyx_mcp::{McpServices, NyxMcp};
 use nyx_store::{AnyStore, AuthStore, StateStore};
 use rmcp::model::{
@@ -415,23 +416,54 @@ async fn resources_and_recall_over_fixture_corpus() {
     let agent = make_agent(
         &services.auth,
         "recall-agent",
-        &["scrape", "dataset", "net:private"],
+        &["job", "scrape", "dataset", "net:private"],
     )
     .await;
     let client = pair(Arc::clone(&services), agent, ElicitBehaviour::Approve).await;
 
-    let scrape_result = call_tool(
+    // Seed via the agent's own crawl so the corpus is attributed
+    // to this principal (recall/resources are caller-scoped, §6;
+    // sync scrapes are unattributed and owner-visible only).
+    let started = call_tool(
         &client,
-        "scrape",
-        json!({"url": format!("{base}/a"), "render": "never"}),
+        "crawl_start",
+        json!({"spec": {"seeds": [format!("{base}/")], "max_pages": 10, "depth": 1, "dataset": "recall-ds"}}),
     )
     .await
-    .expect("scrape ok");
-    let body: Value = serde_json::from_str(&text_of(&scrape_result)).expect("scrape json");
-    let snapshot_id = body["snapshot_id"]
+    .expect("crawl_start ok");
+    let started_body: Value = serde_json::from_str(&text_of(&started)).expect("crawl_start json");
+    let crawl_job = started_body["job"]["id"]
         .as_str()
-        .expect("snapshot id")
+        .expect("job id")
         .to_string();
+    let _ = crawl_job;
+    let wcfg = WorkerConfig {
+        politeness_delay_secs: 0,
+        workers: 1,
+        ..Default::default()
+    };
+    for _ in 0..32 {
+        match services
+            .jobs
+            .run_worker_once("resources-seed", &wcfg, nyx_store::now_unix())
+            .await
+            .unwrap()
+        {
+            Some(_) => continue,
+            None => break,
+        }
+    }
+    let items = services
+        .store
+        .list_dataset_items_page("recall-ds", None, 50)
+        .await
+        .unwrap();
+    let snapshot_id = items
+        .iter()
+        .find(|i| i.url_key.ends_with("/a"))
+        .expect("crawl produced /a item")
+        .snapshot_id
+        .clone();
 
     let listed = client.list_all_resources().await.expect("list resources");
     assert!(
@@ -460,30 +492,6 @@ async fn resources_and_recall_over_fixture_corpus() {
         .await;
     assert!(missing.is_err(), "unknown snapshot must error");
 
-    // Seed a dataset item pointing at the scraped snapshot (sync
-    // scrapes persist snapshots without dataset items).
-    services
-        .store
-        .enqueue_job("job_recall_seed", "crawl", "{}", None, T0)
-        .await
-        .unwrap();
-    services
-        .store
-        .create_dataset("ds_recall", "recall-ds", T0)
-        .await
-        .unwrap();
-    services
-        .store
-        .append_dataset_item_with_payload(
-            "job_recall_seed",
-            "recall-ds",
-            &format!("{base}/a"),
-            &snapshot_id,
-            None,
-            T0,
-        )
-        .await
-        .unwrap();
     let recall = call_tool(
         &client,
         "recall",

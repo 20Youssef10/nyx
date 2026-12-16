@@ -1607,7 +1607,8 @@ pub async fn cli_recall(
         limit,
         cursor,
     };
-    nyx_jobs::recall_text(&*store, &req, dataset.as_deref())
+    // CLI personality acts as the platform owner: unscoped corpus.
+    nyx_jobs::recall_text(&*store, &req, dataset.as_deref(), None)
         .await
         .map_err(|e| PlatformCliError::Message(e.to_string()))
 }

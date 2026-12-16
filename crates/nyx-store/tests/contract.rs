@@ -585,5 +585,58 @@ async fn seq_counters_monotonic() {
         .unwrap()
         .expect("ensured dataset resolves by name");
     assert_eq!(rec.id, ensured1);
+
+    // Corpus-scoped item reads (§6): only the submitting principal
+    // (and unscoped/owner callers) see an attributed job's items.
+    let job2 = uid("job");
+    let principal_a = uid("principal-a");
+    h.store
+        .enqueue_job_for_principal(
+            &job2,
+            "crawl",
+            "{}",
+            Some(&uid("idem")),
+            Some(&principal_a),
+            None,
+            T0,
+        )
+        .await
+        .unwrap();
+    assert!(h
+        .store
+        .append_dataset_item(
+            &job2,
+            "seq-ds",
+            "https://example.com/seq/a",
+            "sha256:def",
+            T0
+        )
+        .await
+        .unwrap());
+    let scoped_a = h
+        .store
+        .list_dataset_items_page_scoped(Some(&principal_a), "seq-ds", None, 10)
+        .await
+        .unwrap();
+    assert_eq!(scoped_a.len(), 1, "submitter sees exactly its own item");
+    assert_eq!(scoped_a[0].url_key, "https://example.com/seq/a");
+    let scoped_b = h
+        .store
+        .list_dataset_items_page_scoped(Some("principal-b-nobody"), "seq-ds", None, 10)
+        .await
+        .unwrap();
+    assert!(scoped_b.is_empty(), "other principal sees no items");
+    let unscoped = h
+        .store
+        .list_dataset_items_page_scoped(None, "seq-ds", None, 50)
+        .await
+        .unwrap();
+    assert!(
+        unscoped
+            .iter()
+            .any(|i| i.url_key == "https://example.com/seq/a"),
+        "owner/unscoped sees attributed items too"
+    );
     drain_own_job(&h, &job_id).await;
+    drain_own_job(&h, &job2).await;
 }

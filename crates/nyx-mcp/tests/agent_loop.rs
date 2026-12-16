@@ -531,9 +531,15 @@ async fn scen_schedule_fire(fixture: &str) -> ScenarioResult {
 }
 
 async fn scen_recall(fixture: &str) -> ScenarioResult {
+    // Corpus-scoped recall (§6): seed via a crawl job (sync scrapes
+    // carry no job attribution and are owner-visible only), with the
+    // /b page as a distractor in the same corpus. The relevant page
+    // must rank first for its query, and the distractor must rank
+    // first for its own — ranking over a multi-page corpus, not a
+    // single-document smoke (QA item 8).
     let mut h = match harness(
         "recall",
-        &["scrape", "dataset", "net:private"],
+        &["job", "dataset", "net:private"],
         Budget::default(),
         ElicitBehaviour::Approve,
     )
@@ -542,12 +548,31 @@ async fn scen_recall(fixture: &str) -> ScenarioResult {
         Ok(h) => h,
         Err(e) => return Err((0, e)),
     };
-    if let Err(e) = h
-        .call_ok("scrape", json!({"url": format!("{fixture}/a")}))
+    let started = match h
+        .call_ok(
+            "crawl_start",
+            json!({"spec": {"seeds": [format!("{fixture}/")], "max_pages": 10, "depth": 1, "dataset": "loop-recall"}}),
+        )
         .await
     {
+        Ok(v) => v,
+        Err(e) => return Err((h.tokens_bytes, e)),
+    };
+    let job_id = started["job"]["id"].as_str().unwrap_or("").to_string();
+    if let Err(e) = h.drain_jobs().await {
         return Err((h.tokens_bytes, e));
     }
+    let job = match h.call_ok("job_get", json!({"id": job_id})).await {
+        Ok(v) => v,
+        Err(e) => return Err((h.tokens_bytes, e)),
+    };
+    if let Err(e) = chk(
+        job["state"] == json!("completed"),
+        &format!("seed crawl not completed: {job}"),
+    ) {
+        return Err((h.tokens_bytes, e));
+    }
+
     let page = match h
         .call_ok("recall", json!({"query": "quixotic zephyr"}))
         .await
@@ -556,13 +581,41 @@ async fn scen_recall(fixture: &str) -> ScenarioResult {
         Err(e) => return Err((h.tokens_bytes, e)),
     };
     let hits = page["hits"].as_array().cloned().unwrap_or_default();
-    let found = hits
-        .iter()
-        .any(|hit| hit["snippet"].as_str().unwrap_or("").contains("quixotic"));
-    if let Err(e) = chk(!hits.is_empty() && found, &format!("recall hits: {page}")) {
+    let first_url = hits.first().and_then(|h| h["url"].as_str()).unwrap_or("");
+    let relevant_first = !hits.is_empty()
+        && first_url.ends_with("/a")
+        && hits[0]["snippet"]
+            .as_str()
+            .unwrap_or("")
+            .contains("quixotic");
+    if let Err(e) = chk(
+        relevant_first,
+        &format!("relevant page must rank first (distractor /b in corpus): {page}"),
+    ) {
         return Err((h.tokens_bytes, e));
     }
-    Ok((h.tokens_bytes, format!("{} hits", hits.len())))
+
+    // The distractor really is in the corpus: its own terms rank it
+    // first, proving the first assertion ranked a multi-page corpus.
+    let page_b = match h
+        .call_ok("recall", json!({"query": "quarterly ledgers"}))
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return Err((h.tokens_bytes, e)),
+    };
+    let hits_b = page_b["hits"].as_array().cloned().unwrap_or_default();
+    let first_b = hits_b.first().and_then(|h| h["url"].as_str()).unwrap_or("");
+    if let Err(e) = chk(
+        first_b.ends_with("/b"),
+        &format!("distractor must rank first for its own terms: {page_b}"),
+    ) {
+        return Err((h.tokens_bytes, e));
+    }
+    Ok((
+        h.tokens_bytes,
+        "relevant-first over distractor corpus".into(),
+    ))
 }
 
 async fn scen_webhook_approve(_fixture: &str) -> ScenarioResult {

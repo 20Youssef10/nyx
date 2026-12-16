@@ -28,7 +28,7 @@ pub mod recall;
 pub mod reprocess;
 pub mod scrape;
 pub mod webhooks;
-pub use recall::recall_text;
+pub use recall::{recall_scope, recall_text};
 pub use scrape::{
     execute_map, execute_scrape, execute_scrape_no_store, fetch_error_code, host_of_url, JobError,
     MapExecutionOptions, ScrapeExecutionOptions,

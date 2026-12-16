@@ -1466,10 +1466,11 @@ impl NyxMcp {
             },
             None => None,
         };
+        let scope = nyx_jobs::recall_scope(&principal);
         match self
             .services
             .store
-            .list_dataset_items_page(&rec.name, after, limit + 1)
+            .list_dataset_items_page_scoped(scope.as_deref(), &rec.name, after, limit + 1)
             .await
         {
             Ok(mut rows) => {
@@ -1602,7 +1603,7 @@ impl NyxMcp {
         if let Err(e) = require(&principal, scopes::DATASET) {
             return Ok(err_result("recall", e));
         }
-        match self.recall_search(&req).await {
+        match self.recall_search(&req, &principal).await {
             Ok(result) => Ok(ok_json(&result)),
             Err(e) => Ok(err_result("recall", e)),
         }
@@ -2066,8 +2067,13 @@ impl NyxMcp {
 
     /// v0 lexical recall — delegated to `nyx_jobs::recall_text`
     /// (factored out in Batch 7 so REST shares the implementation).
-    async fn recall_search(&self, req: &RecallRequest) -> Result<RecallResult, JobError> {
-        nyx_jobs::recall_text(&*self.services.store, req, None).await
+    async fn recall_search(
+        &self,
+        req: &RecallRequest,
+        principal: &Principal,
+    ) -> Result<RecallResult, JobError> {
+        let scope = nyx_jobs::recall_scope(principal);
+        nyx_jobs::recall_text(&*self.services.store, req, None, scope.as_deref()).await
     }
 }
 
@@ -2128,17 +2134,24 @@ impl ServerHandler for NyxMcp {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::ListResourcesResult, McpError> {
-        let _principal = self.principal_from_ctx(&context).map_err(|e| {
+        let principal = self.principal_from_ctx(&context).map_err(|e| {
             ErrorData::new(
                 ErrorCode::INVALID_REQUEST,
                 format!("authentication required: {e}"),
                 None,
             )
         })?;
+        // §4.3 own-corpus rule: snapshot resources require the
+        // `dataset` scope and expose only the caller's corpus.
+        // No scope -> empty list (fail-closed, nothing leaked).
+        if require_scope(&principal, scopes::DATASET).is_err() {
+            return Ok(rmcp::model::ListResourcesResult::with_all_items(vec![]));
+        }
+        let scope = nyx_jobs::recall_scope(&principal);
         let rows = self
             .services
             .store
-            .list_recent_snapshots(100)
+            .list_recent_snapshots_scoped(scope.as_deref(), 100)
             .await
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         let resources: Vec<Resource> = rows
@@ -2167,7 +2180,7 @@ impl ServerHandler for NyxMcp {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::ReadResourceResponse, McpError> {
-        let _principal = self.principal_from_ctx(&context).map_err(|e| {
+        let principal = self.principal_from_ctx(&context).map_err(|e| {
             ErrorData::new(
                 ErrorCode::INVALID_REQUEST,
                 format!("authentication required: {e}"),
@@ -2182,6 +2195,30 @@ impl ServerHandler for NyxMcp {
                 None,
             ));
         };
+        // §4.3 own-corpus rule: `dataset` scope required, and the
+        // snapshot must belong to the caller's corpus. Failures
+        // surface as RESOURCE_NOT_FOUND (no existence leak).
+        if require_scope(&principal, scopes::DATASET).is_err() {
+            return Err(ErrorData::new(
+                ErrorCode::RESOURCE_NOT_FOUND,
+                format!("snapshot not found: {snapshot_id}"),
+                None,
+            ));
+        }
+        let scope = nyx_jobs::recall_scope(&principal);
+        let visible = self
+            .services
+            .store
+            .snapshot_visible_to(scope.as_deref(), snapshot_id)
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        if !visible {
+            return Err(ErrorData::new(
+                ErrorCode::RESOURCE_NOT_FOUND,
+                format!("snapshot not found: {snapshot_id}"),
+                None,
+            ));
+        }
         let bytes = self
             .services
             .store

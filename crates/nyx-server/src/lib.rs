@@ -1494,7 +1494,7 @@ async fn dataset_items(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ItemsQuery>,
 ) -> ApiResult<axum::response::Response> {
-    authorize(&state, &headers, scopes::DATASET)
+    let principal = authorize(&state, &headers, scopes::DATASET)
         .await
         .map_err(|e| err("dataset.items", e))?;
     let rec = resolve_dataset(&state, &id, "dataset.items").await?;
@@ -1508,9 +1508,10 @@ async fn dataset_items(
         })?),
         None => None,
     };
+    let scope = nyx_jobs::recall_scope(&principal);
     let mut rows = state
         .store
-        .list_dataset_items_page(&rec.name, after, limit + 1)
+        .list_dataset_items_page_scoped(scope.as_deref(), &rec.name, after, limit + 1)
         .await
         .map_err(|e| err("dataset.items", JobError::from(e)))?;
     let next_cursor = if rows.len() > limit {
@@ -1609,6 +1610,11 @@ async fn dataset_export_submit(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<nyx_iface::DatasetExportRequest>,
 ) -> ApiResult<(StatusCode, Json<CrawlStarted>)> {
+    // Authorise before resolving (existence-oracle avoidance, as in
+    // dataset_reprocess_submit).
+    authorize(&state, &headers, scopes::DATASET_EXPORT)
+        .await
+        .map_err(|e| err("dataset.export", e))?;
     let rec = resolve_dataset(&state, &id, "dataset.export").await?;
     let format = match req.format {
         nyx_iface::DatasetExportFormat::Jsonl => "jsonl",
@@ -1702,7 +1708,7 @@ async fn job_artifact(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<axum::response::Response> {
-    authorize(&state, &headers, scopes::DATASET_EXPORT)
+    let principal = authorize(&state, &headers, scopes::DATASET_EXPORT)
         .await
         .map_err(|e| err("job.artifact", e))?;
     let rec = state
@@ -1712,6 +1718,14 @@ async fn job_artifact(
         .map_err(|e| err("job.artifact", JobError::from(e)))?
         .ok_or_else(|| not_found("job.artifact", "job"))?;
     if rec.op != "dataset.export" {
+        return Err(not_found("job.artifact", "export artefact"));
+    }
+    // Corpus rule: only the submitting principal (or owner) may
+    // download the artefact; others get the same 404 as a missing
+    // artefact (no existence leak — §5 closeout).
+    if principal.kind != nyx_iface::PrincipalKind::Owner
+        && rec.submitted_by.as_deref() != Some(principal.id.as_str())
+    {
         return Err(not_found("job.artifact", "export artefact"));
     }
     if rec.state != "completed" {
@@ -2395,7 +2409,7 @@ async fn recall_handler(
     headers: HeaderMap,
     Query(q): Query<RecallQuery>,
 ) -> ApiResult<Json<Value>> {
-    authorize(&state, &headers, scopes::DATASET)
+    let principal = authorize(&state, &headers, scopes::DATASET)
         .await
         .map_err(|e| err("recall", e))?;
     let query = q.query.filter(|x| !x.trim().is_empty()).ok_or_else(|| {
@@ -2409,7 +2423,8 @@ async fn recall_handler(
         limit: q.limit.unwrap_or(20),
         cursor: q.cursor,
     };
-    let result = nyx_jobs::recall_text(&*state.store, &req, None)
+    let scope = nyx_jobs::recall_scope(&principal);
+    let result = nyx_jobs::recall_text(&*state.store, &req, None, scope.as_deref())
         .await
         .map_err(|e| err("recall", e))?;
     state.metrics.requests.fetch_add(1, Ordering::Relaxed);
