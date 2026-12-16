@@ -124,19 +124,111 @@ pub fn find_secret_pattern(text: &str) -> Option<&'static str> {
     None
 }
 
+/// Decode JSON string escapes (`\uXXXX` incl. surrogate pairs,
+/// `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`) in raw text
+/// so escape-smuggled secrets (e.g. `"\u006exyx_<64hex>"`) cannot
+/// bypass the detector: export re-serialises parsed payloads, which
+/// would emit the decoded secret literally (§5 closeout). Invalid
+/// escapes pass through unchanged.
+fn unescape_jsonish(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let hex4 = |at: usize| -> Option<u32> {
+        if at + 4 > chars.len() {
+            return None;
+        }
+        let w: String = chars[at..at + 4].iter().collect();
+        u32::from_str_radix(&w, 16).ok()
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c != '\\' || i + 1 >= chars.len() {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        match chars[i + 1] {
+            'n' => {
+                out.push('\n');
+                i += 2;
+            }
+            'r' => {
+                out.push('\r');
+                i += 2;
+            }
+            't' => {
+                out.push('\t');
+                i += 2;
+            }
+            'b' => {
+                out.push('\u{0008}');
+                i += 2;
+            }
+            'f' => {
+                out.push('\u{000C}');
+                i += 2;
+            }
+            'u' => match hex4(i + 2) {
+                Some(cp) if (0xD800..0xDC00).contains(&cp) => {
+                    if i + 8 <= chars.len() && chars[i + 6] == '\\' && chars[i + 7] == 'u' {
+                        match hex4(i + 8) {
+                            Some(lo) if (0xDC00..0xE000).contains(&lo) => {
+                                let combined = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                out.push(char::from_u32(combined).unwrap_or('\u{FFFD}'));
+                                i += 12;
+                            }
+                            _ => {
+                                out.push('\u{FFFD}');
+                                i += 6;
+                            }
+                        }
+                    } else {
+                        out.push('\u{FFFD}');
+                        i += 6;
+                    }
+                }
+                Some(cp) => {
+                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                    i += 6;
+                }
+                None => {
+                    out.push('\\');
+                    i += 1;
+                }
+            },
+            other => {
+                out.push(other);
+                i += 2;
+            }
+        }
+    }
+    out
+}
+
 fn scan_item(item: &DatasetItemRecord) -> Result<(), ExportError> {
+    let quarantine = |pattern: &'static str| ExportError::Quarantined {
+        pattern,
+        url: item.url_key.clone(),
+    };
     if let Some(pattern) = find_secret_pattern(&item.url_key) {
-        return Err(ExportError::Quarantined {
-            pattern,
-            url: item.url_key.clone(),
-        });
+        return Err(quarantine(pattern));
+    }
+    if let Some(pattern) = find_secret_pattern(&unescape_jsonish(&item.url_key)) {
+        return Err(quarantine(pattern));
     }
     if let Some(payload) = &item.payload {
         if let Some(pattern) = find_secret_pattern(payload) {
-            return Err(ExportError::Quarantined {
-                pattern,
-                url: item.url_key.clone(),
-            });
+            return Err(quarantine(pattern));
+        }
+        if let Some(pattern) = find_secret_pattern(&unescape_jsonish(payload)) {
+            return Err(quarantine(pattern));
+        }
+        // The exact re-serialisation JSONL export would emit.
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
+            if let Some(pattern) = find_secret_pattern(&v.to_string()) {
+                return Err(quarantine(pattern));
+            }
         }
     }
     Ok(())
@@ -170,21 +262,26 @@ pub async fn execute_export<S: StateStore>(
         "parquet" => "parquet",
         _ => "jsonl",
     };
-    let tmp_path = std::env::temp_dir().join(format!("nyx-export-{job_id}.{ext}"));
+    // Per-export random temp dir (never a predictable shared path):
+    // a pre-planted symlink at a guessed name cannot redirect the
+    // write, and create_new below refuses to follow anything there.
+    let tmp_dir = std::env::temp_dir().join(format!("nyx-export-{}", crate::random_hex(8)));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| JobError::Store(nyx_store::StoreError::Io(e)))?;
+    let tmp_path = tmp_dir.join(format!("export.{ext}"));
     let mut items_written = 0usize;
-    // Helper closure for the quarantine-cleanup path.
-    let cleanup = |path: &std::path::Path| {
-        let _ = std::fs::remove_file(path);
+    // Helper closure for the quarantine-cleanup path (whole dir).
+    let cleanup = |dir: &std::path::Path| {
+        let _ = std::fs::remove_dir_all(dir);
     };
     let result =
         write_export_stream(store, dataset_name, format, &tmp_path, &mut items_written).await;
     if let Err(e) = result {
-        cleanup(&tmp_path);
+        cleanup(&tmp_dir);
         return Err(e);
     }
     let bytes =
         std::fs::read(&tmp_path).map_err(|e| JobError::Store(nyx_store::StoreError::Io(e)))?;
-    cleanup(&tmp_path);
+    cleanup(&tmp_dir);
     let artifact_snapshot_id = store
         .put_snapshot(&bytes, Some(export_content_type(format)), now)
         .await?;
@@ -215,7 +312,10 @@ async fn write_delimited<S: StateStore>(
     tmp_path: &std::path::Path,
     items_written: &mut usize,
 ) -> Result<(), ExportError> {
-    let mut file = std::fs::File::create(tmp_path)
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp_path)
         .map_err(|e| JobError::Store(nyx_store::StoreError::Io(e)))?;
     if format == "csv" {
         file.write_all(b"url,snapshot_id,payload_json\n")
@@ -295,7 +395,10 @@ async fn write_parquet<S: StateStore>(
     let schema =
         parquet_schema().map_err(|e| JobError::Internal(format!("parquet schema: {e}")))?;
     let props = Arc::new(WriterProperties::builder().build());
-    let file = std::fs::File::create(tmp_path)
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp_path)
         .map_err(|e| JobError::Store(nyx_store::StoreError::Io(e)))?;
     let mut writer = SerializedFileWriter::new(file, Arc::new(schema), props)
         .map_err(|e| JobError::Internal(format!("parquet writer: {e}")))?;
