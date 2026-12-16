@@ -570,7 +570,11 @@ fn gate_declined(tool: &str) -> GateVerdict {
 /// never secrets or page content.
 fn gate_target_summary(tool: &str, request: &CallToolRequestParams) -> Option<String> {
     let args = request.arguments.as_ref()?;
-    let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+    let text = |k: &str| {
+        args.get(k)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
     match tool {
         "principal_create" => text("name").map(|n| format!("principal '{n}'")),
         "principal_revoke" => text("id").map(|n| format!("principal '{n}'")),
@@ -579,7 +583,7 @@ fn gate_target_summary(tool: &str, request: &CallToolRequestParams) -> Option<St
         "monitor_create" => {
             let count = args
                 .get("urls")
-                .and_then(Value::as_array)
+                .and_then(serde_json::Value::as_array)
                 .map(|a| a.len())
                 .unwrap_or(0);
             Some(format!("monitor over {count} URL(s)"))
@@ -2240,10 +2244,10 @@ impl ServerHandler for NyxMcp {
         // (authz_scope_missing); audit them centrally with the tool
         // name (gate-path denies audit inside `gate`).
         if let Ok(response) = &result {
-            let denied = response.content.iter().any(|c| {
-                matches!(c, ContentBlock::Text(t)
-                    if t.text.contains("\"authz_scope_missing\""))
-            });
+            // Shape-agnostic: serialise the response envelope and
+            // look for the scope-deny error code in its text.
+            let denied =
+                serde_json::to_string(response).is_ok_and(|j| j.contains("authz_scope_missing"));
             if denied {
                 let _ = self
                     .services
