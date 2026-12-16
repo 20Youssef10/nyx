@@ -246,7 +246,7 @@ fn csv_escape(field: &str) -> String {
 /// content-addressed blob). Caller (executor) records job completion.
 pub async fn execute_export<S: StateStore>(
     store: &S,
-    job_id: &str,
+    _job_id: &str,
     dataset_name: &str,
     format: &str,
     now: i64,
