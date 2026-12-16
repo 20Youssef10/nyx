@@ -2562,9 +2562,11 @@ mod gate_state_tests {
         // After expiry, the next consume prunes every expired entry:
         // only the fresh entry remains (bounded by the live window).
         assert!(!consume_gate_state(&consumed, "k4".into(), 500, 200));
-        let guard = consumed.lock().unwrap();
-        assert_eq!(guard.len(), 1, "expired entries pruned: {guard:?}");
-        assert!(guard.contains_key("k4"));
+        {
+            let guard = consumed.lock().unwrap();
+            assert_eq!(guard.len(), 1, "expired entries pruned: {guard:?}");
+            assert!(guard.contains_key("k4"));
+        }
         // An expired-then-replayed key was pruned, so it is not a
         // replay hit afterwards (the expiry check upstream declines
         // the state itself before consumption in the real gate flow).
