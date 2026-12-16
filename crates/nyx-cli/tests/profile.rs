@@ -24,7 +24,7 @@ fn run(
     profile_flag: Option<&str>,
     env_profile: Option<&str>,
     args: &[&str],
-) -> (bool, String, String) {
+) -> (i32, String, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_nyx"));
     if let Some(p) = profile_flag {
         cmd.arg("--profile").arg(p);
@@ -43,7 +43,7 @@ fn run(
     }
     let out = cmd.output().expect("spawn nyx");
     (
-        out.status.success(),
+        out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
@@ -54,8 +54,8 @@ fn profile_flag_and_env_honoured() {
     let home = temp_home("main");
 
     // NYX_PROFILE env selects profile config + db defaults.
-    let (ok, out, err) = run(&home, None, Some("work"), &["config", "profile"]);
-    assert!(ok, "config profile failed: {err}");
+    let (code, out, err) = run(&home, None, Some("work"), &["config", "profile"]);
+    assert_eq!(code, 0, "config profile failed: {err}");
     assert!(
         out.contains("profiles/work.toml"),
         "profile config path missing: {out}"
@@ -66,29 +66,30 @@ fn profile_flag_and_env_honoured() {
     );
 
     // --profile flag: set under the profile, read back via env.
-    let (ok, out, err) = run(
+    let (code, out, err) = run(
         &home,
         Some("work"),
         None,
         &["config", "set", "db", "/tmp/profile-test.db"],
     );
-    assert!(ok, "config set failed: {err} {out}");
+    assert_eq!(code, 0, "config set failed: {err} {out}");
     assert!(out.contains("profiles/work.toml"), "set path: {out}");
 
-    let (ok, out, err) = run(&home, None, Some("work"), &["config", "get", "db"]);
-    assert!(ok, "config get failed: {err}");
+    let (code, out, err) = run(&home, None, Some("work"), &["config", "get", "db"]);
+    assert_eq!(code, 0, "config get failed: {err}");
     assert_eq!(out.trim(), "/tmp/profile-test.db");
 
     // Without any profile the default config is untouched.
-    let (ok, out, err) = run(&home, None, None, &["config", "get", "db"]);
-    assert!(ok, "config get (default) failed: {err}");
+    let (code, out, err) = run(&home, None, None, &["config", "get", "db"]);
+    assert_eq!(code, 0, "config get (default) failed: {err}");
     assert!(
         out.contains("(unset)"),
         "default config leaked profile: {out}"
     );
 
-    // Invalid names are usage errors (exit 2), never path components.
-    let (ok, _out, err) = run(&home, Some("../evil"), None, &["config", "get"]);
-    assert!(!ok, "invalid profile accepted");
+    // Invalid names are usage errors (numeric exit 2), never path
+    // components.
+    let (code, _out, err) = run(&home, Some("../evil"), None, &["config", "get"]);
+    assert_eq!(code, 2, "invalid profile must exit 2, stderr: {err}");
     assert!(err.contains("invalid --profile"), "stderr: {err}");
 }

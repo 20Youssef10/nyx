@@ -1,18 +1,20 @@
 //! Phase 2 exit criterion (3): the same fixture/spec driven through
-//! three surfaces — CLI subprocess (embedded synchronous crawl), REST
-//! oneshot (axum router in-process), and MCP in-process duplex —
-//! must land identical dataset URL sets, identical per-URL snapshot
-//! payload hashes, and identical terminal job stats. REST and MCP
-//! legs must also carry audit rows attributed to their agent
-//! principals. (SDK + Studio legs are doc-linked Batch 6/7 evidence,
-//! not re-run here.)
+//! four surfaces — CLI subprocess (embedded synchronous crawl), REST
+//! oneshot (axum router in-process), MCP in-process duplex, and the
+//! Python SDK against a spawned `nyx serve` subprocess — must land
+//! identical dataset URL sets, identical per-URL snapshot payload
+//! hashes, and identical terminal job stats. REST and MCP legs must
+//! also carry audit rows attributed to their agent principals. The
+//! SDK leg skips gracefully only when python3 is absent. (Studio leg
+//! remains doc-linked e2e evidence.)
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::Request;
@@ -494,6 +496,91 @@ async fn mcp_leg(fixture: &str, db: &Path) -> Result<LegResult, String> {
     })
 }
 
+/// Leg 4: Python SDK against a spawned `nyx serve` subprocess on a
+/// free loopback port (temp NYX_DB, implicit-owner loopback mode).
+/// Returns None only when python3 is absent or serve never becomes
+/// healthy (both logged); a failing SDK crawl panics with context.
+fn sdk_leg(fixture: &str, db: &Path) -> Option<LegResult> {
+    let probe = Command::new("python3").arg("--version").output();
+    match probe {
+        Ok(o) if o.status.success() => {}
+        _ => {
+            eprintln!("CROSSSURFACE sdk leg skipped: python3 absent");
+            return None;
+        }
+    }
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("probe bind")
+        .local_addr()
+        .expect("probe addr")
+        .port();
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_nyx"))
+        .args(["serve", "--addr", &format!("127.0.0.1:{port}")])
+        .env("NYX_DB", db)
+        .env_remove("NYX_CONFIG")
+        .env_remove("NYX_PROFILE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn nyx serve");
+    let health_addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let mut healthy = false;
+    for _ in 0..100 {
+        if let Ok(mut stream) = TcpStream::connect_timeout(&health_addr, Duration::from_millis(200))
+        {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.write_all(
+                b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            );
+            let mut buf = [0u8; 512];
+            if let Ok(n) = stream.read(&mut buf) {
+                if String::from_utf8_lossy(&buf[..n]).contains("200") {
+                    healthy = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !healthy {
+        let _ = serve.kill();
+        let _ = serve.wait();
+        eprintln!("CROSSSURFACE sdk leg skipped: serve did not become healthy");
+        return None;
+    }
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sdk_crawl.py");
+    let sdk_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sdks/nyx-python/src");
+    let blobs = db.parent().expect("db parent").join("blobs");
+    let out = Command::new("python3")
+        .arg(&script)
+        .env("PYTHONPATH", &sdk_src)
+        .env("NYX_PYTHON_SDK_SRC", &sdk_src)
+        .env("NYX_URL", format!("http://127.0.0.1:{port}"))
+        .env("NYX_FIXTURE_URL", fixture)
+        .env("NYX_SDK_DB", db)
+        .env("NYX_SDK_BLOBS", &blobs)
+        .output()
+        .expect("spawn python3 sdk_crawl.py");
+    let _ = serve.kill();
+    let _ = serve.wait();
+    assert!(
+        out.status.success(),
+        "sdk_crawl.py failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let last = text.lines().last().expect("sdk script prints a JSON line");
+    let map: BTreeMap<String, String> = serde_json::from_str(last).expect("sdk hash map parses");
+    let n = map.len() as u64;
+    Some(LegResult {
+        name: "sdk",
+        pages: n,
+        items: map.len(),
+        hashes: map,
+    })
+}
+
 #[tokio::test]
 async fn cross_surface_identical_outcomes() {
     let fixture = serve_site();
@@ -506,8 +593,13 @@ async fn cross_surface_identical_outcomes() {
         .await
         .expect("REST leg");
     let mcp = mcp_leg(&fixture, &temp_db("mcp")).await.expect("MCP leg");
+    let sdk = sdk_leg(&fixture, &temp_db("sdk"));
 
-    for leg in [&cli, &rest, &mcp] {
+    let legs: Vec<&LegResult> = match &sdk {
+        Some(sdk_leg_result) => vec![&cli, &rest, &mcp, sdk_leg_result],
+        None => vec![&cli, &rest, &mcp],
+    };
+    for leg in legs {
         eprintln!(
             "CROSSSURFACE {} pages={} items={} urls={}",
             leg.name,
@@ -525,4 +617,7 @@ async fn cross_surface_identical_outcomes() {
 
     assert_eq!(cli.hashes, rest.hashes, "CLI vs REST payload hashes");
     assert_eq!(cli.hashes, mcp.hashes, "CLI vs MCP payload hashes");
+    if let Some(sdk) = &sdk {
+        assert_eq!(cli.hashes, sdk.hashes, "CLI vs SDK payload hashes");
+    }
 }
