@@ -33,6 +33,16 @@ fn page(title: &str, body: &str, links: &[&str]) -> String {
 }
 
 fn serve_site() -> String {
+    serve_site_with("the quixotic zephyr danced over quiet harbors")
+}
+
+fn serve_site_b() -> String {
+    // Distinct page bodies -> distinct content-addressed snapshots,
+    // so the two principals' corpora are snapshot-disjoint.
+    serve_site_with("a zebra xylophone unfurled bright banners")
+}
+
+fn serve_site_with(alpha_body: &str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -47,11 +57,7 @@ fn serve_site() -> String {
                 let body = match clean.as_str() {
                     "/robots.txt" => "User-agent: *\nAllow: /\n".to_string(),
                     "/" => page("Home", "welcome words", &["/a", "/b"]),
-                    "/a" => page(
-                        "Alpha",
-                        "the quixotic zephyr danced over quiet harbors",
-                        &[],
-                    ),
+                    "/a" => page("Alpha", alpha_body, &[]),
                     "/b" => page("Beta", "mundane quarterly ledgers", &[]),
                     _ => "not found".to_string(),
                 };
@@ -222,8 +228,9 @@ async fn corpus_scoped_recall_items_and_artifact() {
     )
     .await;
 
+    let fixture_b = serve_site_b();
     crawl_as(&state, &key_a, &fixture, "corp-a").await;
-    crawl_as(&state, &key_b, &fixture, "corp-b").await;
+    crawl_as(&state, &key_b, &fixture_b, "corp-b").await;
 
     let snaps = |items: Vec<nyx_store::DatasetItemRecord>| -> HashSet<String> {
         items.iter().map(|i| i.snapshot_id.clone()).collect()
@@ -252,13 +259,25 @@ async fn corpus_scoped_recall_items_and_artifact() {
             .all(|h| snaps_a.contains(h["snapshot_id"].as_str().unwrap_or(""))),
         "A recall leaked foreign snapshots: {hits_a:?}"
     );
+    // B's corpus has no "quixotic" page: recall must be empty, and
+    // B's own marker resolves inside snaps_b only.
     let hits_b = recall_hits(&state, Some(&key_b), "quixotic").await;
-    assert!(!hits_b.is_empty(), "B recall finds its own page");
     assert!(
-        hits_b
+        hits_b.is_empty(),
+        "B recall must not see A's corpus: {hits_b:?}"
+    );
+    let hits_b_own = recall_hits(&state, Some(&key_b), "xylophone").await;
+    assert!(!hits_b_own.is_empty(), "B recall finds its own page");
+    assert!(
+        hits_b_own
             .iter()
             .all(|h| snaps_b.contains(h["snapshot_id"].as_str().unwrap_or(""))),
-        "B recall leaked A's snapshots: {hits_b:?}"
+        "B recall leaked foreign snapshots: {hits_b_own:?}"
+    );
+    let hits_a_foreign = recall_hits(&state, Some(&key_a), "xylophone").await;
+    assert!(
+        hits_a_foreign.is_empty(),
+        "A recall must not see B's corpus: {hits_a_foreign:?}"
     );
 
     // Owner (implicit, loopback Host) sees both corpora.
@@ -266,11 +285,15 @@ async fn corpus_scoped_recall_items_and_artifact() {
     assert!(
         hits_owner
             .iter()
-            .any(|h| snaps_a.contains(h["snapshot_id"].as_str().unwrap_or("")))
-            && hits_owner
-                .iter()
-                .any(|h| snaps_b.contains(h["snapshot_id"].as_str().unwrap_or(""))),
-        "owner recall must span corpora: {hits_owner:?}"
+            .any(|h| snaps_a.contains(h["snapshot_id"].as_str().unwrap_or(""))),
+        "owner recall must find A's page: {hits_owner:?}"
+    );
+    let hits_owner_b = recall_hits(&state, None, "xylophone").await;
+    assert!(
+        hits_owner_b
+            .iter()
+            .any(|h| snaps_b.contains(h["snapshot_id"].as_str().unwrap_or(""))),
+        "owner recall must find B's page: {hits_owner_b:?}"
     );
 
     // Dataset items: B sees none of A's; A sees its three.
