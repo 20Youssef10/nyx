@@ -35,7 +35,11 @@ async fn call(
     body: Option<Value>,
     bearer: Option<&str>,
 ) -> (StatusCode, Vec<u8>) {
-    let mut builder = Request::builder().method(method).uri(uri);
+    // Implicit-owner gate (F2-01) requires a loopback Host header.
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "127.0.0.1");
     if let Some(b) = bearer {
         builder = builder.header("authorization", format!("Bearer {b}"));
     }

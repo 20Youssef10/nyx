@@ -428,7 +428,11 @@ pub struct AppState {
     /// When true, requests without a bearer key act as the implicit
     /// owner principal. Explicit constructor choice (loopback dev /
     /// tests / CLI serve on loopback); never ambient, never settable
-    /// per-request.
+    /// per-request. Gated per request (F2-01): loopback bind, loopback
+    /// peer address, loopback `Host` header, and no
+    /// `Forwarded`/`X-Forwarded-*` headers must all hold. Never front
+    /// implicit-owner mode with a reverse proxy — API keys required
+    /// behind any proxy.
     pub allow_implicit_owner: bool,
     /// Monitor checking service (serve scheduler drives due checks).
     pub monitors: Arc<nyx_monitors::MonitorService<AnyStore>>,
@@ -537,6 +541,47 @@ fn not_found(op: &str, what: &str) -> ApiErrorResponse {
     )))
 }
 
+/// True when any `Forwarded` / `X-Forwarded-*` header is present:
+/// the request arrived via a proxy, so peer/Host evidence is not
+/// trustworthy for implicit-owner authentication (F2-01).
+fn forwarded_present(headers: &HeaderMap) -> bool {
+    headers.keys().any(|k| {
+        let n = k.as_str();
+        n.eq_ignore_ascii_case("forwarded") || n.to_ascii_lowercase().starts_with("x-forwarded-")
+    })
+}
+
+/// Loopback host check for `Host` headers and bind addresses:
+/// `127.0.0.0/8`, `[::1]`, or `localhost`, any port.
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim();
+    let bare = if let Some(rest) = h.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if let Some((name, port)) = h.rsplit_once(':') {
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            name
+        } else {
+            h
+        }
+    } else {
+        h
+    };
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+fn host_header_loopback(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(is_loopback_host)
+        .unwrap_or(false)
+}
+
 async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Principal, JobError> {
     if let Some(value) = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -548,7 +593,12 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Principal
             .await
             .map_err(JobError::from);
     }
-    if state.allow_implicit_owner {
+    // Implicit owner (loopback dev mode) only for genuinely local,
+    // unproxied requests: no Forwarded/X-Forwarded-* headers and a
+    // loopback Host header (F2-01; the peer-address half of the gate
+    // is `implicit_owner_peer_gate`). Bearer-auth mode is unaffected:
+    // presenting a key behind a proxy is the documented pattern.
+    if state.allow_implicit_owner && !forwarded_present(headers) && host_header_loopback(headers) {
         return state
             .auth
             .bootstrap_owner(now_unix())
@@ -1599,6 +1649,11 @@ async fn dataset_reprocess_submit(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<nyx_iface::ReprocessRequest>,
 ) -> ApiResult<(StatusCode, Json<CrawlStarted>)> {
+    // Authorise before resolving the dataset: resolving first would
+    // leak existence (404 vs 401) to unauthenticated callers.
+    authorize(&state, &headers, scopes::DATASET_REPROCESS)
+        .await
+        .map_err(|e| err("dataset.reprocess", e))?;
     let rec = resolve_dataset(&state, &id, "dataset.reprocess").await?;
     let mut spec = json!({
         "dataset": rec.name,
@@ -2364,6 +2419,45 @@ async fn recall_handler(
     })))
 }
 
+/// Peer-address half of the implicit-owner gate (F2-01): in
+/// implicit-owner mode, a headerless request to a non-public route
+/// whose connection peer is not loopback is refused before any
+/// handler runs. Bearer-bearing requests pass (the peer check only
+/// guards the implicit path). Production serving always populates
+/// `ConnectInfo` (see `serve_state`); absent ConnectInfo means
+/// in-process embedding (oneshot tests), which is trusted-local by
+/// construction and not gated here.
+async fn implicit_owner_peer_gate(
+    State(state): State<AppState>,
+    request: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if state.allow_implicit_owner
+        && !request
+            .headers()
+            .contains_key(axum::http::header::AUTHORIZATION)
+    {
+        let path = request.uri().path().to_string();
+        let public = path == "/healthz" || path == "/ui" || path.starts_with("/ui/");
+        if !public {
+            if let Some(ci) = request
+                .extensions()
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            {
+                if !ci.0.ip().is_loopback() {
+                    return err(
+                        "auth",
+                        JobError::Auth(nyx_auth::AuthError::InvalidCredentials),
+                    )
+                    .into_response();
+                }
+            }
+        }
+    }
+    next.run(request).await
+}
+
 /// Auth middleware for the `/mcp` mount: authenticate the bearer
 /// key (or implicit owner in loopback mode) and insert the resolved
 /// principal as an axum Extension, which rmcp surfaces to tool
@@ -2455,7 +2549,11 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/metrics", get(metrics_handler))
         .route("/openapi.json", get(openapi_json_auth))
         .with_state(state.clone());
-    rest.merge(mcp_router(state))
+    rest.merge(mcp_router(state.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            implicit_owner_peer_gate,
+        ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2501,6 +2599,22 @@ fn studio_response(relpath: &str, data: rust_embed::EmbeddedFile) -> axum::respo
     if let Ok(v) = axum::http::HeaderValue::from_str(cache) {
         headers.insert(CACHE_CONTROL, v);
     }
+    // Security headers (defence in depth against future injection):
+    // nosniff everywhere; CSP pins scripts/styles to self. The inline
+    // theme-bootstrap script in index.html forces 'unsafe-inline' for
+    // script/style until it is extracted to a hashed external asset
+    // (recorded residual); object/base/frame surface stays locked.
+    if let Ok(v) = axum::http::HeaderValue::from_str("nosniff") {
+        headers.insert("x-content-type-options", v);
+    }
+    if let Ok(v) = axum::http::HeaderValue::from_str(
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; \
+         style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+         font-src 'self' data:; connect-src 'self'; object-src 'none'; \
+         base-uri 'self'; frame-ancestors 'self'",
+    ) {
+        headers.insert("content-security-policy", v);
+    }
     (headers, axum::body::Body::from(data.data.into_owned())).into_response()
 }
 
@@ -2532,7 +2646,9 @@ async fn studio_asset(
 }
 
 fn is_loopback_bind(addr: &str) -> bool {
-    addr.starts_with("127.0.0.1") || addr.starts_with("localhost") || addr.starts_with("[::1]")
+    // Exact loopback host (127.0.0.0/8, [::1], localhost; any port) —
+    // no prefix matching, so `localhost.evil.example` never qualifies.
+    is_loopback_host(addr)
 }
 
 /// Number of executor worker loops `serve` spawns.
@@ -2644,11 +2760,14 @@ async fn serve_state(addr: &str, state: AppState) -> std::io::Result<()> {
         }));
     }
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    let served = axum::serve(listener, router_with_state(state))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await;
+    let served = axum::serve(
+        listener,
+        router_with_state(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await;
     shutdown.notify_waiters();
     for handle in handles {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(10), handle).await;
