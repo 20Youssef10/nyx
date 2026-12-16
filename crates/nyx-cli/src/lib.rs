@@ -243,7 +243,7 @@ pub struct RenderAuditSelection {
     /// The audit callback handed to the runtime.
     pub audit: nyx_render::PolicyAudit,
     /// Dropped-event counter wired into `RenderPolicy`.
-    pub dropped_counter: Option<std::sync::Arc<std::sync::AtomicU64>>,
+    pub dropped_counter: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// True when running on the degraded in-memory fallback.
     pub degraded: bool,
 }
@@ -252,7 +252,6 @@ pub fn open_render_audit(
     explicit: Option<PathBuf>,
     default_path: PathBuf,
 ) -> Result<RenderAuditSelection, nyx_render::RenderError> {
-    use std::sync::atomic::AtomicU64;
     if let Some(path) = explicit {
         let (sink, audit) = nyx_render::file_audit_sink(path)?;
         let counter = sink.dropped_counter();
