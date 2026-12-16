@@ -614,8 +614,7 @@ impl NyxMcp {
     /// (capability/seal/tamper/expiry/replay/malformed outcomes were
     /// previously unaudited, §3c).
     async fn audit_gate_deny(&self, principal: &Principal, tool: &str, scope: &str, reason: &str) {
-        self
-            .services
+        self.services
             .auth
             .audit_best_effort(
                 &principal.id,
@@ -629,8 +628,7 @@ impl NyxMcp {
     }
 
     async fn audit_gate(&self, principal: &Principal, tool: &str, scope: &str, approved: bool) {
-        self
-            .services
+        self.services
             .auth
             .audit_best_effort(
                 &principal.id,
@@ -655,8 +653,7 @@ impl NyxMcp {
     ) -> GateVerdict {
         let tool = request.name.to_string();
         if let Err(e) = require_scope(principal, scope) {
-            self
-                .services
+            self.services
                 .auth
                 .audit_best_effort(
                     &principal.id,
@@ -2038,8 +2035,7 @@ impl NyxMcp {
         };
         match self.services.store.create_webhook(&rec).await {
             Ok(()) => {
-                self
-                    .services
+                self.services
                     .auth
                     .audit_best_effort(
                         &principal.id,
@@ -2120,8 +2116,7 @@ impl NyxMcp {
         }
         match self.services.store.delete_webhook(&req.id).await {
             Ok(_) => {
-                self
-                    .services
+                self.services
                     .auth
                     .audit_best_effort(
                         &principal.id,
@@ -2365,8 +2360,7 @@ impl ServerHandler for NyxMcp {
             // scope-deny error code visible inside it).
             let denied = format!("{response:?}").contains("authz_scope_missing");
             if denied {
-                self
-                    .services
+                self.services
                     .auth
                     .audit_best_effort(
                         &principal.id,

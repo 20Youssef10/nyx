@@ -11,9 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use nyx_auth::PrincipalService;
-use nyx_store::{
-    AuditRecord, AuthStore, PrincipalRecord, Store, StoreError, UsageRecord,
-};
+use nyx_store::{AuditRecord, AuthStore, PrincipalRecord, Store, StoreError, UsageRecord};
 
 const T0: i64 = 1_782_000_000;
 
@@ -76,7 +74,9 @@ impl AuthStore for FailingAuditStore {
         pages: i64,
         requests: i64,
     ) -> Result<(), StoreError> {
-        self.inner.increment_usage(principal_id, day, pages, requests).await
+        self.inner
+            .increment_usage(principal_id, day, pages, requests)
+            .await
     }
     async fn get_usage(&self, principal_id: &str, day: &str) -> Result<UsageRecord, StoreError> {
         self.inner.get_usage(principal_id, day).await
@@ -101,7 +101,10 @@ fn temp_db(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("nyx-audit-vis-{tag}-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "nyx-audit-vis-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("test.db")

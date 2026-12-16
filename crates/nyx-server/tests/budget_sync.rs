@@ -12,7 +12,7 @@ use axum::http::{Request, StatusCode};
 use nyx_auth::PrincipalService;
 use nyx_iface::{Budget, CreatePrincipalRequest, PrincipalKind};
 use nyx_server::{router_with_state, state_for, AppState};
-use nyx_store::Store;
+use nyx_store::AnyStore;
 use serde_json::json;
 use tower::ServiceExt;
 
@@ -36,7 +36,7 @@ fn cleanup(db: &Path) {
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
-async fn capped_agent_key(auth: &PrincipalService<Store>, name: &str, max_pages: u64) -> String {
+async fn capped_agent_key(auth: &PrincipalService<AnyStore>, name: &str, max_pages: u64) -> String {
     let owner = auth.bootstrap_owner(T0).await.unwrap();
     let created = auth
         .create_principal(

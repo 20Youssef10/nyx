@@ -1562,16 +1562,15 @@ pub async fn schedule_add(
         created_by: Some(owner.id.clone()),
     };
     store.create_schedule_full(&rec).await?;
-    auth
-        .audit_best_effort(
-            &owner.id,
-            "schedule.create",
-            &rec.id,
-            "allow",
-            &format!("{{\"op\":\"{op}\"}}"),
-            now,
-        )
-        .await;
+    auth.audit_best_effort(
+        &owner.id,
+        "schedule.create",
+        &rec.id,
+        "allow",
+        &format!("{{\"op\":\"{op}\"}}"),
+        now,
+    )
+    .await;
     Ok(rec)
 }
 

@@ -524,8 +524,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
         if let Some(pid) = rec.submitted_by.as_deref().filter(|x| !x.is_empty()) {
             let (rejection, capped) = self.claim_recheck(pid, now).await;
             if let Some((error_kind, detail)) = rejection {
-                self
-                    .auth
+                self.auth
                     .audit_best_effort(
                         pid,
                         "job.claim_reject",
@@ -792,8 +791,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                 Ok(true)
             }
             None => {
-                self
-                    .auth
+                self.auth
                     .audit_best_effort(
                         "scheduler",
                         "schedule.invalid_cron",
@@ -850,8 +848,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
         if hosts.is_empty() {
             return out;
         }
-        self
-            .auth
+        self.auth
             .audit_best_effort(
                 pid,
                 "job.net_private_grant",
@@ -1155,8 +1152,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                 }
             }
             if let Some((action, detail)) = &skip_reason {
-                self
-                    .auth
+                self.auth
                     .audit_best_effort(
                         "scheduler",
                         action,
@@ -1204,8 +1200,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
             if !self.advance_schedule(sched, now).await? {
                 continue;
             }
-            self
-                .auth
+            self.auth
                 .audit_best_effort(
                     "scheduler",
                     "schedule.fire",

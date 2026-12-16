@@ -19,7 +19,10 @@ fn temp_db(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("nyx-stdio-audit-{tag}-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "nyx-stdio-audit-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("test.db")
@@ -78,8 +81,8 @@ async fn stdio_principal_resolution_success_and_failure_are_audited() {
     assert!(err.is_err(), "missing agent must not resolve");
     let rows = store.list_audit(50).await.unwrap();
     assert!(
-        rows.iter().any(|r| r.action == "authn.failure"
-            && r.detail_json.contains("missing_agent")),
+        rows.iter()
+            .any(|r| r.action == "authn.failure" && r.detail_json.contains("missing_agent")),
         "missing-agent failure audited: {rows:?}"
     );
     cleanup(&db);
