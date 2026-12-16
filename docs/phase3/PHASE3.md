@@ -1,0 +1,730 @@
+# Nyx — Phase 3 execution plan (Sessions & the agent wedge)
+
+> Phase 3 = "Sessions & the agent wedge" (`docs/planning/06-delivery/roadmap.md`
+> §Phase 3): browser sessions, action language, profiles, live view, indexed
+> element API; extraction ladder complete (semantic + heuristic + recipes).
+> Opened at Phase 2 exit (16 December 2026; exit declared in
+> `docs/phase2/PHASE2.md` §Phase 2 exit declaration). This document is the
+> execution plan and tracker only — no code, no commits from it. The Phase 3
+> design companion is [`architecture.md`](architecture.md) (parallel track);
+> this plan cross-links it and does not duplicate its design content — where
+> the two disagree, executable sources win, then this plan's gates bind, and
+> the disagreement is recorded in §Flags before implementation proceeds.
+> Authority order (repo `AGENTS.md`): executable sources >
+> `docs/planning/03-specs/product-spec.md` §8 (v1/v2 scope ledger; v1.0 =
+> Phase 3 exit) > `docs/planning/05-engineering/testing-and-benchmarks.md` §6
+> (quality gates) > ADRs (Accepted at Phase 0 exit) >
+> `docs/planning/02-vision/strategy-challenges.md` (proposal-only until
+> adopted into specs).
+>
+> Standing rules carried over unchanged: **no builds/tests/compilations on
+> the maintainer machine** — all Rust verification on GitHub Actions
+> (`just lint` → `just test` → `just gen`, `--locked`); British English;
+> external facts (crate versions, licences, client behaviour) verified
+> against primary sources (crates.io, docs.rs, registries) and date-stamped
+> at implementation time, never quoted from memory. Platform cells are
+> claimed only where CI builds + launches a browser + passes contract tests.
+
+## Goal (roadmap, verbatim)
+
+> **Goal:** v0.3/v1.0-rc: browser sessions, action language, profiles, live
+> view, indexed element API; extraction ladder complete (semantic +
+> heuristic + recipes).
+
+Roadmap Phase 3 bullets, restated as the work list:
+
+- Full action language + action results/element dumps; script YAML;
+  recording → script.
+- Profiles + vault v0 (passphrase-sealed) + session TTL/crash-replay; live
+  view (Studio) + HITL. (CLI `session watch` moves to v1.1.)
+- Ladder completion: semantic mapping, heuristic template learning, recipe
+  export/import; `plugin:<id>` strategy slot as an **internal trait only**
+  (`nyx-plugin-api` types; no external WASM runtime in v1 — FR-43b/Phase 5;
+  the earlier "if ready, otherwise Phase 4" conditional is deleted, and v1.0
+  exit does not depend on wasmtime); recipe learning as a separate
+  meta-operation (frozen snapshot set → versioned recipe; extraction-spec
+  determinism split).
+- LLM strategy + `answer` (BYO endpoint incl. Ollama) with `llm_usage`
+  budgets.
+
+## Phase 3 exit criteria (roadmap, verbatim)
+
+1. Deterministic extraction F1 ≥ 0.95 on the 60-target suite with zero
+   invented fields.
+2. Session soak: 24h with context recycling, leak budgets held,
+   crash-replay verified.
+3. Golden determinism holds for render-path artefacts **given identical
+   snapshot bytes**, across pinned Chromium versions.
+4. The 30-second demo ships: `pip install nyx` → Claude Code + Nyx stdio
+   MCP → agent answers a question about a docs site with citations.
+   Recorded, reproducible on a clean machine.
+
+**→ This is v1.0.** Public launch happens when Phase 3 exit criteria hold,
+not before. A phase ends when its criteria are met, not when a date passes
+(roadmap preamble). This plan does not declare exit: Batch 6 assembles the
+evidence table and arbitration checklist; the chief arbitrates.
+
+## Scope ledger: which FRs are Phase 3
+
+`product-spec.md` §8 splits only **v1.0 (Phases 1–3)** vs **v2.0/v2.x
+(Phases 4–5)**; it does not sub-split v1 by phase. The Phase 3 slice below
+is derived by reading §8 against the roadmap Phase 3 bullets and what
+Phases 1–2 already shipped. v1.0 remains Phase 3 exit.
+
+| FR | Pre-Phase-3 status | Phase 3 deliverable |
+|---|---|---|
+| FR-21 Sessions (create/attach/execute/screenshot/PDF/HAR/close, idle TTL, per-principal caps) | CLI/MCP stubs honest `configuration_required` (`crates/nyx-mcp/src/lib.rs:1320`ff); `SessionInfo`/`SessionActRequest` types in `nyx-iface` | Real sessions behind `BrowserRuntime` (Batch 1). External-CDP attach clause: disposition owned by [`architecture.md`](architecture.md) — see Flag F-4 |
+| FR-22 Action language (JSON + YAML script) | Actions v0 on the render path only (Phase 1 Gate B) | Full inventory: navigate, click, fill, select, hover, scroll, wait_for, press_key, extract, screenshot, evaluate, assert (Batch 1; seven core actions contract-tested — Flag F-3) |
+| FR-23 Selector strategies + indexed element API | CSS/XPath selectors on extract/render paths | Text/aria-semantic selectors + element dumps/refs for agents (Batch 1) |
+| FR-24 Persistent profiles | Unprobed; capability flag false (Phase 1 inventory) | Cookie+localStorage persistence; IndexedDB only as probed-experimental (Batch 2, Spike S3 boundary) |
+| FR-25 Live view (Studio) + HITL takeover | Unprobed; flag false | Ticketed WebSocket live view claiming only Batch 0 probe results; recording → script (Batch 5). CLI `session watch` is v1.1 — not built |
+| FR-26 Credentials vault, v1 minimal | Not built | Passphrase-sealed vault v0, origin-bound one-time autofill (Batch 2). OS keychain (FR-26 full) is v2 |
+| FR-15 Extract ladder incl. LLM strategy | Ladder v0 (`css`/`xpath`/`jsonld`) | Semantic mapping + heuristic affinity (Batch 3); LLM strategy BYO endpoint incl. Ollama (Batch 4) |
+| FR-16 Provenance on every item | Partial (v0 strategies) | Complete across all strategies incl. LLM/plugin slots (Batches 3–4) |
+| FR-17 Token-efficiency metadata | Token estimates (planning only) | Provider-reported usage authoritative for LLM budgets (Batch 4) |
+| FR-18 Chunking stages | Not built | Disposition at Batch 4 entry (Flag F-5) |
+| FR-19 `answer` (LLM Q&A with citations) | Advertised `configuration_required` stub (`nyx-mcp` `answer`) | Real op with `llm_usage` budgets and provenance-carrying citations (Batch 4) |
+| FR-20 Recipe sharing (export/import) | Not built; **§8 places FR-20 in v2**, roadmap names it in Phase 3 | Recorded in Batch 3 per chief sketch, but gated on Flag F-1 arbitration/spec amendment before implementation |
+| FR-33 (slice) Session/LLM grant scopes + budgets | Base scopes + budgets landed Phase 2; `session:evaluate` constant exists (`crates/nyx-auth`) | `session:*` grants enforced per session/navigation; `concurrent_sessions`, per-session minute caps, `llm_calls_per_day` (Batches 1, 4) |
+| FR-36/37/38 (slice) Session ops on CLI/REST/MCP | `session_*` MCP tools are honest 503 stubs; CLI `session create` stub | Wired to real handlers only where Batch 1 gate evidence exists; `just gen` clean (Batch 1) |
+| FR-40 (slice) Studio session live view | Studio v0 shipped Phase 2 (four screens, no live view) | Live-view screen (Batch 5) |
+| FR-43a `plugin:<id>` internal slot | `nyx-plugin-api` types skeleton; `nyx-plugin-runtime` excluded stub | Internal trait dispatch in the ladder; no external code runtime (Batch 3). FR-43b/WASM is Phase 5 |
+| FR-45 `search` (op stub only in v1) | Advertised `configuration_required` | **Unchanged in Phase 3**: stays advertised 503 (Batch 4 records the non-change) |
+
+Phase 1–2 engine/platform FRs are exposed, not rebuilt, in Phase 3:
+sessions consume the Phase 2 job/budget/audit machinery; the ladder
+completion is gated on exit criterion 1.
+
+## Starting point at Phase 2 exit (16 December 2026)
+
+What exists, what the Phase 3 batches build on (verified in-repo):
+
+| Area | Exists today | Gap Phase 3 closes |
+|---|---|---|
+| `nyx-iface` | Session types (`SessionInfo`, `SessionActRequest`, `SessionSummary`); `configuration_required` error constructor; serde/schemars only by default (utoipa opt-in for `nyx-server`; tokio never enters) | Session lifecycle/script types extended per [`architecture.md`](architecture.md); no new heavy deps in defaults |
+| `nyx-render` | `BrowserRuntime` trait (`lib.rs:88`); filtering proxy, per-navigation grants, actions v0; pinned chromiumoxide `=0.9.1` | Engine-agnostic session runtime, element dumps, screencast capability (probed) behind the trait — no CDP types above it |
+| `nyx-mcp` / `nyx-server` | `session_create`/`session_act`/`session_close` advertised 503 stubs; `answer`/`search` advertised 503 (`mcp_surface.rs` asserts the stubs) | Stubs become real **only** behind Batch 1/4 gate evidence; assertions updated in the same change |
+| `nyx-auth` / `nyx-jobs` | Principals/scopes/budgets/audit (Phase 2); budget reservation atomic, but estimates principal-declared (R2) | R2 estimate derivation + R4 audit visibility (Batch 0); session/LLM grants (Batches 1, 4) |
+| `nyx-extract` | Ladder v0 with provenance | Semantic/heuristic/LLM/plugin-slot strategies (Batches 3–4) |
+| `nyx-store` | SQLite+PG stores, fs+S3 blobs, schema v4 | Session/profile persistence as designed in [`architecture.md`](architecture.md); R7 measured (Batch 0) |
+| Bench | NyxBench harness; **14 scored pages** (Phase 1 interim corpus) | 60-target frozen suite (Batch 3, R6) |
+| Studio (`ui/`) | v0: runs/datasets/schedules/monitors/exports | Session live view (Batch 5) |
+| Profiles/screencast | Capability flags false; screencast unprobed (R12); WebRTC UDP uncontained on Chrome 159 (R1) | Probed in Batch 0; claimed only as proven |
+
+## Residual disposition table
+
+Owner: chief pre-arbitrated rulings (recorded 16 December 2026; wording
+refined, none reversed — see §Flags for the three points requiring
+arbitration rather than silent recording). Sources: Phase 2 exit
+declaration (`docs/phase2/PHASE2.md` §Phase 2 exit declaration),
+`docs/phase2/reviews/security-phase2-delta.md` §7, `docs/phase1/PHASE1.md`
+residuals and exit table. "Evidence that closes it" is the artefact a
+future session must produce and link from the owning batch's status
+section in this file; until then the residual stands as recorded here.
+
+| # | Residual (source) | Decision | Rationale | Batch owner | Evidence that closes it |
+|---|---|---|---|---|---|
+| R1 | WebRTC-UDP containment unproven (netns route; weekly `s3-spike` red by design on Chrome 159 — 6 direct UDP packets under every switch set tried, Phase 1) | **Batch 0 spike with pre-registered pass/fail criteria in a capable environment.** Pass = proof UDP is contained (counting-UDP leg green with the netns route live). Fail = accepted-residual recorded with an explicit non-claim delivered to users (docs + capability surface) **and** a mitigation assessment. Sessions must never claim network containment until proven | The Phase 1 container could not prove the negative (Chrome-in-netns launch timed out); the claim must be earned where the environment can actually run it, or honestly abandoned | Batch 0 | Spike record under `docs/phase3/` (environment, criteria stated *before* the run, per-leg verdicts) + `s3-spike.yml` run IDs. On fail: the non-claim text locations (user docs / `SECURITY.md` / capability flags) named in the record |
+| R2 | Budget-estimate integrity: estimates from caller-declared `max_pages`; sync check-then-record race; failure-path undercount (security delta §3, §7.1) | **FIX in Batch 0.** Server-side estimate derived from the submitted spec (profile/depth/page caps — incl. nested `CrawlSpec.max_pages` and batch URL counts); reservation retained; sync paths brought under the same check. Gates session wiring (Batch 1 entry) | The catastrophic concurrent-submit bypass is closed (Phase 2 MF-3), but a capped principal can still under-reserve and overshoot; sessions multiply the page surface and must not inherit a self-declared estimate | Batch 0 | Derivation contract tests (estimate table over spec shapes) + concurrent over-budget denial test on sync and async paths, green on SQLite and PG (`store-contract.yml`); security re-review record for the delta (see Batch 0) |
+| R3 | Session-wiring Gate B conditions: persistent audit; per-session/per-navigation grants; page content never authorises `evaluate` (Phase 1 Gate-B lineage; security delta §4 residuals) | These conditions **ARE the Batch 1 entry gate** (qualified name: *session-wiring* Gate B — distinct from the Phase 1 render Gate B, which landed for the CLI render path). `session_*` MCP/REST tools stay honest 503 stubs until grants + audit are implemented **and reviewed** | Interactive sessions expose `evaluate` and credentialed contexts — a strictly stronger power than one-shot render, which is what render Gate B covered. No-power-before-review is the standing Phase 2 rule | Batch 1 (entry gate, satisfied inside the batch before any wiring) | Security review record naming the three conditions + contract tests: `evaluate` without grant denied and audited; page-content-injected `evaluate` attempt denied and audited; per-navigation grant expiry/revocation rows in the audit log |
+| R4 | Audit-append failures swallowed (`let _ =` on the DB path); stdio startup authn unaudited; cross-process rotation race (security delta §4, §7.2) | **FIX audit-append visibility + stdio startup authn in Batch 0** — failure becomes visible (logged/metriced/counted), never silent. Rotation race = documented residual **unless** a cheap fix is evident in Batch 0's assessment, in which case the fix and its test land in Batch 0 and the assessment says why it was cheap | Audit that fails silently is fail-open exactly when the DB is distressed — the moment the trail matters most. The rotation race is Low and single-write already prevents line interleaving within a process | Batch 0 | Failure-injection test asserting the counter/log/metric fires (no silent `let _ =` remains on DB audit paths); stdio startup audit-row test. Rotation: either the fix + test, or the recorded assessment + residual text carried to the exit table |
+| R5 | Real-user U11 run outstanding (Phase 2 criterion 1 UNMET pending a real non-developer run; owner decision D4) | **Owner-arranged human action.** Tracked as a pre-launch owner blocker in §Flags; never automated, never worded as met. Not a code blocker for Batches 0–5 | D4 is an owner decision: a scripted substitute is supporting evidence only, and Phase 2 exit already recorded the criterion UNMET on exactly that basis | Owner (tracked here; no batch owns the code) | Dated real-user run record (protocol, timings, zero-terminal attestation, moderator notes) appended by the owner. CI transcripts never close this row |
+| R6 | Bench corpus only 14 scored pages vs exit criterion F1 on the 60-target suite (Phase 1 exit table criterion 1) | **Corpus expansion is in-scope Phase 3 work** (Batch 3, the ladder batch), with suite-composition rules stated up front: **no invented fields** (scorer asserts invented = 0); targets **frozen before scoring** (manifest recorded before any scored run); heuristic-learning train/held-out split disjoint per `testing-and-benchmarks.md` | F1 ≥ 0.95 over 14 pages would prove almost nothing; the suite must be composed and frozen before it can gate anything, or scores can be fitted to the corpus | Batch 3 | Frozen corpus manifest + rights ledger (`bench/corpora/`) committed before the first scored run; `bench-exit.yml` run with the F1/invented-field table recorded in Batch 3 status |
+| R7 | Store writer bottleneck (Phase 1 residual: store was ~93% of phased worker-ms at the 86 pps attempt-1 baseline; after the R3 optimisation it is ~38% of phased time at 154.93 pps median — figures as recorded in `docs/phase1/PHASE1.md`) | **Measure in Batch 0** on the current head; fix only if a scoped, evidenced improvement exists — otherwise carry as a measured residual **with numbers** into the exit evidence | The 93% figure is the pre-optimisation baseline and must not be quoted as current; throughput is a §6 release gate (≥98% of previous release), so the number needs re-baselining before session write loads are added on top | Batch 0 | Bench artefact with phase split on the Batch 0 head + recorded decision (fix with before/after runs, or carried residual with the numbers stated) |
+| R8 | WSL2 clock: met on the native-fs clone path (192 s), unmet on the 9p source-build path (Phase 1 criterion 4) | **Claim boundary stays as recorded.** Re-verify cheaply only if the Batch 6 clean-machine demo touches WSL2 claims; otherwise carried without further work | The boundary is already honestly worded; re-litigating it costs a spike slot for no claim gained | Batch 6 (only if triggered) | If triggered: clean-machine demo transcript with the WSL2 leg timed, boundary reworded or confirmed. If not: the row is restated verbatim in the exit table |
+| R9 | Sync-scrape snapshots owner-visible-only (no job attribution); dataset entity metadata store-wide readable (security delta §2, §7.5) | **Accepted documented boundaries, carried.** Binding forward constraint: session-created snapshots **MUST** carry session/principal attribution by design — no new invisibility class may be created by Batch 1 | Both boundaries fail closed or expose only metadata names/counts, and were accepted at Phase 2 sign-off. But a *new* surface (sessions) has no excuse to repeat the attribution gap | Batch 1 (constraint); carried residual at exit | Contract test: a session-created snapshot is recall-visible to its creating principal under scoped queries (own-corpus wording honoured), and foreign-principal recall still returns nothing |
+| R10 | Plaintext webhook secrets at rest; operator-configured PG/S3 TLS; export whole-file memory read; DB `-wal`/`-shm` perms window; Studio CSP `unsafe-inline` bootstrap (security delta §5–§7) | **Accepted documented tradeoffs, carried.** Revisit only if a batch touches that code for other reasons (touch-decision recorded in that batch's status). Vault work (Batch 2) must **NOT** silently absorb webhook-secret migration without explicit scope | Each is bounded, documented, and was accepted at sign-off; opportunistic fixes attached to unrelated batches are how unreviewed crypto migrations happen | Owning batch if touched; otherwise exit table | Touch log entries in batch status sections (touched → revisit decision recorded; untouched → row restated at exit). Any Batch 2 webhook-secret proposal requires its own scoped security review record |
+| R11 | Trademark clearance outstanding (owner; pre-publication gate — `docs/phase0/publishing-names.md`) | **Blocks PyPI/npm/crates/Docker publication**, and therefore the "pip install nyx" leg of exit criterion 4 *as a published claim*. Batch 6 must script the demo against a **locally built wheel/SDK install** and record the publish leg as gated on R11 | Names are decided (`nyx-py`, `@nyx-js/sdk`, `nyx-*`, `shinzero/nyx`; bare `nyx` is taken) but professional clearance is an owner-side legal gate no CI run can discharge | Owner (gate); Batch 6 (demo scripting) | Owner-recorded clearance decision (dated) closes the gate. Batch 6 evidence shows the local-wheel leg green and the publish leg explicitly marked gated — never worded as shipped |
+| R12 | Screencast capability unprobed (live-view claim boundary; Phase 1 inventory: `screencast` flag false) | **Batch 0 probe with pre-registered pass/fail criteria.** Live-view work (Batch 5) claims only what the probe proves, per the AGENTS.md cell-claim rule | Live view is an exit-adjacent headline feature built on an unprobed capability; probing first is what keeps Batch 5 from designing against an assumption (incl. any BiDi screencast assumption, which is forbidden without probe evidence) | Batch 0 (probe); Batch 5 (claims bounded by it) | Probe record (pinned Chromium build, criteria stated before the run, frames/ack-flow verdicts) + `s3-spike.yml` run IDs; capability assertions in contract tests match the probe verdict exactly |
+
+## Locked constraints (do not relitigate)
+
+- **Toolchain and pins:** Rust MSRV **1.94** (`Cargo.toml` `rust-version` —
+  the executable source governs; `product-spec.md` NFR-10's "≥1.88" text is
+  stale, see Flag F-2). Exact pins: `rmcp =3.13.0`, `chromiumoxide
+  =0.9.1`, `object_store =0.14.2` (0.14.3 needs rustc 1.95 > the 1.94
+  floor). Verified 13–15 Dec 2026 against crates.io; re-verify and
+  date-stamp before touching any of them.
+- **No local builds:** all Rust verification on GitHub Actions only
+  (`just lint` → `just test` → `just gen`, `--locked`). TOML/YAML/Python
+  parse-checks and docs link checks are the only local runs permitted.
+- **Docs authority:** `docs/planning/` is canonical; `research-docs/` is a
+  frozen pre-Phase-0 snapshot — never edit it. This file and
+  [`architecture.md`](architecture.md) live under `docs/phase3/`.
+- **Determinism:** pure pipeline over the same snapshot + options (incl.
+  `recipe_hash`, plugin hashes) + pipeline version + deterministic
+  strategy. Render determinism is **given snapshot bytes**, not given URL.
+  Heuristic *learning* is a separate meta-op emitting versioned recipes;
+  LLM strategies are excluded from determinism claims.
+- **SSRF:** fetch path resolves once, rejects mixed answers, pinned-IP
+  connect + SNI verify, per-redirect revalidation. Render/session traffic
+  goes through the Nyx filtering proxy (Chromium does not inherit fetch
+  guards). WebRTC-UDP containment is claimed only if R1 passes.
+- **Untrusted content:** page content is always
+  `source_trust: untrusted_web_content` — it never authorises tools,
+  credentials, scopes, private hosts, or `evaluate`.
+- **Identities never merge:** owner / provisioned agent principals / server
+  API-key principals; dangerous powers need grant scopes (`session:evaluate`,
+  `session:cdp`, `llm:egress`, `credential:use`, …). Secrets never travel
+  via MCP elicitation forms.
+- **Surfaces:** only `nyx serve` fires schedules (atomic lease/fencing in
+  all backends; no file-lock model, no `--no-lock` blob mode). Optional MCP
+  ops (`answer`, `search`) are always advertised and return
+  `configuration_required` (503) until configured — never hide them.
+  API webhooks are HTTPS only; live view is ticketed WebSocket; profiles
+  claim only what Spike S3 probes prove.
+- **Browser layer:** engine-agnostic `BrowserRuntime` trait — no engine
+  protocol types above it; Chromium/CDP is the v1 reference adapter;
+  browser download is never mandatory (managed / system / remote).
+  Dependency direction enforced by `scripts/check-deps.py`
+  (surfaces → `nyx-iface` → platform → engine → store; two documented
+  exceptions only). `nyx-iface` defaults stay serde/schemars only.
+- **Publication names:** PyPI `nyx-py` (import `nyx`), npm `@nyx-js/sdk`,
+  crates `nyx-*`, Docker `shinzero/nyx`. Bare `nyx` is taken — never
+  publish under it. Publication is gated on R11.
+- **Out of v1 entirely:** WASM plugin runtime (Phase 5), `nyx-erebus`
+  stealth sidecar linked into the default binary (never), telemetry/
+  accounts/monetisation (never).
+
+## Batch sequence
+
+Batches follow the Phase 1–2 pattern: each lands behind green cloud CI,
+appends a dated status entry to this file (run log at the end — append
+only, never rewrite a verdict), and names its evidence. Batches overlap
+where safe; the dependency spine is **Batch 0 gates → Batch 1 sessions →
+Batch 2 profiles on sessions → Batch 5 live view on probed screencast**,
+with **Batch 3 ladder** and **Batch 4 LLM** feeding **Batch 6**.
+
+| Batch | Goal (one line) | Exit evidence for the batch |
+|---|---|---|
+| **0 — Foundations & gates** | Close or explicitly disposition every pre-condition Phase 3 inherits: R2/R4 fixes, R1 spike, R12 probe, R7 measurement | Fixes green on CI; both spikes/probes recorded pass/fail against pre-registered criteria; R7 decision recorded |
+| **1 — Session core** | Real sessions + full action language behind `BrowserRuntime`, wired from 503 stubs only behind the session-wiring Gate B | Session contract suite green on pinned Chromium; gate review record; stubs replaced only where evidence exists |
+| **2 — Profiles & vault** | Passphrase-sealed vault v0 + cookie/localStorage persistence with isolation and crash-replay | Restore/isolation/replay contract tests green; dependency verification record date-stamped |
+| **3 — Ladder completion** | Semantic + heuristic-learning + `plugin:<id>` slot strategies; 60-target F1 evidence | Frozen suite scored: F1 ≥ 0.95, invented fields = 0 (`bench-exit.yml`) |
+| **4 — LLM strategy + `answer`** | BYO-endpoint LLM strategy (incl. Ollama) under `llm_usage` budgets; cited `answer`; `search` stays 503 | Hermetic endpoint contract tests + budget-denial tests green; citation-provenance assertions pass |
+| **5 — Live view + HITL** | Ticketed live view (Studio) + HITL confirmations, claiming only probed capability | `ui.yml` e2e live-view flow green; ticket/single-owner tests green; no CLI `watch` |
+| **6 — Soak, demo & exit evidence** | 24h soak, golden determinism, 30-second demo, evidence table for chief arbitration | Evidence table complete (below); exit **not** declared here — chief arbitrates |
+
+Internal gates for every batch (merge blockers, not exit criteria):
+`just lint` (fmt + clippy `-D warnings` + dep-direction check) → `just test`
+(`--locked`) → `just gen` clean; NyxBench nightly floors unregressed
+(`testing-and-benchmarks.md` §6 gate 2: throughput ≥98% of previous
+release); security review recorded before any new power (grants,
+`evaluate`, vault, LLM egress, live-view tickets) is reachable from a
+non-owner surface. Evidence format per batch, without exception: workflow
+name + run ID + job + commit SHA, linked from the batch status entry.
+
+### Batch 0 — Foundations & gates (R2, R4, R1 spike, R12 probe, R7 measurement)
+
+- **Goal:** every inherited pre-condition is either fixed behind green CI
+  or dispositioned with pre-registered criteria and a recorded verdict —
+  nothing Phase 3 builds on is silently assumed.
+- **In scope:** R2 server-side budget estimates + reservation parity on
+  sync paths (`crates/nyx-jobs`, `nyx-store` if the reservation API moves);
+  R4 audit-append visibility at all DB call sites (`nyx-server`, `nyx-mcp`,
+  `nyx-jobs`) + stdio startup `authn.success`; R1 netns counting-UDP spike
+  re-run in a netns-capable environment; R12 screencast capability probe on
+  the pinned Chromium; R7 store phase-split measurement on the current
+  head. Flag F-1 (FR-20) put to arbitration / spec amendment here if the
+  owner prefers deciding early (otherwise Batch 3 entry).
+- **Out of scope:** any session wiring (stubs stay 503); vault; ladder
+  strategy work; opportunistic fixes to R10 items touched in passing —
+  touch-decisions are recorded, not acted on, unless scoped here.
+- **Entry gate:** Phase 2 exit declared (done, 16 Dec 2026);
+  [`architecture.md`](architecture.md) landed and read (design input for
+  spike environments and criteria wording — spikes do not wait on it if it
+  slips, but conflicts are recorded under §Flags).
+- **Deliverables:** code in `crates/nyx-jobs` (+`nyx-store`),
+  `crates/nyx-server`, `crates/nyx-mcp`, `crates/nyx-auth` (audit call-site
+  plumbing); `docs/phase3/spike-r1-netns.md`; `docs/phase3/probe-r12-screencast.md`;
+  R7 bench artefact + decision paragraph in Batch 0 status.
+- **Acceptance (CI-verifiable):** `rust.yml` lint/msrv/test green;
+  `just gen` no diff. R2: named estimate-derivation contract tests +
+  concurrent over-budget sync-submit denial test, also green under
+  `store-contract.yml` (SQLite + PG) if the reservation path changes.
+  R4: failure-injection test asserting the visibility signal fires; stdio
+  startup audit-row test. R1/R12: `s3-spike.yml` dispatches recorded with
+  per-leg pass/fail against criteria written *before* the run. R7:
+  `bench.yml` dispatch artefact with phase split; decision sentence in
+  Batch 0 status (fix-in-Batch-0 only if scoped and evidenced, else
+  carried residual with numbers).
+- **Security/QA gate:** delta security re-review record under
+  `docs/phase3/reviews/` covering R2+R4 before Batch 1 entry; QA checks
+  evidence format (run IDs + SHAs) and that R1 fail-path non-claim text,
+  if triggered, actually landed in the named user-facing locations.
+- **Docs to update:** this file (Batch 0 status; R1/R4-rotation/R7 rows
+  annotated with verdicts — decisions above are not rewritten);
+  `SECURITY.md` / README claim wording iff R1 fails; capability-flag
+  surfaces iff R12 proves more than the current `false`.
+
+### Batch 1 — Session core (engine-agnostic runtime, action language, Gate B)
+
+- **Goal:** real browser sessions with the full action language behind
+  `BrowserRuntime`, with `session_*` tools wired from honest 503 stubs to
+  real handlers only where session-wiring Gate B evidence exists.
+- **In scope:** session lifecycle (create/attach-to-context/execute/close,
+  idle TTL, per-principal count caps, per-session minute caps);
+  FR-22 action language as JSON + YAML script (`navigate`, `click`,
+  `fill`, `wait_for`, `extract`, `screenshot`, `evaluate` contract-tested
+  core; `select`/`hover`/`scroll`/`press_key`/`assert` per Flag F-3
+  disposition); FR-23 selector strategies (CSS, XPath, text-anchored,
+  aria/semantic) + element dumps/indexed refs returned for agents;
+  action results with per-action provenance; script YAML load/run from
+  CLI; session-created snapshots carrying session/principal attribution
+  (R9 constraint). First inside the batch: the Gate B trio — persistent
+  audit for session ops, per-session/per-navigation grants, and the
+  content-never-authorises-`evaluate` rule — implemented and reviewed
+  **before** any stub is unwired.
+- **Out of scope:** profiles/vault (Batch 2); live view/HITL (Batch 5);
+  recording → script beyond emitting the action log Batch 5 edits;
+  external-CDP attach unless [`architecture.md`](architecture.md) adopts
+  it with `session:cdp` + attestation tests (Flag F-4); CLI
+  `session watch` (v1.1, never in this batch).
+- **Entry gate:** Batch 0 exit recorded (R2 green — it gates session
+  wiring; R4 visibility green) **and** session-wiring Gate B conditions
+  implemented inside this batch and security-reviewed before wiring.
+  Until that review record exists, `session_create`/`session_act`/
+  `session_close` (MCP) and their REST counterparts remain 503 stubs and
+  `mcp_surface.rs` keeps asserting exactly that.
+- **Deliverables:** `crates/nyx-render` (runtime extension behind the
+  trait; no CDP types above it), `crates/nyx-iface` (session/script/action
+  types), `crates/nyx-auth` (grant enforcement), `crates/nyx-store`
+  (session persistence/attribution if the design requires), wiring in
+  `crates/nyx-server`, `crates/nyx-mcp` (stub replacement),
+  `crates/nyx-cli` (`session` subcommands); `just gen` regenerates
+  `docs/api/openapi.json` + `docs/api/mcp-tools.json`.
+- **Acceptance (CI-verifiable):** `rust.yml` green incl. session contract
+  suite launching the pinned Chromium in CI (navigate/click/fill/wait/
+  extract/screenshot legs, element-dump shape assertions, TTL expiry,
+  per-principal cap denial, `evaluate` grant-denied + audited,
+  content-injected-`evaluate` denied + audited, R9 attribution recall
+  test); `mcp_surface.rs` stub assertions updated in the same change and
+  only for ops actually wired; `just gen` clean. Platform cells claimed
+  only per cell where CI built + launched a browser + passed the suite.
+- **Security/QA gate:** session-wiring Gate B review record (the three
+  R3 conditions, each with its test) is a merge blocker for the wiring
+  commits, not a follow-up. QA: adversarial cases — page content
+  attempting to authorise `evaluate`/tools/credentials, grant replay
+  across navigations, TTL race on close.
+- **Docs to update:** `api-spec.md` session ops status (stub → real, per
+  op, with gate evidence linked); user-facing session docs stating the
+  R1 containment non-claim verbatim if R1 failed; capability matrix
+  (what sessions claim, per probed capability).
+
+### Batch 2 — Profiles & vault (passphrase-sealed v0, persistence, isolation)
+
+- **Goal:** persistent browser profiles (cookie + localStorage) and the
+  v1-minimal passphrase-sealed credentials vault, with credentialed
+  isolation and crash-replay — claiming only what Spike S3 probes prove.
+- **In scope:** vault v0 (FR-26 minimal: passphrase-sealed local store,
+  origin-bound one-time autofill action; KDF parameters recorded in the
+  dependency record); profile persistence for cookies + localStorage
+  across sessions, profile-scoped to principals, encrypted at rest;
+  credentialed profiles never sharing a browser process and never mounted
+  over external endpoints without operator trust attestation;
+  crash-replay of profile/session state (kill-and-restore contract);
+  `profile:mount` / `credential:use` grant enforcement + audit.
+- **Out of scope:** OS keychain integration (FR-26 full, v2);
+  1Password/HashiCorp integrations (explicitly not core, per FR-26);
+  IndexedDB restore as a *claim* (experimental only, only as probed);
+  webhook-secret migration (R10: only via explicit separate scope +
+  review — this batch must not absorb it); Spike S3 mechanism invention
+  beyond what the pinned-Chromium probes in this batch demonstrate.
+- **Entry gate:** Batch 1 session core green (profiles mount into real
+  sessions); **dependency-choice gate:** the sealing/KDF dependency
+  candidate verified against crates.io (licence, MSRV ≤ 1.94, maintenance)
+  with a date-stamped record committed *before* adoption — no record, no
+  dependency.
+- **Deliverables:** vault + profile modules per
+  [`architecture.md`](architecture.md) (candidate homes: `crates/nyx-auth`
+  for the vault, `crates/nyx-render` + `crates/nyx-store` for profile
+  persistence); dependency verification record under `docs/phase3/`;
+  CLI/`nyx.toml` profile configuration surface.
+- **Acceptance (CI-verifiable):** `rust.yml` green incl. restart-restore
+  contract (cookie + localStorage survive session close/reopen on a
+  fixture origin; wrong-passphrase denial; cross-principal isolation
+  denial; credentialed-profile process-isolation assertion; crash-replay:
+  kill mid-session, restore, state matches the pre-kill checkpoint);
+  audit rows asserted for mount/autofill. Any capability beyond
+  cookie+localStorage is claimed only with its own probe-backed test.
+- **Security/QA gate:** sealing review record (threat model, KDF params,
+  passphrase handling — never logged, never via MCP form/elicitation,
+  autofill is origin-bound and one-time) before `credential:use` powers
+  open to non-owner principals. QA: profile-confusion attacks (principal
+  A mounting principal B's profile) as named tests.
+- **Docs to update:** profiles/vault user docs with claim boundaries
+  copied from probe verdicts (S3 boundary stated verbatim); `nyx.toml`
+  reference; security docs (at-rest model). R10 touch-log entry if any
+  Batch 2 file touches webhook-secret code — expected: none.
+
+### Batch 3 — Ladder completion (semantic, heuristic learning, recipes, 60-target F1)
+
+- **Goal:** complete the deterministic extraction ladder (semantic mapping,
+  heuristic template learning as a separate meta-op, internal
+  `plugin:<id>` slot) and prove it on the frozen 60-target suite: F1 ≥ 0.95,
+  zero invented fields.
+- **In scope:** semantic/readability mapping strategy; heuristic template
+  learning as a **separate meta-operation** (frozen snapshot set → versioned
+  recipe; never inline in a scored extraction run); recipe
+  export/import (subject to Flag F-1); `plugin:<id>` dispatch through the
+  internal `nyx-plugin-api` trait only — `nyx-plugin-runtime` stays an
+  excluded stub, no WASM host, no external code execution; 60-target corpus
+  expansion (R6 composition rules); provenance (FR-16) completed across
+  the new strategies; determinism replay including `recipe_hash`.
+- **Out of scope:** LLM strategy (Batch 4); WASM runtime / plugin index
+  operation (Phase 5); recipe *sharing* marketplace semantics in FR-20's
+  v2 sense beyond the F-1 disposition; teach-by-example Studio UX (P4 —
+  usability-gated, not an exit criterion; only if F-1/architecture adopt
+  the meta-op surface, with its ≥90% held-out gate stated before any run).
+- **Entry gate:** corpus frozen before scoring — manifest + rights ledger
+  (`bench/corpora/manifest.json`, `rights-ledger.json`) committed and
+  hashed in the Batch 3 status entry **before** the first scored run;
+  Flag F-1 disposition recorded (spec amendment or arbitration) before
+  recipe export/import implementation; Batch 1 green (extract action runs
+  on sessions, but ladder scoring itself is snapshot-based and hermetic).
+- **Deliverables:** `crates/nyx-extract` (semantic + heuristic strategies,
+  learning meta-op, plugin-slot dispatch, recipe types), `crates/nyx-plugin-api`
+  (trait finalisation for v1 slot), recipe CLI surface (`crates/nyx-cli`)
+  if F-1 adopts it, `bench/corpora/` expansion (60 targets: products,
+  articles, events, recipes, listings per `testing-and-benchmarks.md`),
+  `bench/harness/` scorer assertions (invented-field count must be 0;
+  train/held-out disjointness enforced by the harness, not by honour).
+- **Acceptance (CI-verifiable):** `bench-exit.yml` scored run recorded:
+  deterministic-suite F1 ≥ 0.95 and invented fields = 0 over the frozen
+  60 targets; held-out scores reported separately for learned recipes
+  (train-split recipes never scored on their own train pages);
+  `rust.yml` green incl. determinism replay tests (same snapshot +
+  options + pipeline version + recipe hash → byte-identical output) and
+  recipe import default-deny tests (imported recipe carries no grants,
+  scopes, or code — data only).
+- **Security/QA gate:** recipe import is untrusted input: parser fuzz/
+  bounds tests + an explicit "import never authorises" review note;
+  plugin slot has no host capabilities in v1 (trait surface reviewed —
+  any capability-shaped method is a finding). QA: invented-field
+  adversarial fixtures (pages tempting hallucinated fields) in the suite.
+- **Docs to update:** extraction-spec strategy status; bench README +
+  results artefact; recipe format documentation iff F-1 adopts
+  export/import (versioned format, hash semantics).
+
+### Batch 4 — LLM strategy + `answer` (BYO endpoint, budgets, citations)
+
+- **Goal:** the opt-in LLM rung of the ladder and the `answer` op go real
+  behind `llm_usage` budgets with cited, provenance-carrying responses —
+  while `search` stays an advertised 503.
+- **In scope:** LLM extraction strategy over BYO endpoints (OpenAI-compatible
+  wire format, which includes Ollama; Anthropic Messages adapter only if
+  [`architecture.md`](architecture.md) adopts it with the same contract
+  tests); `llm:egress` grant enforcement (no egress without it, ever);
+  `llm_usage` budget kinds (`llm_calls_per_day` + token accounting with
+  provider-reported usage authoritative per FR-17 — estimates are planning
+  only, the R2 lesson applied); `answer` (FR-19) on REST + MCP replacing
+  the `configuration_required` stub with cited answers (every cited claim
+  carries source provenance: snapshot, span/selector, strategy);
+  token-efficiency metadata (FR-17) on LLM outputs.
+- **Out of scope:** `search` provider adapters (FR-45 full is v2 — the op
+  remains advertised `configuration_required`, and a test asserts it);
+  embeddings/semantic chunking beyond the Flag F-5 disposition; any
+  default-on LLM behaviour (off unless configured, per FR-19); LLM
+  strategies inside determinism claims (excluded by definition).
+- **Entry gate:** Batch 3 ladder green (answer cites deterministic
+  extraction provenance; LLM is the last rung, not the first); endpoint
+  configuration model reviewed (`llm:egress` scope, key handling — keys
+  from config/env only, never logged, never via MCP forms).
+- **Deliverables:** `crates/nyx-extract` (LLM strategy),
+  `crates/nyx-auth` (`llm_usage` budget enforcement), `answer` wiring in
+  `crates/nyx-mcp` (stub at `lib.rs:2101` replaced) and `crates/nyx-server`,
+  `nyx.toml` LLM configuration section, hermetic stub-endpoint fixtures
+  for tests (a local OpenAI-compatible test double — CI never calls a
+  public endpoint by default).
+- **Acceptance (CI-verifiable):** `rust.yml` green incl. hermetic contract
+  tests against the stub endpoint: strategy provenance on every item;
+  budget-exhaustion denial (submit-time and mid-run) with audit rows;
+  `answer` citation-shape assertions (no citation → no claim shipped);
+  injection test (page content instructing exfiltration/tool use inside
+  the prompt is treated as data — `source_trust: untrusted_web_content` —
+  and the response carries no tool authorisation); `search` still returns
+  `configuration_required` (advertised, asserted). A live-endpoint smoke
+  (real Ollama or equivalent) is a dispatch/manual evidence item recorded
+  separately, never a default CI leg.
+- **Security/QA gate:** `llm:egress` review record (what leaves the
+  machine: page content to a BYO endpoint is the operator's explicit
+  config act — docs must say so plainly); secret-handling review (keys
+  absent from logs/audit/errors — asserted by test). QA: runaway-cost
+  scenario (looping chunk prompts stopped by budget, clean failure).
+- **Docs to update:** LLM configuration + `answer` docs (BYO endpoint
+  incl. Ollama setup, budget kinds, citation semantics); op-status matrix
+  (`answer` real, `search` still 503 — wording checked against the spec
+  ledger, §8); `nyx.toml` reference.
+
+### Batch 5 — Live view + HITL (ticketed WebSocket, Studio, elicitation reuse)
+
+- **Goal:** Studio live view over ticketed WebSocket with human-takeover
+  HITL confirmations, claiming only the screencast capability the Batch 0
+  probe proved.
+- **In scope:** `WS /v1/sessions/{id}/view` endpoint with short-lived
+  single-session tickets (minting itself grant-checked + audited);
+  screencast capture behind the `BrowserRuntime` capability surface,
+  bounded by R12 probe verdicts (frame format, ack flow, adaptive quality
+  only if probed); Studio live-view screen (FR-25/FR-40 slice) with
+  single-input-owner human takeover (click/type into the live page);
+  HITL confirmations reusing the Phase 2 elicitation gate (FR-48
+  machinery — no second confirmation system); recording → editable script
+  surface (the Batch 1 action log rendered editable, per FR-25).
+- **Out of scope:** CLI `session watch` — **explicitly v1.1; do not
+  build it** (if a placeholder exists it stays honestly unavailable);
+  screencast over BiDi assumed without probe evidence; multi-viewer/
+  multi-input collaboration (single input owner is the v1 model);
+  live-view exposure of credentialed profile contents beyond the probed
+  frame policy recorded at entry.
+- **Entry gate:** R12 probe record (Batch 0) — Batch 5 claims are written
+  against its verdicts verbatim before implementation starts; Batch 1
+  sessions green; elicitation gate (Phase 2) green in regression.
+- **Deliverables:** `crates/nyx-server` (WS endpoint + ticket auth),
+  `crates/nyx-render` (screencast capability), `ui/` live-view screen,
+  HITL wiring reuse in `crates/nyx-mcp`/`crates/nyx-server` (no new gate).
+- **Acceptance (CI-verifiable):** `ui.yml` green incl. e2e live-view flow
+  against a fixture session (frames render, takeover input reaches the
+  page, single-owner arbitration holds); `rust.yml` green incl. ticket
+  expiry/replay denial tests, ticket scope (one session only) tests,
+  HITL confirm-through-elicitation test reusing the Phase 2 gate suite;
+  capability assertions match the R12 record exactly (unprobed = unclaimed,
+  flags false).
+- **Security/QA gate:** ticket review record (entropy, TTL, binding to
+  session + principal, revocation on session close) before the endpoint
+  is reachable from non-owner surfaces. QA: degraded-link behaviour
+  (adaptive quality or honest stall — whichever the probe proved, tested
+  as such); takeover race (agent action vs human input) arbitration test.
+- **Docs to update:** live-view docs stating the probed claim boundary
+  (what screencast does/does not guarantee on the pinned build); Studio
+  docs; HITL flow docs referencing the elicitation gate, not a new one.
+
+### Batch 6 — Soak, demo & exit evidence (no declaration — chief arbitrates)
+
+- **Goal:** produce the exit evidence for roadmap criteria 1–4 (24h soak,
+  golden determinism, 30-second demo, plus the Batch 3 F1 run restated) and
+  the arbitration checklist. This batch **does not declare Phase 3 exit**.
+- **In scope:** 24h session soak (context recycling under load, leak
+  budgets held, crash-replay verified at soak scale; leak-budget numbers
+  stated **before** the run, derived from the Phase 1 soak precedent —
+  pre-registration, same discipline as the spikes); golden determinism
+  replay for render-path artefacts **given identical snapshot bytes**
+  across the pinned Chromium version set recorded at batch entry;
+  reproducible 30-second demo script (locally built wheel/SDK install per
+  R11 → Claude Code + Nyx stdio MCP → cited answer about a docs site),
+  recorded and re-runnable on a clean machine (hermetic CI leg via the
+  `sdks.yml` live-contract pattern; the Claude Code leg is a recorded
+  real-client run, reported as such, never dressed as CI); completion of
+  the exit-evidence table below with run IDs; carried-residual restatement
+  (R1 if failed, R5, R8, R9 boundaries, R10, R11 publish gate).
+- **Out of scope:** declaring exit (chief arbitrates on this evidence,
+  Phase 1–2 precedent); fixing soak/determinism findings by silently
+  narrowing criteria — a failed criterion is recorded unmet or
+  met-with-residual with the numbers, and arbitration decides; publishing
+  anything (R11 gate); WSL2 re-verification unless the demo script touches
+  WSL2 claims (R8 trigger).
+- **Entry gate:** Batches 0–5 exit evidence recorded; R11 status written
+  down (cleared or still gated — either way the demo scripts the local
+  leg); soak budget numbers and Chromium version set pre-registered in
+  the Batch 6 entry before any soak/determinism run starts.
+- **Deliverables:** soak artefact + run record, golden determinism diff
+  report, `docs/phase3/demo/` script + transcripts (clean-machine
+  reproduction steps), completed exit-evidence table in this file,
+  arbitration checklist (criterion → evidence → residual wording for the
+  chief's declaration, mirroring the Phase 2 declaration's form).
+- **Acceptance (CI-verifiable):** named workflow runs recorded with IDs:
+  soak dispatch (24h — long-running dispatch job, artefact linked),
+  `bench-exit.yml` F1 restated from Batch 3 (no re-score favouring),
+  `rust.yml` + `sdks.yml` green for the demo's build/install leg,
+  determinism replay diff-empty across the pinned set given identical
+  snapshot bytes. Evidence format as everywhere: workflow + run ID + job
+  + SHA in the Batch 6 status entry.
+- **Security/QA gate:** final security delta review + QA closeout records
+  under `docs/phase3/reviews/` (Phase 2 precedent: both sign-offs precede
+  arbitration; the accepted-residual list there is part of the exit record
+  by reference). No sign-off, no arbitration pack.
+- **Docs to update:** this file (Batch 6 status + evidence table);
+  `CHANGELOG` entry and migration notes if any schema changed
+  (`testing-and-benchmarks.md` §6 gate 5); publication-status statement
+  (local-wheel demo green; published install gated on R11 — never worded
+  as shipped).
+
+## Phase 3 exit-evidence table (skeleton — evidence columns empty until Batch 6)
+
+| # | Roadmap criterion (verbatim core) | Evidence required | CI run(s) / artefact | Verdict |
+|---|---|---|---|---|
+| 1 | Deterministic extraction F1 ≥ 0.95 on the 60-target suite with zero invented fields | `bench-exit.yml` scored run over the frozen 60-target corpus (manifest hashed before scoring, R6); F1 + invented-field count + held-out split reported |  |  |
+| 2 | Session soak: 24h with context recycling, leak budgets held, crash-replay verified | 24h soak dispatch artefact against pre-registered leak budgets; recycling + crash-replay checks inside the soak; RSS/slope numbers stated |  |  |
+| 3 | Golden determinism holds for render-path artefacts given identical snapshot bytes, across pinned Chromium versions | Replay diff report over the pinned version set recorded at Batch 6 entry; identical-input hashes, empty diffs |  |  |
+| 4 | 30-second demo ships: `pip install nyx` → Claude Code + Nyx stdio MCP → cited answer about a docs site; recorded, reproducible on a clean machine | Demo script + transcript; clean-machine reproduction; local-wheel install leg per R11 (publish leg recorded gated, not shipped) |  |  |
+
+Carried residuals to be restated verbatim in the arbitration pack
+(not criteria): R1 (if failed) with its non-claim text; R5 (owner U11,
+pre-launch blocker); R8 claim boundary; R9 corpus boundaries; R10
+accepted tradeoffs untouched; R11 publication gate; R4 rotation race if
+not fixed in Batch 0.
+
+## Not Phase 3
+
+| Item | Home | Why |
+|---|---|---|
+| Cluster mode, PDF parsing (FR-8), CDP-attach compatibility (FR-9 full), orgs/multi-tenancy (FR-35), session fleets (FR-27), search provider adapters (FR-45 full), OS-keychain vault (FR-26 full) | v2 / Phases 4–5 (`product-spec.md` §8) | Unchanged by Phase 3; `search` stays advertised 503 |
+| WASM plugin runtime (FR-43b), operated signed plugin index, `nyx-erebus` stealth sidecar + CAPTCHA adapters (FR-44) | Phase 5 | v1 ships the internal `nyx-plugin-api` slot only (FR-43a); erebus is a separate counsel-gated sidecar, never in the default binary |
+| CLI `session watch` | v1.1 | Roadmap Phase 3 explicitly moves it out; Batch 5 must not build it |
+| Recipe sharing marketplace semantics beyond the F-1 disposition (FR-20 v2 sense) | v2 | §8 ledger; see Flag F-1 |
+| Offline replay (P3), drift doctor (P9), embeddings-on-device (P10), archive-aware crawling (P6), visual monitors | v1.1 / later / v2 plugins | Strategy dispositions; none gates Phase 3 exit |
+
+## Consolidated risks & mitigations
+
+| # | Risk | Mitigation (where owned) |
+|---|---|---|
+| R-1 | R1 spike environment cannot prove the negative (netns-capable runner unavailable) | Batch 0 criteria include an explicit "environment incapable" verdict distinct from pass/fail; incapable ⇒ residual stands and the non-claim ships |
+| R-2 | Screencast probe proves less than Batch 5 needs | Batch 5 scope is written against probe verdicts (entry gate); unprobed legs stay unclaimed, flags false |
+| R-3 | Chromium pin drift breaks session/screencast assumptions | Exact pin `=0.9.1` + pinned browser builds; capability claims are per-pin probe records, re-probed on any bump |
+| R-4 | Corpus expansion fitted to strategies (score inflation) | Freeze-before-scoring + manifest hash + disjoint held-out (R6); harness enforces, not honour |
+| R-5 | LLM endpoint variance (BYO) makes `answer` untestable in CI | Hermetic stub-endpoint contract tests are the gate; live smoke is recorded manual evidence, never a default leg |
+| R-6 | 24h soak cost/flake consumes the quarter | Pre-registered budgets + dispatch-only long job; findings recorded met-with-residual rather than re-run until green |
+| R-7 | Scope colonisation by v2 items (search adapters, WASM, fleets, `session watch`) | §Not Phase 3 is normative for arbitration; `search` 503 assertion and no-`watch` rule are tested, not aspirational |
+| R-8 | Gate-B review becomes a rubber stamp under schedule pressure | Review record + named adversarial tests are merge blockers for wiring commits (Batch 1), following the Phase 2 no-power-before-review rule |
+
+## Flags recorded at plan time (arbitration/specification actions, not silently resolved)
+
+- **F-1 — FR-20 recipe export/import vs the §8 ledger (substantive).**
+  The roadmap names recipe export/import in Phase 3; `product-spec.md` §8
+  places FR-20 (recipe sharing) in v2, and §8 outranks the roadmap under
+  the AGENTS.md authority order. This plan records it in Batch 3 exactly
+  as briefed by the chief, but implementation is gated: a spec amendment
+  adopting the Phase 3 slice into §8 (or chief arbitration recorded here)
+  must land before Batch 3 builds export/import — the roadmap alone is
+  not sufficient authority.
+- **F-2 — MSRV text.** `product-spec.md` NFR-10 says MSRV ≥ 1.88;
+  `Cargo.toml` pins `rust-version = "1.94"` (executable source wins,
+  authority rule 1). This plan uses 1.94 throughout. Recommend a spec
+  text correction at the next planning-suite touch; not a Phase 3 blocker.
+- **F-3 — FR-22 inventory vs the briefed core seven.** The chief's sketch
+  enumerates navigate/click/fill/wait/extract/screenshot/evaluate; FR-22
+  additionally lists select, hover, scroll, press_key, assert. Batch 1
+  treats the seven as the contract-tested core and records its disposition
+  for the remaining five at entry (implemented + tested, or explicitly
+  deferred with rationale) — silent omission is not an option.
+- **F-4 — FR-21 external-CDP attach.** FR-21's attach-to-external-CDP
+  clause (`session:cdp` scope, attested wss, credentialed-profile
+  restrictions) is neither in nor out in the chief's sketch. Disposition is
+  owned by [`architecture.md`](architecture.md); Batch 1 builds it only if
+  adopted there with tests, else it is recorded deferred at Batch 1 entry.
+- **F-5 — FR-18 chunking completion.** Chunking stages are v1 (FR-18) and
+  Phase 2 deferred completion to Phase 3, but the chief's batch sketch
+  assigns them nowhere explicitly. Batch 4 entry records the disposition
+  (in-scope as consumed by LLM/`answer` budgeting, or a named deferral
+  with rationale for the arbitration pack).
+- **F-6 — "Gate B" naming.** Phase 1's render Gate B landed for the CLI
+  render path; R3's conditions are the *session-wiring* Gate B for the
+  stronger interactive power. This plan always qualifies the name to
+  prevent the landed gate being cited as evidence for the unlanded one.
+- **F-7 — Demo install name.** Roadmap criterion 4 words the leg
+  "`pip install nyx`", but the decided publication name is `nyx-py`
+  (import `nyx`; bare `nyx` is taken). Batch 6 scripts the local-wheel
+  leg under R11 and words the published leg by the decided name if R11
+  clears; the roadmap wording is not quoted as a shipped claim.
+
+## Open owner blockers (tracked, not code)
+
+- **R5 / U11 real-user run** — owner-arranged (D4 lineage); pre-launch
+  blocker. Batches 0–5 proceed; launch wording ("public launch when
+  criteria hold") must carry this row until the dated run record exists.
+- **R11 / trademark clearance** — owner-side legal gate on all
+  publication names; Batch 6 demo is scripted around it (local wheel),
+  and the publish leg stays explicitly gated in every artefact.
+
+## Run log (append-only — mirror of PHASE2.md practice)
+
+Each batch appends a dated status entry here: deliverables landed, named
+tests, workflow + run ID + job + SHA evidence, security/QA review links,
+residuals touched (R10 log), and deviations from this plan with rationale.
+Verdicts once recorded are annotated, never rewritten. The Phase 3 exit
+declaration is appended only after chief arbitration on the Batch 6
+evidence table — this plan's author does not pre-write it.
+
+### Batch 0 status
+
+_Not started — plan authored 16 December 2026._
+
+### Batch 1 status
+
+_Not started._
+
+### Batch 2 status
+
+_Not started._
+
+### Batch 3 status
+
+_Not started._
+
+### Batch 4 status
+
+_Not started._
+
+### Batch 5 status
+
+_Not started._
+
+### Batch 6 status
+
+_Not started._
+
+### Phase 3 exit declaration
+
+_Not declared. Arbitration follows Batch 6 evidence assembly._
+
+
+## Appendix — Chief arbitration (16 December 2026)
+
+Rulings recorded at Phase 3 opening (16 December 2026). These rulings
+bind Batch 0 onwards; where they refined a Flag below, the ruling text
+here governs and the Flag entry is annotated, not rewritten.
+
+- **F-1 — Recipe export/import (FR-20): gated on §8 amendment before
+  Batch 3 entry.** Recipe *export/import as a public sharing surface*
+  must not be built until a `product-spec.md` §8 amendment (in v1) or a
+  further chief arbitration adopting the Phase 3 slice lands. Internal
+  serialised recipes (store rows / pinned recipe artefacts consumed by
+  the deterministic ladder inside one installation) are **in-scope
+  regardless** and need no amendment. Absent an amendment, the public
+  import surface defaults to v2. Batch 3 entry therefore checks for the
+  amendment first; the absence is recorded, not worked around.
+- **F-3 — FR-22 action inventory: written disposition at Batch 1 entry
+  for all 11 actions.** Batch 1 entry must carry a written disposition
+  for every FR-22 action (navigate, click, fill, select, hover,
+  scroll, wait_for, press_key, extract, screenshot, evaluate):
+  implemented-and-contract-tested, or explicitly deferred with
+  rationale. The core seven (navigate, click, fill, wait_for,
+  extract, screenshot, evaluate) are contract-tested as the minimum
+  Batch 1 gate; silent omission of any of the other four
+  (select, hover, scroll, press_key, assert) is not permitted.
+- **F-4 — FR-21 external-CDP attach: ruled IN for v1 as designed in
+  [`architecture.md`](architecture.md).** The `session:cdp` scope,
+  owner allow-list, authenticated `wss://` endpoint requirement,
+  audited attach, and credentialed-profile restrictions of
+  `architecture.md` §1.7/§2.1 are the v1 design. Attach becomes
+  reachable only behind the session-wiring Gate B (F-6 below) with
+  its grant/audit tests; the ruling decides scope, it does not pre-pass
+  the gate.
+- **F-5 — FR-18 chunking: defaults to Batch 4 entry.** Chunking
+  completion is assigned to Batch 4 entry by default. It may fold into
+  Batch 3 only if Batch 3 evidence (ladder/answer retrieval needs at
+  that point) shows a trivial fold-in, and that evidence is recorded
+  in the Batch 3 status entry; otherwise the Batch 4 entry disposition
+  governs.
+- **F-6 — Qualified Gate B naming, applied consistently.** The Phase 1
+  gate is cited as **“render Gate B (landed, Phase 1)”** and the
+  Phase 3 session condition as **“session-wiring Gate B (Batch 1
+  entry)”**. Bare “Gate B” in new Phase 3 text is a defect: the landed
+  render gate must never be cited as evidence for the unlanded
+  session-wiring gate, and vice versa. Existing plan text that
+  pre-dates this ruling is annotated at its Batch 1 entry check.
+- **R7 measurement note — 93% figure superseded.** The “~93% of phased
+  worker-ms” store-share figure in R7 is the superseded attempt-1
+  baseline. The governing post-R3 baseline is **~38% at 154.93 pps
+  median-of-3** per `docs/phase1/PHASE1.md`. Batch 0 re-measures at
+  current HEAD; the fresh measurement governs — neither figure is
+  quoted as current after the Batch 0 run is recorded.
