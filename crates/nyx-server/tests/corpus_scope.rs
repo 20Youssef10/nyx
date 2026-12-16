@@ -58,7 +58,7 @@ fn serve_site_with(alpha_body: &str) -> String {
                 let body = match clean.as_str() {
                     "/robots.txt" => "User-agent: *\nAllow: /\n".to_string(),
                     "/" => page("Home", "welcome words", &["/a", "/b"]),
-                    "/a" => page("Alpha", alpha_body, &[]),
+                    "/a" => page("Alpha", &alpha_body, &[]),
                     "/b" => page("Beta", "mundane quarterly ledgers", &[]),
                     _ => "not found".to_string(),
                 };
