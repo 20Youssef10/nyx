@@ -2902,6 +2902,52 @@ impl SqliteStore {
         .await
     }
 
+    /// Atomic conditional reservation: record the hold only if it
+    /// fits every capped dimension (fresh-row guard via
+    /// INSERT...SELECT...WHERE, conflict guard via DO UPDATE...WHERE).
+    /// Returns true iff the hold was recorded. Releasing a hold is a
+    /// negative `increment_usage`.
+    pub async fn try_reserve_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        pages: i64,
+        requests: i64,
+        max_pages: Option<i64>,
+        max_requests: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (principal_id, day) = (principal_id.to_string(), day.to_string());
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let principal_id = principal_id.clone();
+            let day = day.clone();
+            async move {
+                let res = sqlx::query(
+                    "INSERT INTO usage_daily(principal_id, day, pages, requests) \
+                     SELECT ?1, ?2, ?3, ?4 \
+                     WHERE (?5 IS NULL OR ?3 <= ?5) AND (?6 IS NULL OR ?4 <= ?6) \
+                     ON CONFLICT(principal_id, day) DO UPDATE SET \
+                       pages = pages + excluded.pages, \
+                       requests = requests + excluded.requests \
+                     WHERE (?5 IS NULL OR usage_daily.pages + excluded.pages <= ?5) \
+                       AND (?6 IS NULL OR usage_daily.requests + excluded.requests <= ?6)",
+                )
+                .bind(&principal_id)
+                .bind(&day)
+                .bind(pages)
+                .bind(requests)
+                .bind(max_pages)
+                .bind(max_requests)
+                .execute(&pool)
+                .await?;
+                Ok::<bool, sqlx::Error>(res.rows_affected() > 0)
+            }
+        })
+        .await
+    }
+
     /// Usage counters for (principal, day); zeros when absent.
     pub async fn get_usage(
         &self,
@@ -4355,6 +4401,19 @@ pub trait AuthStore: Send + Sync {
     ) -> Result<(), StoreError>;
     /// Usage counters for (principal, day).
     async fn get_usage(&self, principal_id: &str, day: &str) -> Result<UsageRecord, StoreError>;
+    /// Atomically hold usage against today's caps (None cap =
+    /// unlimited): records `pages`/`requests` only when the new
+    /// totals fit every capped dimension. True iff held; false =
+    /// over budget, nothing recorded.
+    async fn try_reserve_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        pages: i64,
+        requests: i64,
+        max_pages: Option<i64>,
+        max_requests: Option<i64>,
+    ) -> Result<bool, StoreError>;
 }
 
 #[async_trait::async_trait]
@@ -4852,6 +4911,26 @@ impl AuthStore for SqliteStore {
     }
     async fn get_usage(&self, principal_id: &str, day: &str) -> Result<UsageRecord, StoreError> {
         SqliteStore::get_usage(self, principal_id, day).await
+    }
+    async fn try_reserve_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        pages: i64,
+        requests: i64,
+        max_pages: Option<i64>,
+        max_requests: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        SqliteStore::try_reserve_usage(
+            self,
+            principal_id,
+            day,
+            pages,
+            requests,
+            max_pages,
+            max_requests,
+        )
+        .await
     }
 }
 
@@ -5745,6 +5824,42 @@ impl AuthStore for AnyStore {
         match self {
             AnyStore::Sqlite(s) => AuthStore::get_usage(s, principal_id, day).await,
             AnyStore::Postgres(p) => AuthStore::get_usage(p, principal_id, day).await,
+        }
+    }
+    async fn try_reserve_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        pages: i64,
+        requests: i64,
+        max_pages: Option<i64>,
+        max_requests: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                AuthStore::try_reserve_usage(
+                    s,
+                    principal_id,
+                    day,
+                    pages,
+                    requests,
+                    max_pages,
+                    max_requests,
+                )
+                .await
+            }
+            AnyStore::Postgres(p) => {
+                AuthStore::try_reserve_usage(
+                    p,
+                    principal_id,
+                    day,
+                    pages,
+                    requests,
+                    max_pages,
+                    max_requests,
+                )
+                .await
+            }
         }
     }
 }

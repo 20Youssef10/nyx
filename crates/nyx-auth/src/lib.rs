@@ -464,6 +464,56 @@ impl<S: AuthStore + ?Sized> PrincipalService<S> {
         Ok(status)
     }
 
+    /// Atomically reserve estimated usage against today's caps and
+    /// return the pre-hold status. Owner-kind and uncapped
+    /// principals always pass without recording (their completion
+    /// path records actuals directly, as before); capped principals
+    /// get a held reservation that completion reconciles
+    /// (actual - estimated) and failure/cancel releases. Err is
+    /// `BudgetExceeded` naming the binding dimension.
+    pub async fn try_reserve_budget(
+        &self,
+        principal: &Principal,
+        pages: i64,
+        requests: i64,
+        now: i64,
+    ) -> Result<BudgetStatus, AuthError> {
+        let day = day_string(now);
+        let usage = self.store.get_usage(&principal.id, &day).await?;
+        let status = budget_status(principal, &usage);
+        if !budget_is_capped(principal) {
+            return Ok(status);
+        }
+        let held = self
+            .store
+            .try_reserve_usage(
+                &principal.id,
+                &day,
+                pages,
+                requests,
+                principal.budget.max_pages_per_day.map(|v| v as i64),
+                principal.budget.max_requests_per_day.map(|v| v as i64),
+            )
+            .await?;
+        if held {
+            return Ok(status);
+        }
+        if let Some(limit) = principal.budget.max_pages_per_day {
+            if usage.pages.saturating_add(pages) > limit as i64 {
+                return Err(AuthError::BudgetExceeded {
+                    budget: "pages",
+                    limit,
+                    used: usage.pages,
+                });
+            }
+        }
+        Err(AuthError::BudgetExceeded {
+            budget: "requests",
+            limit: principal.budget.max_requests_per_day.unwrap_or(0),
+            used: usage.requests,
+        })
+    }
+
     /// Record completed usage for (principal, today-of-`now`).
     pub async fn record_usage(
         &self,
@@ -494,6 +544,15 @@ impl<S: AuthStore + ?Sized> PrincipalService<S> {
             .append_audit(principal_id, action, target, decision, detail_json, now)
             .await?)
     }
+}
+
+/// True when the principal carries at least one finite daily cap
+/// (owner-kind is never capped). Job paths use this to decide
+/// whether submit-time reservation + completion reconcile apply.
+pub fn budget_is_capped(principal: &Principal) -> bool {
+    principal.kind != PrincipalKind::Owner
+        && (principal.budget.max_pages_per_day.is_some()
+            || principal.budget.max_requests_per_day.is_some())
 }
 
 fn budget_status(principal: &Principal, usage: &nyx_store::UsageRecord) -> BudgetStatus {

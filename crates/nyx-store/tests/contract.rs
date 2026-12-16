@@ -640,3 +640,42 @@ async fn seq_counters_monotonic() {
     drain_own_job(&h, &job_id).await;
     drain_own_job(&h, &job2).await;
 }
+
+#[tokio::test]
+async fn usage_reservation_caps() {
+    let h = harness("reserve").await;
+    let pid = uid("principal-reserve");
+    let day = "2999-01-01";
+    // Hold 3 of 5 pages + 1 of 2 requests.
+    assert!(h
+        .store
+        .try_reserve_usage(&pid, day, 3, 1, Some(5), Some(2))
+        .await
+        .unwrap());
+    // Second hold exceeding the page cap is rejected atomically and
+    // records nothing.
+    assert!(!h
+        .store
+        .try_reserve_usage(&pid, day, 3, 0, Some(5), Some(2))
+        .await
+        .unwrap());
+    let u = h.store.get_usage(&pid, day).await.unwrap();
+    assert_eq!(
+        (u.pages, u.requests),
+        (3, 1),
+        "rejected hold must not record"
+    );
+    // Release via negative increment, then the full cap holds.
+    h.store.increment_usage(&pid, day, -3, -1).await.unwrap();
+    assert!(h
+        .store
+        .try_reserve_usage(&pid, day, 5, 2, Some(5), Some(2))
+        .await
+        .unwrap());
+    // Uncapped dimension always holds.
+    assert!(h
+        .store
+        .try_reserve_usage(&pid, day, 100, 0, None, Some(2))
+        .await
+        .unwrap());
+}

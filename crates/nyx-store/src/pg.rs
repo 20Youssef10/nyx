@@ -2500,6 +2500,36 @@ impl crate::AuthStore for PgStore {
         Ok(())
     }
 
+    async fn try_reserve_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        pages: i64,
+        requests: i64,
+        max_pages: Option<i64>,
+        max_requests: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let res = sqlx::query(
+            "INSERT INTO usage_daily(principal_id, day, pages, requests) \
+             SELECT $1, $2, $3, $4 \
+             WHERE ($5::BIGINT IS NULL OR $3 <= $5) AND ($6::BIGINT IS NULL OR $4 <= $6) \
+             ON CONFLICT (principal_id, day) DO UPDATE SET \
+               pages = usage_daily.pages + EXCLUDED.pages, \
+               requests = usage_daily.requests + EXCLUDED.requests \
+             WHERE ($5::BIGINT IS NULL OR usage_daily.pages + EXCLUDED.pages <= $5) \
+               AND ($6::BIGINT IS NULL OR usage_daily.requests + EXCLUDED.requests <= $6)",
+        )
+        .bind(principal_id)
+        .bind(day)
+        .bind(pages)
+        .bind(requests)
+        .bind(max_pages)
+        .bind(max_requests)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     async fn get_usage(&self, principal_id: &str, day: &str) -> Result<UsageRecord, StoreError> {
         let row = sqlx::query(
             "SELECT principal_id, day, pages, requests FROM usage_daily \

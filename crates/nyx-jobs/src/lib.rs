@@ -179,6 +179,19 @@ pub fn job_status_from_record(rec: &JobRecord) -> JobStatus {
     }
 }
 
+/// Submit-time usage estimate from a job spec: declared `max_pages`
+/// (or 1) pages and 1 request. One derivation shared by submit
+/// (reservation), completion (reconcile), failure/cancel release,
+/// and schedule tick (reservation).
+fn estimate_from_spec(spec: &Value) -> (i64, i64) {
+    let pages = spec
+        .get("max_pages")
+        .and_then(Value::as_u64)
+        .map(|v| v as i64)
+        .unwrap_or(1);
+    (pages, 1)
+}
+
 /// Job lifecycle + execution + scheduling over any [`StateStore`]
 /// backend (default [`AnyStore`]; tests may instantiate `S = Store`).
 pub struct JobService<S: StateStore + AuthStore + Clone + Send + Sync + 'static = AnyStore> {
@@ -228,9 +241,12 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
     }
 
     /// Submit a job. Checks the `job` base scope and the principal's
-    /// daily budget (estimated pages/requests from the spec), audits the
-    /// submission, and inserts under the idempotency key — a replay
-    /// returns the original job's status untouched.
+    /// daily budget, atomically reserving the estimated
+    /// pages/requests for capped principals (completion reconciles
+    /// actuals against the hold; failure/cancel releases it), audits
+    /// the submission, and inserts under the idempotency key — a
+    /// replay returns the original job's status untouched (and
+    /// releases this submit's hold).
     pub async fn submit(
         &self,
         op: &str,
@@ -241,33 +257,61 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
         now: i64,
     ) -> Result<JobStatus, JobsError> {
         require_scope(principal, scopes::JOB)?;
-        let pages_est: i64 = spec
-            .get("max_pages")
-            .and_then(Value::as_u64)
-            .map(|v| v as i64)
-            .unwrap_or(1);
-        self.auth.check_budget(principal, pages_est, 1, now).await?;
-        if let Some(name) = dataset {
-            self.store
-                .create_dataset(&format!("ds_{name}"), name, now)
+        let (pages_est, requests_est) = estimate_from_spec(&spec);
+        self.auth
+            .check_budget(principal, pages_est, requests_est, now)
+            .await?;
+        // Atomic reservation for capped principals: concurrent
+        // submits contend on the hold instead of all passing the
+        // same pre-check. Released on replay/enqueue-error below;
+        // reconciled by actuals at completion.
+        let reserved = nyx_auth::budget_is_capped(principal);
+        if reserved {
+            self.auth
+                .try_reserve_budget(principal, pages_est, requests_est, now)
                 .await?;
         }
         let job_id = format!("job_{}", random_hex(8));
         let spec_text =
             serde_json::to_string(&spec).map_err(|e| JobsError::InvalidSpec(e.to_string()))?;
-        let id = self
-            .store
-            .enqueue_job_for_principal(
-                &job_id,
-                op,
-                &spec_text,
-                idempotency_key,
-                Some(&principal.id),
-                dataset,
-                now,
-            )
-            .await?;
+        let enqueued = async {
+            if let Some(name) = dataset {
+                self.store
+                    .create_dataset(&format!("ds_{name}"), name, now)
+                    .await?;
+            }
+            self.store
+                .enqueue_job_for_principal(
+                    &job_id,
+                    op,
+                    &spec_text,
+                    idempotency_key,
+                    Some(&principal.id),
+                    dataset,
+                    now,
+                )
+                .await
+        }
+        .await;
+        let id = match enqueued {
+            Ok(id) => id,
+            Err(e) => {
+                if reserved {
+                    let _ = self
+                        .auth
+                        .record_usage(&principal.id, -pages_est, -requests_est, now)
+                        .await;
+                }
+                return Err(e.into());
+            }
+        };
         let replayed = id != job_id;
+        if replayed && reserved {
+            let _ = self
+                .auth
+                .record_usage(&principal.id, -pages_est, -requests_est, now)
+                .await;
+        }
         self.auth
             .audit(
                 &principal.id,
@@ -313,7 +357,23 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
         now: i64,
     ) -> Result<bool, JobsError> {
         require_scope(principal, scopes::JOB)?;
+        let rec_before = self.store.get_job(job_id).await?;
         let canceled = self.store.cancel_job(job_id, now).await?;
+        if canceled {
+            if let Some(rec) = &rec_before {
+                if let Some(pid) = rec.submitted_by.as_deref().filter(|x| !x.is_empty()) {
+                    if self.principal_capped(pid).await {
+                        let spec_val: Value =
+                            serde_json::from_str(&rec.spec).unwrap_or(Value::Null);
+                        let (est_pages, est_requests) = estimate_from_spec(&spec_val);
+                        let _ = self
+                            .auth
+                            .record_usage(pid, -est_pages, -est_requests, now)
+                            .await;
+                    }
+                }
+            }
+        }
         self.auth
             .audit(
                 &principal.id,
@@ -365,11 +425,82 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
         };
         let op = rec.op.clone();
         let spec: Value = serde_json::from_str(&rec.spec).unwrap_or(Value::Null);
+        // Claim-time recheck: the submitting principal must still be
+        // active and within budget. Revoked/over-budget queued jobs
+        // fail here with a recorded authz error and never execute
+        // (no grant derivation, no fetches); holds are released.
+        if let Some(pid) = rec.submitted_by.as_deref().filter(|x| !x.is_empty()) {
+            let (rejection, capped) = self.claim_recheck(pid, now).await;
+            if let Some((error_kind, detail)) = rejection {
+                let _ = self
+                    .auth
+                    .audit(
+                        pid,
+                        "job.claim_reject",
+                        &claim.job_id,
+                        "deny",
+                        &format!(
+                            "{{\"error_kind\":\"{error_kind}\",\"detail\":\"{}\"}}",
+                            escape(&detail)
+                        ),
+                        now,
+                    )
+                    .await;
+                if capped {
+                    let (est_pages, est_requests) = estimate_from_spec(&spec);
+                    let _ = self
+                        .auth
+                        .record_usage(pid, -est_pages, -est_requests, now)
+                        .await;
+                }
+                let _ = self
+                    .store
+                    .record_event(
+                        &claim.job_id,
+                        "failed",
+                        &format!(
+                            "{{\"error_kind\":\"{error_kind}\",\"op\":\"{}\",\"detail\":\"{}\"}}",
+                            escape(&op),
+                            escape(&detail)
+                        ),
+                        now,
+                    )
+                    .await;
+                let _ = self.store.fail_job(&claim, owner, now).await;
+                self.emit(
+                    "job.failed",
+                    serde_json::json!({
+                        "job_id": claim.job_id,
+                        "op": op,
+                        "state": "failed",
+                        "error_kind": error_kind,
+                    }),
+                    now,
+                );
+                return Ok(Some(ExecutedJob {
+                    job_id: claim.job_id.clone(),
+                    op,
+                    outcome: JobOutcome::Failed {
+                        error_kind: error_kind.to_string(),
+                    },
+                }));
+            }
+        }
         let executed = self.execute(&rec, &spec, cfg, owner).await;
         match executed {
             Ok((pages_done, pages_failed, dataset_items)) => {
                 if let Some(pid) = rec.submitted_by.as_deref().filter(|p| !p.is_empty()) {
-                    let _ = self.auth.record_usage(pid, pages_done as i64, 1, now).await;
+                    if self.principal_capped(pid).await {
+                        // Hold was recorded at submit: record only the
+                        // delta so net usage equals actuals.
+                        let (est_pages, est_requests) = estimate_from_spec(&spec);
+                        let _ = self
+                            .auth
+                            .record_usage(pid, pages_done as i64 - est_pages, 1 - est_requests, now)
+                            .await;
+                    } else {
+                        let _ = self.auth.record_usage(pid, pages_done as i64, 1, now).await;
+                    }
                 }
                 let outcome = if self.store.complete_job(&claim, owner, now).await? {
                     self.emit(
@@ -413,6 +544,15 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                     )
                     .await;
                 let _ = self.store.fail_job(&claim, owner, now).await;
+                if let Some(pid) = rec.submitted_by.as_deref().filter(|p| !p.is_empty()) {
+                    if self.principal_capped(pid).await {
+                        let (est_pages, est_requests) = estimate_from_spec(&spec);
+                        let _ = self
+                            .auth
+                            .record_usage(pid, -est_pages, -est_requests, now)
+                            .await;
+                    }
+                }
                 self.emit(
                     "job.failed",
                     serde_json::json!({
@@ -428,6 +568,81 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                     op,
                     outcome: JobOutcome::Failed { error_kind },
                 }))
+            }
+        }
+    }
+
+    /// Whether the named principal currently carries a finite cap
+    /// (missing/errored lookups read as uncapped).
+    async fn principal_capped(&self, pid: &str) -> bool {
+        match self.store.get_principal(pid).await {
+            Ok(Some(record)) => {
+                nyx_auth::budget_is_capped(&nyx_auth::principal_from_record(&record))
+            }
+            _ => false,
+        }
+    }
+
+    /// Claim-time recheck: (None, capped) when the job may execute;
+    /// (Some((error_kind, detail)), capped) when it must fail
+    /// without executing. Fail-closed on store errors.
+    async fn claim_recheck(&self, pid: &str, now: i64) -> (Option<(&'static str, String)>, bool) {
+        match self.store.get_principal(pid).await {
+            Ok(Some(record)) => {
+                let principal = nyx_auth::principal_from_record(&record);
+                let capped = nyx_auth::budget_is_capped(&principal);
+                if principal.revoked {
+                    return (
+                        Some(("authz_revoked", format!("principal {pid} is revoked"))),
+                        capped,
+                    );
+                }
+                if self.auth.check_budget(&principal, 0, 0, now).await.is_err() {
+                    return (
+                        Some((
+                            "budget_exceeded",
+                            format!("principal {pid} is over budget at claim"),
+                        )),
+                        capped,
+                    );
+                }
+                (None, capped)
+            }
+            Ok(None) => (
+                Some(("authz_revoked", format!("principal {pid} not found"))),
+                false,
+            ),
+            Err(e) => (
+                Some(("internal", format!("claim recheck failed: {e}"))),
+                false,
+            ),
+        }
+    }
+
+    /// Advance a schedule past its current instant. False when the
+    /// cron is unparseable (audited; row left due, operator-visible).
+    async fn advance_schedule(&self, sched: &ScheduleRecord, now: i64) -> Result<bool, JobsError> {
+        match next_due_after(sched, now) {
+            Some(next) => {
+                self.store.update_schedule_next_due(&sched.id, next).await?;
+                Ok(true)
+            }
+            None => {
+                let _ = self
+                    .auth
+                    .audit(
+                        "scheduler",
+                        "schedule.invalid_cron",
+                        &sched.id,
+                        "deny",
+                        &format!(
+                            "{{\"cron\":\"{}\"}}",
+                            escape(sched.cron_expr.as_deref().unwrap_or(""))
+                        ),
+                        now,
+                    )
+                    .await;
+                Ok(false)
             }
         }
     }
@@ -452,6 +667,12 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
             return out;
         };
         let principal = nyx_auth::principal_from_record(&record);
+        if principal.revoked {
+            // Never derive grants for revoked principals (the
+            // claim-time recheck fails their jobs before execution;
+            // defence in depth).
+            return out;
+        }
         if require_scope(&principal, scopes::NET_PRIVATE).is_err() {
             return out;
         }
@@ -725,6 +946,65 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
             // output lands under a bare name with no dataset entity
             // and is invisible to dataset listing/resolution. The
             // job-id fallback matches the driver's own default.
+            // Fire-time creator recheck + budget reservation
+            // (mirrors submit): revoked or over-budget creators do
+            // not fire this occurrence — audited, schedule advances.
+            // Transient store errors skip this tick without advancing.
+            let creator_pid = sched.created_by.as_deref().filter(|x| !x.is_empty());
+            let mut tick_reservation: Option<(String, i64, i64)> = None;
+            let mut skip_reason: Option<(&'static str, String)> = None;
+            if let Some(pid) = creator_pid {
+                let spec_val: Value = serde_json::from_str(&sched.spec).unwrap_or(Value::Null);
+                let (est_pages, est_requests) = estimate_from_spec(&spec_val);
+                match self.store.get_principal(pid).await {
+                    Ok(Some(record)) => {
+                        let creator = nyx_auth::principal_from_record(&record);
+                        if creator.revoked {
+                            skip_reason = Some((
+                                "schedule.fire_revoked",
+                                format!("creator {pid} is revoked"),
+                            ));
+                        } else if nyx_auth::budget_is_capped(&creator) {
+                            match self
+                                .auth
+                                .try_reserve_budget(&creator, est_pages, est_requests, now)
+                                .await
+                            {
+                                Ok(_) => {
+                                    tick_reservation =
+                                        Some((pid.to_string(), est_pages, est_requests))
+                                }
+                                Err(_) => {
+                                    skip_reason = Some((
+                                        "schedule.fire_budget_exceeded",
+                                        format!("creator {pid} is over budget"),
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        skip_reason =
+                            Some(("schedule.fire_revoked", format!("creator {pid} not found")));
+                    }
+                    Err(_) => continue,
+                }
+            }
+            if let Some((action, detail)) = &skip_reason {
+                let _ = self
+                    .auth
+                    .audit(
+                        "scheduler",
+                        action,
+                        &sched.id,
+                        "deny",
+                        &format!("{{\"detail\":\"{}\"}}", escape(detail)),
+                        now,
+                    )
+                    .await;
+                let _ = self.advance_schedule(sched, now).await?;
+                continue;
+            }
             let dataset_name = sched.dataset.clone().or_else(|| Some(job_id.clone()));
             if let Some(ds) = &dataset_name {
                 self.store
@@ -751,30 +1031,16 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                     now,
                 )
                 .await?;
-            let next = next_due_after(sched, now);
-            match next {
-                Some(next) => {
-                    self.store.update_schedule_next_due(&sched.id, next).await?;
-                }
-                None => {
-                    // Unparseable cron: audit loudly, leave the row due
-                    // (operator-visible) and continue with other schedules.
+            if id != job_id {
+                if let Some((pid, est_pages, est_requests)) = &tick_reservation {
                     let _ = self
                         .auth
-                        .audit(
-                            "scheduler",
-                            "schedule.invalid_cron",
-                            &sched.id,
-                            "deny",
-                            &format!(
-                                "{{\"cron\":\"{}\"}}",
-                                escape(sched.cron_expr.as_deref().unwrap_or(""))
-                            ),
-                            now,
-                        )
+                        .record_usage(pid, -*est_pages, -*est_requests, now)
                         .await;
-                    continue;
                 }
+            }
+            if !self.advance_schedule(sched, now).await? {
+                continue;
             }
             let _ = self
                 .auth

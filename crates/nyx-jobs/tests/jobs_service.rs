@@ -307,3 +307,245 @@ async fn worker_loop_bounded_iterations() {
     assert_eq!(listed.len(), 1);
     cleanup(&db);
 }
+
+async fn capped_agent(auth: &PrincipalService<Store>, name: &str, max_pages: u64) -> Principal {
+    let owner = auth.bootstrap_owner(T0).await.unwrap();
+    let created = auth
+        .create_principal(
+            &CreatePrincipalRequest {
+                name: name.into(),
+                kind: PrincipalKind::Agent,
+                scopes: vec!["job".into(), "crawl".into(), "net:private".into()],
+                budget: Budget {
+                    max_pages_per_day: Some(max_pages),
+                    max_requests_per_day: None,
+                },
+            },
+            &owner,
+            T0,
+        )
+        .await
+        .unwrap();
+    auth.authenticate(&created.api_key, T0).await.unwrap()
+}
+
+#[tokio::test]
+async fn budget_reservation_contention_and_reconcile() {
+    let (_store, auth, jobs, db) = setup("budget1").await;
+    let base = serve_site();
+    let agent = capped_agent(&auth, "capped-a", 5).await;
+    let spec = |pages: u64| serde_json::json!({"seeds": [format!("{base}/")], "max_pages": pages, "depth": 1});
+    let _first = jobs
+        .submit("crawl", spec(3), None, &agent, Some("bud1"), T0)
+        .await
+        .expect("first submit holds 3 of 5");
+    // Concurrent submit contends on the hold before anything ran.
+    assert!(
+        jobs.submit("crawl", spec(3), None, &agent, Some("bud2"), T0)
+            .await
+            .is_err(),
+        "3 held + 3 > cap 5 must reject"
+    );
+    let executed = jobs
+        .run_worker_once("w1", &worker_cfg(), T0)
+        .await
+        .unwrap()
+        .expect("first job claimed");
+    assert!(
+        matches!(
+            executed.outcome,
+            JobOutcome::Completed { pages_done: 3, .. }
+        ),
+        "expected completion with 3 pages, got {:?}",
+        executed.outcome
+    );
+    // Reconciled to actuals (3): another 3 still exceeds, 2 fits.
+    assert!(jobs
+        .submit("crawl", spec(3), None, &agent, Some("bud3"), T0)
+        .await
+        .is_err());
+    let _second = jobs
+        .submit("crawl", spec(2), None, &agent, Some("bud4"), T0)
+        .await
+        .expect("3 used + 2 held <= 5");
+    let status = auth.check_budget(&agent, 0, 0, T0).await.unwrap();
+    assert_eq!(status.pages_used, 5, "3 actual + 2 held");
+    cleanup(&db);
+}
+
+#[tokio::test]
+async fn budget_cancel_releases_reservation() {
+    let (_store, auth, jobs, db) = setup("budget2").await;
+    let base = serve_site();
+    let agent = capped_agent(&auth, "capped-b", 5).await;
+    let spec = |pages: u64| serde_json::json!({"seeds": [format!("{base}/")], "max_pages": pages, "depth": 1});
+    let held = jobs
+        .submit("crawl", spec(5), None, &agent, Some("budc"), T0)
+        .await
+        .expect("hold 5 of 5");
+    assert!(jobs
+        .submit("crawl", spec(1), None, &agent, None, T0)
+        .await
+        .is_err());
+    assert!(jobs.cancel(&held.id, &agent, T0).await.unwrap());
+    let status = auth.check_budget(&agent, 0, 0, T0).await.unwrap();
+    assert_eq!(status.pages_used, 0, "cancel releases the hold");
+    jobs.submit("crawl", spec(5), None, &agent, None, T0)
+        .await
+        .expect("fits again after release");
+    cleanup(&db);
+}
+
+#[tokio::test]
+async fn revoked_principal_claim_fails_without_executing() {
+    let (store, auth, jobs, db) = setup("budget3").await;
+    let base = serve_site();
+    let agent = capped_agent(&auth, "capped-c", 5).await;
+    let status = jobs
+        .submit(
+            "crawl",
+            serde_json::json!({"seeds": [format!("{base}/")], "max_pages": 3, "depth": 1}),
+            None,
+            &agent,
+            Some("revdocs"),
+            T0,
+        )
+        .await
+        .expect("queued under hold");
+    let owner = auth.bootstrap_owner(T0).await.unwrap();
+    assert!(auth.revoke_principal(&owner, &agent.id, T0).await.unwrap());
+
+    let executed = jobs
+        .run_worker_once("w1", &worker_cfg(), T0)
+        .await
+        .unwrap()
+        .expect("job claimed");
+    match executed.outcome {
+        JobOutcome::Failed { error_kind } => assert_eq!(error_kind, "authz_revoked"),
+        other => panic!("expected authz_revoked failure, got {other:?}"),
+    }
+    let done = jobs.get(&status.id).await.unwrap().unwrap();
+    assert_eq!(done.state, nyx_iface::JobState::Failed);
+    assert_eq!(
+        store
+            .dataset_count_for(&status.id, "revdocs")
+            .await
+            .unwrap(),
+        0,
+        "revoked principal's job must not execute (no fetches, no items)"
+    );
+    let events = store.list_job_events(&status.id, 0, 20).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "failed" && e.payload.contains("authz_revoked")),
+        "recorded authz failure event: {events:?}"
+    );
+    let usage = auth.check_budget(&agent, 0, 0, T0).await.unwrap();
+    assert_eq!(usage.pages_used, 0, "hold released at claim-reject");
+    cleanup(&db);
+}
+
+#[tokio::test]
+async fn over_budget_claim_fails_without_executing() {
+    let (store, auth, jobs, db) = setup("budget4").await;
+    let base = serve_site();
+    let agent = capped_agent(&auth, "capped-d", 5).await;
+    let status = jobs
+        .submit(
+            "crawl",
+            serde_json::json!({"seeds": [format!("{base}/")], "max_pages": 1, "depth": 1}),
+            None,
+            &agent,
+            Some("overdocs"),
+            T0,
+        )
+        .await
+        .unwrap();
+    // Other actuals landed meanwhile: usage now far over the cap.
+    auth.record_usage(&agent.id, 100, 0, T0).await.unwrap();
+    let executed = jobs
+        .run_worker_once("w1", &worker_cfg(), T0)
+        .await
+        .unwrap()
+        .expect("job claimed");
+    match executed.outcome {
+        JobOutcome::Failed { error_kind } => assert_eq!(error_kind, "budget_exceeded"),
+        other => panic!("expected budget_exceeded failure, got {other:?}"),
+    }
+    assert_eq!(
+        store
+            .dataset_count_for(&status.id, "overdocs")
+            .await
+            .unwrap(),
+        0,
+        "over-budget job must not execute"
+    );
+    cleanup(&db);
+}
+
+#[tokio::test]
+async fn tick_skips_over_budget_and_revoked_creators() {
+    let (store, auth, jobs, db) = setup("tickbudget").await;
+    let over = capped_agent(&auth, "tick-over", 2).await;
+    let revoked = capped_agent(&auth, "tick-revoked", 100).await;
+    let owner = auth.bootstrap_owner(T0).await.unwrap();
+    assert!(auth
+        .revoke_principal(&owner, &revoked.id, T0)
+        .await
+        .unwrap());
+
+    store
+        .create_schedule_full(&ScheduleRecord {
+            id: "sch_over".into(),
+            op: "crawl".into(),
+            spec: "{\"seeds\":[\"https://example.com/\"],\"max_pages\":99}".into(),
+            cron_expr: Some("* * * * *".into()),
+            every_seconds: None,
+            dataset: None,
+            enabled: true,
+            next_due: T0 - 60,
+            created_at: T0,
+            created_by: Some(over.id.clone()),
+        })
+        .await
+        .unwrap();
+    store
+        .create_schedule_full(&ScheduleRecord {
+            id: "sch_revoked".into(),
+            op: "crawl".into(),
+            spec: "{\"seeds\":[\"https://example.com/\"]}".into(),
+            cron_expr: Some("* * * * *".into()),
+            every_seconds: None,
+            dataset: None,
+            enabled: true,
+            next_due: T0 - 60,
+            created_at: T0,
+            created_by: Some(revoked.id.clone()),
+        })
+        .await
+        .unwrap();
+
+    let cfg = worker_cfg();
+    let fired = jobs.tick("serve-1", &cfg, T0).await.unwrap();
+    assert!(
+        fired.is_empty(),
+        "over-budget and revoked creators must not fire: {fired:?}"
+    );
+    let audit = store.list_audit(50).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|r| r.action == "schedule.fire_budget_exceeded" && r.target == "sch_over"),
+        "budget skip audited: {audit:?}"
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|r| r.action == "schedule.fire_revoked" && r.target == "sch_revoked"),
+        "revoked skip audited: {audit:?}"
+    );
+    let usage = auth.check_budget(&over, 0, 0, T0).await.unwrap();
+    assert_eq!(usage.pages_used, 0, "rejected reservation records nothing");
+    cleanup(&db);
+}
