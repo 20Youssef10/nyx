@@ -126,7 +126,7 @@ pub fn find_secret_pattern(text: &str) -> Option<&'static str> {
 
 /// Decode JSON string escapes (`\uXXXX` incl. surrogate pairs,
 /// `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`) in raw text
-/// so escape-smuggled secrets (e.g. `"\u006exyx_<64hex>"`) cannot
+/// so escape-smuggled secrets (e.g. `"\u006eyx_<64hex>"`) cannot
 /// bypass the detector: export re-serialises parsed payloads, which
 /// would emit the decoded secret literally (§5 closeout). Invalid
 /// escapes pass through unchanged.

@@ -141,13 +141,17 @@ snapshot payload SHA-256 identical across surfaces:
 | `http://127.0.0.1:46293/b` | `7db6b8026c0da3927489c6437f2fabd38dd24bd447b08d1eeb80b443ef18ec80` |
 
 REST and MCP legs assert `job.submit` audit rows attributed to their
-agent principals (target = the crawl job id). SDK and Studio legs
-are satisfied by doc-linked Batch 6/7 evidence, not re-run here:
-Batch 6 live SDK contract
+agent principals (target = the crawl job id). At Batch 9 time the
+SDK and Studio legs were satisfied by doc-linked Batch 6/7
+evidence, not re-run here: Batch 6 live SDK contract
 [49644582934](https://github.com/20Youssef10/nyx/actions/runs/49644582934)
 (Python 15 checks, TS 14 checks against ephemeral `serve`), Batch 7
-Studio build+serve smoke
+Studio build+serve smoke (`ui` job)
 [49653629793](https://github.com/20Youssef10/nyx/actions/runs/49653629793).
+Since 16 Dec 2026 the SDK leg runs inside this same test (hardening
+addendum §6); the Studio leg remains doc-linked e2e evidence (the
+separate `ui-e2e` job run
+[49655974492](https://github.com/20Youssef10/nyx/actions/runs/49655974492)).
 
 ## 4. U11 (exit criterion 1)
 
@@ -160,7 +164,7 @@ site from the Studio form, then export CSV. No rerun was needed.
 This is scripted-smoke supporting evidence only. The U11 criterion —
 completed by a **non-developer**, < 10 min, zero terminal — remains
 **UNMET** pending a real non-developer run (owner decision D4).
-Batch 7 developer rehearsal evidence:
+Batch 7 developer rehearsal evidence (the `ui-e2e` job):
 [49655974492](https://github.com/20Youssef10/nyx/actions/runs/49655974492).
 
 ## 5. `--profile` residual (Batch 8 → Batch 9)
@@ -174,3 +178,69 @@ invalid names exit 2. The Phase-3 session stub's old local
 there, stub behaviour unchanged. Test
 `profile_flag_and_env_honoured` (`crates/nyx-cli/tests/profile.rs`,
 subprocess + temp HOME) green in run 49675451579.
+
+## 6. Hardening addendum (16 Dec 2026)
+
+Per `docs/phase2/reviews/security-phase2-closeout.md` §10 and
+`docs/phase2/reviews/qa-phase2-closeout.md` (both committed at
+`fede4a2`/`423d4f3`). No exit declared; criterion 1 wording
+unchanged (UNMET, D4).
+
+1. **Implicit-owner gate (F2-01):** implicit owner only when bind,
+   peer address (`ConnectInfo`), and `Host` are loopback and no
+   `Forwarded`/`X-Forwarded-*` headers are present; bearer mode
+   unaffected. Tests: `implicit_owner_gate_matrix` +
+   `implicit_owner_gate_real_listener` (real socket).
+2. **Corpus scoping (§6):** recall, dataset items, MCP
+   `snapshot://` resources (now requiring `dataset` scope), and
+   artefact downloads scoped to jobs the caller submitted
+   (`jobs.submitted_by`); owner-kind unscoped. Sync-scrape
+   snapshots carry no job attribution and remain owner-visible
+   only (recorded residual). Tests: server + MCP corpus-scope
+   suites, store contract scoped assertions.
+3. **Budget integrity:** atomic reservation at submit
+   (`try_reserve_usage`), completion reconcile, failure/cancel
+   release, claim-time revoked/over-budget recheck in worker and
+   scheduler tick (recorded authz failure, no execution, no grant
+   derivation for revoked principals). Tests: contract
+   `usage_reservation_caps`; jobs budget lifecycle suite.
+4. **Audit completeness:** `authn.success` (REST + MCP transport),
+   `authz.scope_deny` (REST `authorize`, MCP gate + handler
+   post-hoc), elicitation deny reasons (capability/seal/tamper/
+   mismatch/expiry/replay/malformed), gate states expire (5 min)
+   and are single-use, confirmation summaries name targets,
+   `principal.create` audit includes scopes. CLI render audit:
+   explicit `NYX_RENDER_AUDIT_FILE` fails closed; default fallback
+   retains the bounded ring with wired dropped counter (Gate B
+   F-B1/F-B2 rotation/single-write fixes verified present).
+5. **Webhook/store hardening:** https re-asserted at delivery,
+   DNS timeout, all-address pinning + connected-peer verification;
+   SQLite files (db/-wal/-shm) chmod 0600 best-effort (unix).
+6. **Export hardening:** secret scan also runs over
+   escape-decoded payload/URL text and the parsed re-serialisation;
+   temp artefacts live in a random per-export dir with `O_EXCL`
+   creation; quarantine remains atomic.
+7. **Four-way cross-surface:** Python SDK leg added in-test
+   (spawned `nyx serve`, `fixtures/sdk_crawl.py`; hashes identical,
+   run 49704055192). Studio remains e2e evidence — criterion 3
+   residual narrowed and stated in PHASE2.md.
+8. **Recall distractor:** pack recall scenario reseeded via an
+   attributed crawl; relevant page must rank first, distractor
+   first for its own terms (pack re-scored 10/10; recall scenario
+   1,488 bytes, pack total 7,245 bytes ≈ 1,811 est. tokens — the
+   Batch 9 §1 table above is preserved as the original scoring).
+9. **Profile test:** numeric exit code 2 asserted.
+10. **Run-id disambiguation:** 49653629793 = Studio `ui`
+    build+serve-smoke job; 49655974492 = separate `ui-e2e` job —
+    labelled at every citation.
+
+Evidence: Rust green [49698428708](https://github.com/20Youssef10/nyx/actions/runs/49698428708)
+(items 1–3) and [49704055192](https://github.com/20Youssef10/nyx/actions/runs/49704055192)
+(items 1–10, final code head at time of writing). Store-contract
+(Postgres+SeaweedFS) dispatch and Security dispatch at the same
+head: store-contract (Postgres + SeaweedFS) dispatch
+[49704891945](https://github.com/20Youssef10/nyx/actions/runs/49704891945)
+**success** (scoped/reservation PG implementations verified live)
+and Security dispatch
+[49704901244](https://github.com/20Youssef10/nyx/actions/runs/49704901244)
+**success**.

@@ -892,8 +892,8 @@ from Batch 5 once the trait is stable.
 | Roadmap criterion (verbatim core) | Workstreams/batches | Evidence artefact |
 |---|---|---|
 | 1. U11 completed by a non-developer: form → scheduled crawl → CSV download, < 10 min, zero terminal | WS7 (Batch 7), WS9 protocol + scored runs (Batch 9) | `docs/phase2/u11-protocol.md` + dated run records (times, terminal-use attestation, moderator notes); CI rehearsal transcript as supporting (not substitute) evidence. **Batch 9 (15 Dec 2026): scripted smoke green again ([49676318499](https://github.com/20Youssef10/nyx/actions/runs/49676318499), 1 passed), single dispatch, no rerun. Criterion remains UNMET — no real non-developer run yet (D4); see `docs/phase2/agent-loop-results.md` §4.** |
-| 2. MCP agent-loop pack green (≥90% task success, tokens/task below budget, budget stops runaway cleanly) | WS5 (Batch 4), WS2 budgets (Batch 1), WS9 pack (skeleton Batch 2, scored Batch 9) | `tests/agent_loop/` results + CI agent-loop job run links; budget-stop scenario transcript; real-client smoke transcript reported separately. **Batch 9 (15 Dec 2026): `crates/nyx-mcp/tests/agent_loop.rs` scored pack 10/10 (100%), budget-stop hard gate passed, 6,746 token-bytes total — [49675451579](https://github.com/20Youssef10/nyx/actions/runs/49675451579); table in `docs/phase2/agent-loop-results.md` §1.** |
-| 3. Same job via CLI/REST/MCP/SDK/Studio — identical results, one audit trail | WS1–WS8 surface wiring (Batches 1–8), WS9 contract test (Batch 9) | `tests/cross_surface.rs` run + dataset content-hash comparison across the five submissions + audit-chain dump (job→page→snapshot). **Batch 9 (15 Dec 2026): CLI/REST/MCP legs identical URL sets, per-URL snapshot SHA-256 and terminal stats (pages=3, items=3), REST+MCP `job.submit` audit attribution asserted — [49675451579](https://github.com/20Youssef10/nyx/actions/runs/49675451579); SDK/Studio legs doc-linked to Batch 6/7 evidence runs (49644582934, 49653629793). See `docs/phase2/agent-loop-results.md` §3.** |
+| 2. MCP agent-loop pack green (≥90% task success, tokens/task below budget, budget stops runaway cleanly) | WS5 (Batch 4), WS2 budgets (Batch 1), WS9 pack (skeleton Batch 2, scored Batch 9) | `tests/agent_loop/` results + CI agent-loop job run links; budget-stop scenario transcript; real-client smoke transcript reported separately. **Batch 9 (15 Dec 2026): `crates/nyx-mcp/tests/agent_loop.rs` scored pack 10/10 (100%), budget-stop hard gate passed, 6,746 token-bytes total — [49675451579](https://github.com/20Youssef10/nyx/actions/runs/49675451579); table in `docs/phase2/agent-loop-results.md` §1. Hardening (16 Dec 2026): pack re-scored 10/10 under corpus scoping (recall scenario reseeded via crawl + distractor ranking; 7,245 token-bytes) — run 49704055192.** |
+| 3. Same job via CLI/REST/MCP/SDK/Studio — identical results, one audit trail | WS1–WS8 surface wiring (Batches 1–8), WS9 contract test (Batch 9) | `tests/cross_surface.rs` run + dataset content-hash comparison across the five submissions + audit-chain dump (job→page→snapshot). **Batch 9 (15 Dec 2026): CLI/REST/MCP legs identical URL sets, per-URL snapshot SHA-256 and terminal stats (pages=3, items=3), REST+MCP `job.submit` audit attribution asserted — [49675451579](https://github.com/20Youssef10/nyx/actions/runs/49675451579); SDK/Studio legs doc-linked to Batch 6/7 evidence runs (49644582934; Batch 7 ui build+serve-smoke job 49653629793, ui-e2e job 49655974492). See `docs/phase2/agent-loop-results.md` §3. Hardening (16 Dec 2026): criterion narrowed — CLI/REST/MCP/SDK hash-identical in ONE test (Python SDK leg added vs spawned `nyx serve`; run 49704055192, hashes unchanged); Studio via e2e run. Residual narrowed and stated: Studio content-hash identity remains e2e evidence, not in-test.** |
 
 Internal gates for every batch (not exit criteria, but merge blockers):
 `just lint` (fmt + clippy `-D warnings` + `scripts/check-deps.py`), `just test`
@@ -1561,14 +1561,15 @@ planner text, this section governs.
 - [x] CI (`ui.yml`): push/PR path-filtered job — `npm ci`, typecheck
   via build, cargo build (embeds fresh dist), serve smoke (`/ui/`
   built-asset refs, JS content-type, `/healthz`) — green
-  [49653629793](https://github.com/20Youssef10/nyx/actions/runs/49653629793).
+  [49653629793](https://github.com/20Youssef10/nyx/actions/runs/49653629793)
+  (the `ui` build + serve-smoke job).
   ui-e2e job (dispatch + weekly Mon 06:31 UTC): Playwright Chromium
   vs live serve + fixture site.
 - [x] U11 scripted smoke (developer rehearsal, **supporting
   evidence only — the U11 exit criterion remains UNMET pending a
   real non-developer run**, owner decision D4):
   [49655974492](https://github.com/20Youssef10/nyx/actions/runs/49655974492)
-  **success** — Studio → Schedules → create every-minute crawl of
+  (the `ui-e2e` job of a separate Studio run) **success** — Studio → Schedules → create every-minute crawl of
   the fixture corpus (creator-stamped, grant-propagated) → job
   completes → Datasets → Export CSV → download contains the
   fixture origin rows. First attempt ([49654125675](https://github.com/20Youssef10/nyx/actions/runs/49654125675))
@@ -1689,8 +1690,10 @@ planner text, this section governs.
   - Cross-surface test (`crates/nyx-cli/tests/cross_surface.rs`):
     CLI subprocess / REST oneshot / MCP duplex — identical URL
     sets, per-URL snapshot SHA-256, terminal stats; REST+MCP audit
-    attribution asserted. Run 49675451579. SDK/Studio legs
-    doc-linked (Batch 6 run 49644582934; Batch 7 run 49653629793).
+    attribution asserted. Run 49675451579. SDK leg since added
+    in-test (hardening, below); Studio leg doc-linked (Batch 6 run
+    49644582934; Batch 7 ui build+serve-smoke 49653629793, ui-e2e
+    49655974492).
   - U11: single dispatch run 49676318499 green (scripted smoke,
     supporting evidence only); criterion **UNMET** pending a real
     non-developer run (D4).
@@ -1701,3 +1704,28 @@ planner text, this section governs.
     after the Batch 9 bench dependency changes.
   - Push count for the batch (logical steps): pack 2, experiment 4,
     cross-surface/profile 3, docs+lock 1 — no step exceeded 6.
+  - **Hardening batch (16 Dec 2026, per `reviews/security-phase2-closeout.md`
+    §10 + `reviews/qa-phase2-closeout.md`):** (1) implicit-owner gate
+    (loopback bind+peer+Host, no forwarded headers; F2-01);
+    (2) corpus scoping for recall/dataset-items/MCP snapshot
+    resources/artefact downloads by `jobs.submitted_by` (owner
+    bypass; sync-scrape snapshots remain owner-visible only —
+    recorded residual); (3) atomic budget reservation at submit,
+    completion reconcile, claim-time revoked/over-budget recheck in
+    worker + scheduler tick (revoked jobs fail with recorded authz
+    error, no execution or grant derivation); (4) audit completeness
+    (`authn.success`, `authz.scope_deny` REST+MCP, elicitation
+    deny-reason outcomes, gate expiry + single-use consumption,
+    target-named summaries) and CLI render-audit fail-closed on
+    explicit `NYX_RENDER_AUDIT_FILE` (default degraded path retains
+    the bounded ring with wired dropped counter); (5) webhook
+    delivery peer verification + https re-assert + all-address
+    pinning, SQLite DB files 0600; (6) export escape-decoded secret
+    scan + per-export random temp dir with `O_EXCL` (quarantine
+    still atomic); (7) four-way cross-surface hash leg (Python SDK
+    in-test; Studio via e2e — criterion 3 wording narrowed above);
+    (8) recall distractor ranking; (9) profile exit-code assertion;
+    (10) Batch 7 run-id disambiguation. Evidence: Rust green
+    49698428708 (items 1–3) and 49704055192 (items 1–10 at final
+    code head); store-contract + security dispatches cited in
+    `docs/phase2/agent-loop-results.md` §6.
