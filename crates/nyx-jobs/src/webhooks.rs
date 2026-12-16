@@ -78,15 +78,30 @@ impl WebhookTransport for ReqwestTransport {
         allow_private: bool,
     ) -> Result<u16, String> {
         let parsed = url::Url::parse(url).map_err(|e| format!("invalid webhook url: {e}"))?;
+        // Scheme re-asserted at delivery time (not just at
+        // registration): stored rows can never deliver plaintext.
+        if parsed.scheme() != "https" {
+            return Err(format!(
+                "webhook scheme must be https, got {}",
+                parsed.scheme()
+            ));
+        }
         let host = parsed
             .host_str()
             .ok_or_else(|| "webhook url has no host".to_string())?
             .to_string();
         let port = parsed.port().unwrap_or(443);
-        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-            .await
-            .map_err(|e| format!("webhook dns: {e}"))?
-            .collect();
+        let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| "webhook dns: timed out after 10s".to_string())?
+        .map_err(|e| format!("webhook dns: {e}"))?
+        .collect();
+        if addrs.is_empty() {
+            return Err(format!("webhook dns: no addresses for {host}"));
+        }
         let ips: Vec<IpAddr> = addrs.iter().map(|a| a.ip()).collect();
         let grants = if allow_private {
             vec![PrivateHostGrant {
@@ -98,14 +113,17 @@ impl WebhookTransport for ReqwestTransport {
         };
         nyx_fetch::check_resolved_ips(&host, &ips, &grants)
             .map_err(|e| format!("webhook ssrf guard: {e}"))?;
-        // Pin the first classified address (every answer was checked
-        // above); reqwest's resolve() takes a single SocketAddr.
-        let pinned = addrs[0];
+        // Pin ALL classified addresses (fetch-path parity): reqwest
+        // may only connect to answers validated above.
+        let pinned: Vec<std::net::SocketAddr> = addrs
+            .iter()
+            .map(|a| std::net::SocketAddr::new(a.ip(), 0))
+            .collect();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
-            .resolve(&host, pinned)
+            .resolve_to_addrs(&host, &pinned)
             .build()
             .map_err(|e| format!("webhook client: {e}"))?;
         let mut request = client.post(url);
@@ -117,6 +135,23 @@ impl WebhookTransport for ReqwestTransport {
             .send()
             .await
             .map_err(|e| format!("webhook send: {e}"))?;
+        // Peer verification (fetch F-02 parity): the connected peer
+        // must be among the validated addresses; an unavailable peer
+        // address fails closed.
+        match response.remote_addr() {
+            Some(addr) if ips.contains(&addr.ip()) => {}
+            Some(addr) => {
+                return Err(format!(
+                    "webhook peer {host}: connected peer {} was not among the validated addresses {ips:?}",
+                    addr.ip()
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "webhook peer {host}: connected peer address unavailable, cannot verify pin"
+                ));
+            }
+        }
         Ok(response.status().as_u16())
     }
 }

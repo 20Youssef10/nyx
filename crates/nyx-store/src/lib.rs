@@ -925,6 +925,25 @@ fn dataset_row(r: &sqlx::sqlite::SqliteRow) -> DatasetRecord {
 impl SqliteStore {
     /// Open (creating if needed) the SQLite database at `path` with WAL,
     /// a 5s busy timeout, and the default bounded retry budget (5).
+    /// Best-effort owner-only permissions (0600) on the SQLite file
+    /// and WAL/SHM sidecars (unix): the DB holds webhook secrets and
+    /// dataset payloads at rest (§4 closeout). Errors ignored —
+    /// filesystems without mode bits keep working.
+    fn harden_sqlite_file_perms(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for suffix in ["", "-wal", "-shm"] {
+                let p = if suffix.is_empty() {
+                    path.to_path_buf()
+                } else {
+                    PathBuf::from(format!("{}{suffix}", path.display()))
+                };
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+
     pub async fn connect(path: &Path) -> Result<Self, StoreError> {
         Self::connect_with(path, DEFAULT_BUSY_TIMEOUT_MS, DEFAULT_MAX_RETRIES).await
     }
@@ -980,6 +999,12 @@ impl SqliteStore {
             .max_connections(4)
             .connect_with(opts)
             .await?;
+        // Materialise the file (pools connect lazily) so the
+        // permission hardening applies to the created DB.
+        if let Ok(conn) = pool.acquire().await {
+            drop(conn);
+        }
+        Self::harden_sqlite_file_perms(path);
         Ok(SqliteStore {
             pool,
             write_lock: Arc::new(tokio::sync::Mutex::new(())),

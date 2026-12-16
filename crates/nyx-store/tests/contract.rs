@@ -679,3 +679,21 @@ async fn usage_reservation_caps() {
         .await
         .unwrap());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_db_file_is_0600() {
+    if std::env::var("NYX_TEST_DATABASE_URL")
+        .ok()
+        .filter(|u| u.starts_with("postgres"))
+        .is_some()
+    {
+        return; // Postgres variant: no local DB file to stat.
+    }
+    let h = harness("perms").await;
+    let dir = h._dir.clone().expect("sqlite variant has a temp dir");
+    let db = dir.join("contract.db");
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(&db).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "state DB must be owner-only 0600");
+}
