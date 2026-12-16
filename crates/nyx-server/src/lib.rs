@@ -587,10 +587,13 @@ async fn authenticate(
     headers: &HeaderMap,
     target: &str,
 ) -> Result<Principal, JobError> {
-    if let Some(value) = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
+    // A present-but-non-UTF8 Authorization header is an explicit,
+    // invalid credential attempt: reject it here rather than
+    // falling through to implicit owner (delta residual, Low).
+    if let Some(raw_header) = headers.get(axum::http::header::AUTHORIZATION) {
+        let Some(value) = raw_header.to_str().ok() else {
+            return Err(JobError::Auth(AuthError::InvalidCredentials));
+        };
         let principal = state
             .auth
             .authenticate(value, now_unix())

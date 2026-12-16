@@ -33,6 +33,7 @@ struct CallOpts {
     forwarded: Option<(&'static str, &'static str)>,
     bearer: Option<String>,
     peer: Option<SocketAddr>,
+    raw_authz: Option<Vec<u8>>,
 }
 
 async fn call(state: &AppState, uri: &str, opts: &CallOpts) -> StatusCode {
@@ -45,6 +46,12 @@ async fn call(state: &AppState, uri: &str, opts: &CallOpts) -> StatusCode {
     }
     if let Some(b) = &opts.bearer {
         builder = builder.header("authorization", format!("Bearer {b}"));
+    }
+    if let Some(raw) = &opts.raw_authz {
+        builder = builder.header(
+            "authorization",
+            axum::http::HeaderValue::from_bytes(raw).unwrap(),
+        );
     }
     let mut request = builder.body(Body::empty()).unwrap();
     if let Some(peer) = opts.peer {
@@ -71,6 +78,7 @@ async fn implicit_owner_gate_matrix() {
         forwarded: None,
         bearer: None,
         peer: Some(loopback_peer()),
+        raw_authz: None,
     };
     // All conditions hold -> implicit owner -> 200 on a real route.
     assert_eq!(
@@ -90,6 +98,7 @@ async fn implicit_owner_gate_matrix() {
             forwarded: Some((k, v)),
             bearer: None,
             peer: Some(loopback_peer()),
+            raw_authz: None,
         };
         assert_eq!(
             call(&state, "/v1/jobs", &opts).await,
@@ -108,6 +117,7 @@ async fn implicit_owner_gate_matrix() {
             forwarded: None,
             bearer: None,
             peer: Some(loopback_peer()),
+            raw_authz: None,
             host,
         };
         assert_eq!(
@@ -124,6 +134,7 @@ async fn implicit_owner_gate_matrix() {
             forwarded: None,
             bearer: None,
             peer: Some(loopback_peer()),
+            raw_authz: None,
         };
         assert_eq!(
             call(&state, "/v1/jobs", &opts).await,
@@ -139,6 +150,7 @@ async fn implicit_owner_gate_matrix() {
         forwarded: None,
         bearer: None,
         peer: Some("10.0.0.9:55123".parse().unwrap()),
+        raw_authz: None,
     };
     assert_eq!(
         call(&state, "/v1/jobs", &opts).await,
@@ -153,6 +165,7 @@ async fn implicit_owner_gate_matrix() {
         forwarded: None,
         bearer: None,
         peer: None,
+        raw_authz: None,
     };
     assert_eq!(call(&state, "/v1/jobs", &opts).await, StatusCode::OK);
 
@@ -162,6 +175,7 @@ async fn implicit_owner_gate_matrix() {
         forwarded: Some(("x-forwarded-for", "203.0.113.7")),
         bearer: None,
         peer: Some("10.0.0.9:55123".parse().unwrap()),
+        raw_authz: None,
     };
     assert_eq!(call(&state, "/healthz", &opts).await, StatusCode::OK);
 
@@ -186,11 +200,28 @@ async fn implicit_owner_gate_matrix() {
         forwarded: Some(("x-forwarded-for", "203.0.113.7")),
         bearer: Some(created.api_key),
         peer: Some("10.0.0.9:55123".parse().unwrap()),
+        raw_authz: None,
     };
     assert_eq!(
         call(&state, "/v1/jobs", &opts).await,
         StatusCode::OK,
         "bearer auth behind a proxy must keep working"
+    );
+
+    // Non-UTF8 Authorization: present-but-invalid credential — must
+    // NOT fall through to implicit owner (delta residual, Low), even
+    // with loopback peer + Host and no forwarded headers.
+    let opts = CallOpts {
+        host: Some("127.0.0.1:7410".to_string()),
+        forwarded: None,
+        bearer: None,
+        peer: Some(loopback_peer()),
+        raw_authz: Some(vec![0xff, 0xfe, 0x00]),
+    };
+    assert_eq!(
+        call(&state, "/v1/jobs", &opts).await,
+        StatusCode::UNAUTHORIZED,
+        "non-UTF8 Authorization must be an explicit 401, never implicit owner"
     );
 
     // Implicit owner OFF: headerless is 401 even when everything is
