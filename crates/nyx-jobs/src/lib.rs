@@ -224,7 +224,7 @@ const UNBOUNDED_ESTIMATE_PAGES: i64 = i64::MAX / 4;
 /// page costs at least one fetch) and 1 for other ops, matching the
 /// actuals recorded at completion.
 pub fn estimate_from_spec(op: &str, spec: &Value) -> (i64, i64) {
-    fn core<'a>(spec: &'a Value) -> &'a Value {
+    fn core(spec: &Value) -> &Value {
         match spec.get("spec") {
             Some(inner @ Value::Object(_)) => inner,
             _ => spec,
