@@ -1678,6 +1678,14 @@ planner text, this section governs.
     creates the dataset entity, so CLI `dataset export` cannot
     resolve it) — recorded as a finding, deliberately not fixed
     under the measurement-only rule. Run 49676310731.
+    **Correction (16 Dec 2026):** the export gap was subsequently
+    fixed as a bug (`59af889`: `run_crawl` ensures the dataset
+    entity via new `StateStore::ensure_dataset`; regression test
+    `direct_crawl_creates_dataset_entity_then_exports`) and the
+    experiment rerun unchanged — run 49682422506: **CLI 55.09**,
+    verdict recomputed and **unchanged** (“MCP advantage ≥20%
+    measured”, cli/mcp 0.551). Original 38.49 measurement preserved
+    in `docs/phase2/agent-loop-results.md` §2 addendum.
   - Cross-surface test (`crates/nyx-cli/tests/cross_surface.rs`):
     CLI subprocess / REST oneshot / MCP duplex — identical URL
     sets, per-URL snapshot SHA-256, terminal stats; REST+MCP audit

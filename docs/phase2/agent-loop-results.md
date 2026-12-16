@@ -85,6 +85,42 @@ in-process; CLI token counts include full `--json` crawl payloads.
 The composite weights were pre-registered, so these asymmetries are
 part of the measurement, not adjustments to it.
 
+### Addendum (16 Dec 2026): CLI export bug fixed, experiment rerun
+
+The CLI T3 failure above was root-caused and fixed as a product bug
+(not a measurement change): `run_crawl`
+(`crates/nyx-crawl/src/driver.rs`) now calls the new
+`StateStore::ensure_dataset` (default trait method over the
+idempotent `create_dataset` on SQLite and Postgres) after resolving
+the dataset name and before any worker appends — commit `59af889`.
+Regression coverage: `direct_crawl_creates_dataset_entity_then_exports`
+(`crates/nyx-cli/tests/dataset_entity.rs`: crawl `--dataset` →
+`dataset ls` lists it → `dataset export` writes header+3 CSV rows),
+plus idempotency assertions in the store contract suite. Rust CI
+49680499145 green (one MSRV `Store(Busy)` flake on first attempt,
+green on `--failed` rerun).
+
+The agent-experiment was then rerun unchanged (same frozen formula,
+tasks and thresholds) at HEAD `6c71f2b` (fix `59af889` + one unrelated
+brand commit): [49682422506](https://github.com/20Youssef10/nyx/actions/runs/49682422506).
+
+| Surface | Task | Result | Tokens (bytes) | Time (ms) |
+|---|---|---|---|---|
+| MCP | T1 scrape+extract | ok | 1,005 | 11 |
+| MCP | T2 crawl+count | ok | 803 | 17 |
+| MCP | T3 export csv rows | ok | 236 | 3 |
+| CLI | T1 scrape+extract | ok | 9,735 | 15,619 |
+| CLI | T2 crawl+count | ok | 281 | 2,128 |
+| CLI | T3 export csv rows | **ok** | 104 | 64 |
+
+Composites: **MCP 100.00, CLI 55.09** (cli/mcp = 0.551), up from
+38.49 with the export leg fixed. Recomputed verdict, verbatim:
+**"MCP advantage ≥20% measured"** — unchanged, because the remaining
+gap is token volume and subprocess wall-clock, not task success.
+The D9 conclusion therefore stands on both measurements; the
+original 38.49 figure above is preserved unsoftened as the
+pre-fix measurement.
+
 ## 3. Cross-surface contract test (exit criterion 3, technical legs)
 
 Test: `crates/nyx-cli/tests/cross_surface.rs`
