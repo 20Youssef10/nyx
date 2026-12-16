@@ -2904,10 +2904,7 @@ mod tests {
     /// R1 trigger page exercise: WebRTC STUN/ICE attempt against the
     /// host counting listener plus a QUIC/WebTransport attempt.
     /// Returns the ICE gather state observed in-page.
-    async fn udp_trigger_page(
-        page: &chromiumoxide::Page,
-        udp_port: u16,
-    ) -> Option<String> {
+    async fn udp_trigger_page(page: &chromiumoxide::Page, udp_port: u16) -> Option<String> {
         let _ = eval_string(page, "window.__nyxIce = 'pending'").await;
         let _ = eval_string(page, "window.__nyxQuic = 'pending'").await;
         let _ = eval_string(
@@ -3945,9 +3942,9 @@ mod tests {
             .await
             {
                 Ok(rt) => rt,
-                Err(e) => panic!(
-                    "R1_ENVIRONMENT_INCAPABLE: isolated launch failed on trial {trial}: {e}"
-                ),
+                Err(e) => {
+                    panic!("R1_ENVIRONMENT_INCAPABLE: isolated launch failed on trial {trial}: {e}")
+                }
             };
             assert!(
                 rt.capabilities().network_isolated,
@@ -3994,12 +3991,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "R12 probe: requires a Chromium binary; set NYX_CHROMIUM_PATH"]
     async fn r12_screencast_probe_pre_registered() {
+        use super::BrowserRuntime as _;
         use chromiumoxide::cdp::browser_protocol::page::{
             EventScreencastFrame, ScreencastFrameAckParams, StartScreencastFormat,
             StartScreencastParams, StopScreencastParams,
         };
         use futures_util::StreamExt as _;
-        use super::BrowserRuntime as _;
         let exe = std::env::var_os("NYX_CHROMIUM_PATH").map(PathBuf::from);
         let (base, good_port, _evil_base, _evil_port, _evil_hits) = serve_s3_fixture();
         let mut rt = ChromiumCdpRuntime::launch_with_policy(
@@ -4032,7 +4029,9 @@ mod tests {
         )
         .await
         .unwrap_or_else(|e| {
-            panic!("R12_VERDICT_FAIL: Page.startScreencast rejected under proxy-pointed launch: {e}")
+            panic!(
+                "R12_VERDICT_FAIL: Page.startScreencast rejected under proxy-pointed launch: {e}"
+            )
         });
 
         let window = Duration::from_secs(65);
@@ -4075,7 +4074,8 @@ mod tests {
                     if started.elapsed() >= window - Duration::from_secs(10) {
                         frames_late += 1;
                     }
-                    let est_bytes = (frame.data.len() as u64) * 3 / 4;
+                    let frame_bytes: &[u8] = frame.data.as_ref();
+                    let est_bytes = frame_bytes.len() as u64;
                     size_min = size_min.min(est_bytes);
                     size_max = size_max.max(est_bytes);
                     size_sum += est_bytes;
