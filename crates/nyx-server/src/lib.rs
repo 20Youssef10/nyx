@@ -804,9 +804,13 @@ async fn scrape_sync(
     )
     .await
     .map_err(|e| err("scrape", e))?;
+    // Atomic reservation (R2): the hold lands before execution, so
+    // concurrent sync requests contend on it instead of all passing
+    // a check-then-record pre-check. Reconciled to actuals below.
+    let sync_reserved = nyx_auth::budget_is_capped(&principal);
     state
         .auth
-        .check_budget(&principal, 1, 1, now_unix())
+        .try_reserve_budget(&principal, 1, 1, now_unix())
         .await
         .map_err(|e| err("scrape", JobError::from(e)))?;
     let wants_json_format = req.formats.contains(&nyx_iface::OutputFormat::Json);
@@ -821,19 +825,48 @@ async fn scrape_sync(
         render_reason: (req.render == nyx_iface::RenderMode::Auto)
             .then(|| "auto: http path via REST (render uplift is CLI-only in Batch 2)".to_string()),
     };
-    let mut result = nyx_jobs::execute_scrape(&*state.store, &req.url, &exec_opts)
-        .await
-        .map_err(|e| err("scrape", e))?;
+    let mut result = match nyx_jobs::execute_scrape(&*state.store, &req.url, &exec_opts).await {
+        Ok(result) => result,
+        Err(e) => {
+            // Failure path: the attempt incurred its 1 page/1 request;
+            // a capped hold simply stands (already counted), an
+            // uncapped principal records the actuals directly.
+            if !sync_reserved {
+                if let Err(record_err) =
+                    state.auth.record_usage(&principal.id, 1, 1, now_unix()).await
+                {
+                    eprintln!(
+                        "error: nyx-server: scrape failure usage record failed for {}: {record_err}",
+                        principal.id
+                    );
+                }
+            }
+            return Err(err("scrape", e));
+        }
+    };
     if !req.formats.contains(&nyx_iface::OutputFormat::Markdown) {
         result.markdown = None;
     }
     if !req.formats.contains(&nyx_iface::OutputFormat::Links) {
         result.links = None;
     }
-    let _ = state
+    // Reconcile the reservation to actuals (1 page; requests as
+    // reported by the fetch layer, redirects included).
+    let (delta_pages, delta_requests) = if sync_reserved {
+        (0, result.usage.requests as i64 - 1)
+    } else {
+        (1, result.usage.requests as i64)
+    };
+    if let Err(record_err) = state
         .auth
-        .record_usage(&principal.id, 1, 1, now_unix())
-        .await;
+        .record_usage(&principal.id, delta_pages, delta_requests, now_unix())
+        .await
+    {
+        eprintln!(
+            "error: nyx-server: scrape usage record failed for {}: {record_err}",
+            principal.id
+        );
+    }
     state.metrics.requests.fetch_add(1, Ordering::Relaxed);
     state.metrics.pages.fetch_add(1, Ordering::Relaxed);
     Ok(Json(result))
@@ -862,22 +895,47 @@ async fn map_sync(
     let fetch = build_fetch_options(&state, &principal, &req.url, req.respect_robots, None)
         .await
         .map_err(|e| err("map", e))?;
+    // Atomic reservation (R2), as on the scrape path.
+    let sync_reserved = nyx_auth::budget_is_capped(&principal);
     state
         .auth
-        .check_budget(&principal, 1, 1, now_unix())
+        .try_reserve_budget(&principal, 1, 1, now_unix())
         .await
         .map_err(|e| err("map", JobError::from(e)))?;
     let opts = nyx_jobs::MapExecutionOptions {
         fetch,
         ..nyx_jobs::MapExecutionOptions::default()
     };
-    let result = nyx_jobs::execute_map(&req.url, &req, &opts)
-        .await
-        .map_err(|e| err("map", e))?;
-    let _ = state
+    // Irreducible remainder: MapResult carries no fetch-usage
+    // counters, so redirect/robots requests beyond the first stay
+    // uncounted on this path (pages are exact: one seed page).
+    let result = match nyx_jobs::execute_map(&req.url, &req, &opts).await {
+        Ok(result) => result,
+        Err(e) => {
+            if !sync_reserved {
+                if let Err(record_err) =
+                    state.auth.record_usage(&principal.id, 1, 1, now_unix()).await
+                {
+                    eprintln!(
+                        "error: nyx-server: map failure usage record failed for {}: {record_err}",
+                        principal.id
+                    );
+                }
+            }
+            return Err(err("map", e));
+        }
+    };
+    let (delta_pages, delta_requests) = if sync_reserved { (0, 0) } else { (1, 1) };
+    if let Err(record_err) = state
         .auth
-        .record_usage(&principal.id, 1, 1, now_unix())
-        .await;
+        .record_usage(&principal.id, delta_pages, delta_requests, now_unix())
+        .await
+    {
+        eprintln!(
+            "error: nyx-server: map usage record failed for {}: {record_err}",
+            principal.id
+        );
+    }
     state.metrics.requests.fetch_add(1, Ordering::Relaxed);
     state.metrics.pages.fetch_add(1, Ordering::Relaxed);
     Ok(Json(result))
@@ -903,28 +961,77 @@ async fn extract_sync(
     let principal = authorize(&state, &headers, scopes::EXTRACT)
         .await
         .map_err(|e| err("extract", e))?;
+    // Atomic reservation (R2), as on the scrape path. The reserved
+    // unit is 1 page/1 request (the historical sync accounting);
+    // html-only extracts reconcile to the same recorded unit below,
+    // so the reservation needs no fetch to be exact.
+    let sync_reserved = nyx_auth::budget_is_capped(&principal);
     state
         .auth
-        .check_budget(&principal, 1, 1, now_unix())
+        .try_reserve_budget(&principal, 1, 1, now_unix())
         .await
         .map_err(|e| err("extract", JobError::from(e)))?;
     let started = std::time::Instant::now();
     let (html, final_url, fetched) = if let Some(html) = &req.html {
         (html.clone(), String::new(), false)
     } else if let Some(url) = &req.url {
-        let fetch = build_fetch_options(&state, &principal, url, true, None)
-            .await
-            .map_err(|e| err("extract", e))?;
+        let fetch = match build_fetch_options(&state, &principal, url, true, None).await {
+            Ok(fetch) => fetch,
+            Err(e) => {
+                // Pre-execution failure (grant audit): release.
+                if sync_reserved {
+                    if let Err(record_err) = state
+                        .auth
+                        .record_usage(&principal.id, -1, -1, now_unix())
+                        .await
+                    {
+                        eprintln!(
+                            "error: nyx-server: extract reservation release failed for {}: {record_err}",
+                            principal.id
+                        );
+                    }
+                }
+                return Err(e);
+            }
+        };
         let cache = nyx_fetch::RobotsCache::new();
-        let outcome = nyx_fetch::fetch_url_with_cache(url, &fetch, &cache)
-            .await
-            .map_err(|e| err("extract", JobError::from(e)))?;
+        let outcome = match nyx_fetch::fetch_url_with_cache(url, &fetch, &cache).await {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                // The fetch was attempted: a capped hold stands as
+                // the counted actual; uncapped records it directly.
+                if !sync_reserved {
+                    if let Err(record_err) =
+                        state.auth.record_usage(&principal.id, 1, 1, now_unix()).await
+                    {
+                        eprintln!(
+                            "error: nyx-server: extract failure usage record failed for {}: {record_err}",
+                            principal.id
+                        );
+                    }
+                }
+                return Err(err("extract", JobError::from(e)));
+            }
+        };
         (
             String::from_utf8_lossy(&outcome.body).into_owned(),
             outcome.final_url.clone(),
             true,
         )
     } else {
+        // Malformed request: nothing executed, release the hold.
+        if sync_reserved {
+            if let Err(record_err) = state
+                .auth
+                .record_usage(&principal.id, -1, -1, now_unix())
+                .await
+            {
+                eprintln!(
+                    "error: nyx-server: extract reservation release failed for {}: {record_err}",
+                    principal.id
+                );
+            }
+        }
         return Err(err(
             "extract",
             JobError::InvalidRequest("extract requires either url or html".into()),
@@ -944,10 +1051,17 @@ async fn extract_sync(
             validation: rec.validation,
         })
         .collect();
-    let _ = state
+    let (delta_pages, delta_requests) = if sync_reserved { (0, 0) } else { (1, 1) };
+    if let Err(record_err) = state
         .auth
-        .record_usage(&principal.id, 1, 1, now_unix())
-        .await;
+        .record_usage(&principal.id, delta_pages, delta_requests, now_unix())
+        .await
+    {
+        eprintln!(
+            "error: nyx-server: extract usage record failed for {}: {record_err}",
+            principal.id
+        );
+    }
     state.metrics.requests.fetch_add(1, Ordering::Relaxed);
     if fetched {
         state.metrics.pages.fetch_add(1, Ordering::Relaxed);

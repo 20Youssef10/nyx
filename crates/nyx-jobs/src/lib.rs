@@ -179,17 +179,105 @@ pub fn job_status_from_record(rec: &JobRecord) -> JobStatus {
     }
 }
 
-/// Submit-time usage estimate from a job spec: declared `max_pages`
-/// (or 1) pages and 1 request. One derivation shared by submit
-/// (reservation), completion (reconcile), failure/cancel release,
-/// and schedule tick (reservation).
-fn estimate_from_spec(spec: &Value) -> (i64, i64) {
-    let pages = spec
-        .get("max_pages")
-        .and_then(Value::as_u64)
-        .map(|v| v as i64)
-        .unwrap_or(1);
-    (pages, 1)
+/// Engine crawl defaults mirrored from the `crawl` execution arm in
+/// [`JobService::execute`] / `nyx-crawl::CrawlConfig::default`:
+/// absent `max_pages` crawls at most 100 pages, absent `depth` is 3.
+const ENGINE_DEFAULT_MAX_PAGES: i64 = 100;
+/// Declared `max_pages: 0` means unbounded in the engine
+/// (`usize::MAX / 4` there); the estimator mirrors that with the
+/// widest `i64` hold the budget store can carry, so a capped
+/// principal declaring an unbounded crawl is denied at reservation
+/// (there is no finite cap such a hold can fit) rather than being
+/// allowed to under-reserve.
+const UNBOUNDED_ESTIMATE_PAGES: i64 = i64::MAX / 4;
+
+/// Server-side submit-time usage estimate derived from the submitted
+/// spec itself (Phase 3 Batch 0, R2) — never from a principal-declared
+/// page count alone. One pure derivation shared by submit
+/// (reservation), completion (reconcile), failure/cancel accounting,
+/// and schedule tick (reservation), so every lifecycle stage prices
+/// the same spec identically.
+///
+/// FLOOR (declaring low cannot under-reserve): the estimate is at
+/// least the spec-implied minimum work — distinct seeds for `crawl`,
+/// distinct URLs for `scrape.batch` / `extract.batch` (the engine
+/// fetches each at least once), 1 for other ops. A declared
+/// `max_pages: 1` over 3 seeds therefore still reserves 3.
+///
+/// CEILING (declaring high cannot hoard beyond what the spec can
+/// consume): the estimate never exceeds the spec's hard cap —
+/// `depth: 0` crawls can only ever fetch the seeds; batch ops are
+/// capped by their URL list (`max_pages = urls.len()` in the
+/// engine); other crawls are capped by the engine-effective
+/// `max_pages` (declared value, else the engine default 100; a
+/// declared 0 is unbounded engine-side and maps to
+/// [`UNBOUNDED_ESTIMATE_PAGES`]). Completion reconcile settles any
+/// transient hold to actuals, so a floor/ceiling hold is temporary.
+///
+/// Nested `{spec: {…}}` wrapper shapes (e.g. a serialised
+/// `StartCrawl`) are unwrapped one level — the nested `CrawlSpec`
+/// fields are the submitted spec the engine reads after the surface
+/// layer strips the wrapper.
+///
+/// Requests are estimated one per estimated page for the frontier
+/// ops (`crawl` / `scrape.batch` / `extract.batch`: each attempted
+/// page costs at least one fetch) and 1 for other ops, matching the
+/// actuals recorded at completion.
+pub fn estimate_from_spec(op: &str, spec: &Value) -> (i64, i64) {
+    fn core<'a>(spec: &'a Value) -> &'a Value {
+        match spec.get("spec") {
+            Some(inner @ Value::Object(_)) => inner,
+            _ => spec,
+        }
+    }
+    fn distinct_count(spec: &Value, key: &str) -> i64 {
+        let mut seen = std::collections::HashSet::new();
+        if let Some(items) = spec.get(key).and_then(Value::as_array) {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    if !s.is_empty() {
+                        seen.insert(s.to_string());
+                    }
+                }
+            }
+        }
+        seen.len() as i64
+    }
+    let core = core(spec);
+    match op {
+        "crawl" => {
+            let seeds = distinct_count(core, "seeds");
+            let floor = seeds.max(1);
+            let depth = core
+                .get("depth")
+                .and_then(Value::as_u64)
+                .unwrap_or(3);
+            let engine_cap = match core.get("max_pages").and_then(Value::as_u64) {
+                None => ENGINE_DEFAULT_MAX_PAGES,
+                Some(0) => UNBOUNDED_ESTIMATE_PAGES,
+                Some(n) => n.min(i64::MAX as u64) as i64,
+            };
+            let ceiling = if depth == 0 { seeds.max(1) } else { engine_cap };
+            let pages = floor.max(engine_cap.min(ceiling));
+            (pages, pages)
+        }
+        "scrape.batch" | "extract.batch" => {
+            let urls = distinct_count(core, "urls");
+            let pages = urls.max(1);
+            (pages, pages)
+        }
+        _ => {
+            // Other ops (dataset.export, dataset.reprocess,
+            // monitor.run, unknown): no frontier page arithmetic in
+            // the spec family today; the historical 1-page/1-request
+            // estimate stands, raised to the seed/url floor if a
+            // future spec shape carries one.
+            let floor = distinct_count(core, "seeds")
+                .max(distinct_count(core, "urls"))
+                .max(1);
+            (floor, 1)
+        }
+    }
 }
 
 /// Job lifecycle + execution + scheduling over any [`StateStore`]
@@ -257,7 +345,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
         now: i64,
     ) -> Result<JobStatus, JobsError> {
         require_scope(principal, scopes::JOB)?;
-        let (pages_est, requests_est) = estimate_from_spec(&spec);
+        let (pages_est, requests_est) = estimate_from_spec(op, &spec);
         self.auth
             .check_budget(principal, pages_est, requests_est, now)
             .await?;
@@ -297,9 +385,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
             Ok(id) => id,
             Err(e) => {
                 if reserved {
-                    let _ = self
-                        .auth
-                        .record_usage(&principal.id, -pages_est, -requests_est, now)
+                    self.record_delta(&principal.id, -pages_est, -requests_est, now)
                         .await;
                 }
                 return Err(e.into());
@@ -307,9 +393,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
         };
         let replayed = id != job_id;
         if replayed && reserved {
-            let _ = self
-                .auth
-                .record_usage(&principal.id, -pages_est, -requests_est, now)
+            self.record_delta(&principal.id, -pages_est, -requests_est, now)
                 .await;
         }
         self.auth
@@ -362,13 +446,27 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
         if canceled {
             if let Some(rec) = &rec_before {
                 if let Some(pid) = rec.submitted_by.as_deref().filter(|x| !x.is_empty()) {
+                    // Settle against actuals: a queued job releases
+                    // its whole hold (actuals 0); a running job keeps
+                    // the pages it already incurred. The worker's
+                    // completion path records nothing for a stale
+                    // (canceled) claim, so this is the single settle.
+                    let spec_val: Value =
+                        serde_json::from_str(&rec.spec).unwrap_or(Value::Null);
+                    let (est_pages, est_requests) =
+                        estimate_from_spec(&rec.op, &spec_val);
+                    let (actual_pages, actual_requests) =
+                        self.frontier_actuals(&rec.id).await;
                     if self.principal_capped(pid).await {
-                        let spec_val: Value =
-                            serde_json::from_str(&rec.spec).unwrap_or(Value::Null);
-                        let (est_pages, est_requests) = estimate_from_spec(&spec_val);
-                        let _ = self
-                            .auth
-                            .record_usage(pid, -est_pages, -est_requests, now)
+                        self.record_delta(
+                            pid,
+                            actual_pages - est_pages,
+                            actual_requests - est_requests,
+                            now,
+                        )
+                        .await;
+                    } else {
+                        self.record_delta(pid, actual_pages, actual_requests, now)
                             .await;
                     }
                 }
@@ -446,11 +544,22 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                         now,
                     )
                     .await;
+                // Settle against actuals (0 for a never-executed
+                // queued job; frontier rows already done still
+                // count): failure must not refund incurred work.
+                let (actual_pages, actual_requests) =
+                    self.frontier_actuals(&claim.job_id).await;
                 if capped {
-                    let (est_pages, est_requests) = estimate_from_spec(&spec);
-                    let _ = self
-                        .auth
-                        .record_usage(pid, -est_pages, -est_requests, now)
+                    let (est_pages, est_requests) = estimate_from_spec(&op, &spec);
+                    self.record_delta(
+                        pid,
+                        actual_pages - est_pages,
+                        actual_requests - est_requests,
+                        now,
+                    )
+                    .await;
+                } else {
+                    self.record_delta(pid, actual_pages, actual_requests, now)
                         .await;
                 }
                 let _ = self
@@ -489,20 +598,39 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
         let executed = self.execute(&rec, &spec, cfg, owner).await;
         match executed {
             Ok((pages_done, pages_failed, dataset_items)) => {
-                if let Some(pid) = rec.submitted_by.as_deref().filter(|p| !p.is_empty()) {
-                    if self.principal_capped(pid).await {
-                        // Hold was recorded at submit: record only the
-                        // delta so net usage equals actuals.
-                        let (est_pages, est_requests) = estimate_from_spec(&spec);
-                        let _ = self
-                            .auth
-                            .record_usage(pid, pages_done as i64 - est_pages, 1 - est_requests, now)
+                let completed = self.store.complete_job(&claim, owner, now).await?;
+                if completed {
+                    if let Some(pid) = rec.submitted_by.as_deref().filter(|p| !p.is_empty()) {
+                        // Actual requests: every attempted frontier
+                        // page cost a fetch; other ops count 1.
+                        let actual_requests = match op.as_str() {
+                            "crawl" | "scrape.batch" | "extract.batch" => {
+                                (pages_done + pages_failed) as i64
+                            }
+                            _ => 1,
+                        };
+                        if self.principal_capped(pid).await {
+                            // Hold was recorded at submit: record only
+                            // the delta so net usage equals actuals.
+                            // Only on a fencing-accepted completion —
+                            // a canceled/stale claim was already
+                            // settled by the cancel path.
+                            let (est_pages, est_requests) =
+                                estimate_from_spec(&op, &spec);
+                            self.record_delta(
+                                pid,
+                                pages_done as i64 - est_pages,
+                                actual_requests - est_requests,
+                                now,
+                            )
                             .await;
-                    } else {
-                        let _ = self.auth.record_usage(pid, pages_done as i64, 1, now).await;
+                        } else {
+                            self.record_delta(pid, pages_done as i64, actual_requests, now)
+                                .await;
+                        }
                     }
                 }
-                let outcome = if self.store.complete_job(&claim, owner, now).await? {
+                let outcome = if completed {
                     self.emit(
                         "job.completed",
                         serde_json::json!({
@@ -543,14 +671,32 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                         now,
                     )
                     .await;
-                let _ = self.store.fail_job(&claim, owner, now).await;
-                if let Some(pid) = rec.submitted_by.as_deref().filter(|p| !p.is_empty()) {
-                    if self.principal_capped(pid).await {
-                        let (est_pages, est_requests) = estimate_from_spec(&spec);
-                        let _ = self
-                            .auth
-                            .record_usage(pid, -est_pages, -est_requests, now)
+                let failed_transition = self.store.fail_job(&claim, owner, now).await?;
+                if failed_transition {
+                    if let Some(pid) =
+                        rec.submitted_by.as_deref().filter(|p| !p.is_empty())
+                    {
+                        // Record actual usage incurred before the
+                        // failure (frontier done/failed), settling
+                        // the submit-time hold to actuals instead of
+                        // refunding it wholesale. Pre-execution
+                        // failures read actuals (0, 0) and release.
+                        let (actual_pages, actual_requests) =
+                            self.frontier_actuals(&claim.job_id).await;
+                        if self.principal_capped(pid).await {
+                            let (est_pages, est_requests) =
+                                estimate_from_spec(&op, &spec);
+                            self.record_delta(
+                                pid,
+                                actual_pages - est_pages,
+                                actual_requests - est_requests,
+                                now,
+                            )
                             .await;
+                        } else {
+                            self.record_delta(pid, actual_pages, actual_requests, now)
+                                .await;
+                        }
                     }
                 }
                 self.emit(
@@ -569,6 +715,35 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                     outcome: JobOutcome::Failed { error_kind },
                 }))
             }
+        }
+    }
+
+    /// Record a usage delta, surfacing failures on stderr instead of
+    /// swallowing them: a lost reconcile/release silently corrupts
+    /// the budget ledger (security delta §3), so it must never be a
+    /// bare `let _ =`.
+    async fn record_delta(&self, pid: &str, pages: i64, requests: i64, now: i64) {
+        if let Err(e) = self.auth.record_usage(pid, pages, requests, now).await {
+            eprintln!(
+                "error: nyx-jobs: usage record failed for principal {pid} \
+                 ({pages} pages, {requests} requests): {e}"
+            );
+        }
+    }
+
+    /// Pages/requests actually incurred by a job so far, read from
+    /// the durable frontier (`done` pages succeeded; `done + failed`
+    /// pages were attempted, i.e. fetched). Failure/cancel paths
+    /// settle against these actuals instead of releasing the whole
+    /// reservation, so work done before a failure is still charged.
+    /// Non-frontier ops and store errors read (0, 0).
+    async fn frontier_actuals(&self, job_id: &str) -> (i64, i64) {
+        match self.store.frontier_counts(job_id).await {
+            Ok(counts) => {
+                let done = counts.done.max(0);
+                (done, (counts.done + counts.failed).max(0))
+            }
+            Err(_) => (0, 0),
         }
     }
 
@@ -955,7 +1130,8 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
             let mut skip_reason: Option<(&'static str, String)> = None;
             if let Some(pid) = creator_pid {
                 let spec_val: Value = serde_json::from_str(&sched.spec).unwrap_or(Value::Null);
-                let (est_pages, est_requests) = estimate_from_spec(&spec_val);
+                let (est_pages, est_requests) =
+                    estimate_from_spec(&sched.op, &spec_val);
                 match self.store.get_principal(pid).await {
                     Ok(Some(record)) => {
                         let creator = nyx_auth::principal_from_record(&record);
@@ -1033,9 +1209,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
                 .await?;
             if id != job_id {
                 if let Some((pid, est_pages, est_requests)) = &tick_reservation {
-                    let _ = self
-                        .auth
-                        .record_usage(pid, -*est_pages, -*est_requests, now)
+                    self.record_delta(pid, -*est_pages, -*est_requests, now)
                         .await;
                 }
             }

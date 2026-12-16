@@ -549,3 +549,151 @@ async fn tick_skips_over_budget_and_revoked_creators() {
     assert_eq!(usage.pages_used, 0, "rejected reservation records nothing");
     cleanup(&db);
 }
+
+#[tokio::test]
+async fn declared_low_max_pages_cannot_under_reserve() {
+    // R2: 3 seeds with declared max_pages=1 must reserve the seed
+    // floor (3), not the declared 1 — a second 3-page submit then
+    // exceeds the cap of 5 instead of sneaking under it.
+    let (_store, auth, jobs, db) = setup("budget-low").await;
+    let base = serve_site();
+    let agent = capped_agent(&auth, "capped-low", 5).await;
+    jobs.submit(
+        "crawl",
+        serde_json::json!({
+            "seeds": [format!("{base}/"), format!("{base}/a"), format!("{base}/b")],
+            "max_pages": 1,
+            "depth": 1,
+        }),
+        None,
+        &agent,
+        Some("low1"),
+        T0,
+    )
+    .await
+    .expect("seed floor 3 fits cap 5");
+    let status = auth.check_budget(&agent, 0, 0, T0).await.unwrap();
+    assert_eq!(status.pages_used, 3, "hold is the seed floor, not declared 1");
+    assert!(
+        jobs.submit(
+            "crawl",
+            serde_json::json!({
+                "seeds": [format!("{base}/")],
+                "max_pages": 3,
+                "depth": 1,
+            }),
+            None,
+            &agent,
+            Some("low2"),
+            T0,
+        )
+        .await
+        .is_err(),
+        "3 held (floor) + 3 > cap 5 must reject"
+    );
+    cleanup(&db);
+}
+
+#[tokio::test]
+async fn declared_high_max_pages_clipped_at_spec_ceiling() {
+    // R2: depth 0 over 1 seed with declared max_pages=500 can only
+    // ever fetch 1 page; the reservation clips to that ceiling (1)
+    // instead of denying the submit for a fictional 500-page hold.
+    let (_store, auth, jobs, db) = setup("budget-high").await;
+    let base = serve_site();
+    let agent = capped_agent(&auth, "capped-high", 5).await;
+    let spec = |seed: &str| {
+        serde_json::json!({
+            "seeds": [format!("{base}/{seed}")],
+            "max_pages": 500,
+            "depth": 0,
+        })
+    };
+    jobs.submit("crawl", spec("a"), None, &agent, Some("high1"), T0)
+        .await
+        .expect("ceiling-clipped hold of 1 fits cap 5");
+    let status = auth.check_budget(&agent, 0, 0, T0).await.unwrap();
+    assert_eq!(status.pages_used, 1, "depth-0 ceiling is the single seed");
+    jobs.submit("crawl", spec("b"), None, &agent, Some("high2"), T0)
+        .await
+        .expect("second clipped hold also fits");
+    let status = auth.check_budget(&agent, 0, 0, T0).await.unwrap();
+    assert_eq!(status.pages_used, 2, "two clipped holds of 1");
+    cleanup(&db);
+}
+
+#[tokio::test]
+async fn failed_job_records_actual_usage_incurred() {
+    // R2 failure path: work already incurred (frontier pages done
+    // before the failure) stays charged; only the unspent remainder
+    // of the hold is released. Fabricate 2 done frontier pages for
+    // a held crawl job, revoke the principal, and drive the claim
+    // into its rejection path.
+    let (store, auth, jobs, db) = setup("budget-fail").await;
+    let base = serve_site();
+    let agent = capped_agent(&auth, "capped-fail", 5).await;
+    let status = jobs
+        .submit(
+            "crawl",
+            serde_json::json!({
+                "seeds": [format!("{base}/")],
+                "max_pages": 3,
+                "depth": 1,
+            }),
+            None,
+            &agent,
+            Some("faillogs"),
+            T0,
+        )
+        .await
+        .expect("queued under hold of 3");
+    // Incurred work: two frontier pages completed before the failure.
+    store
+        .enqueue_frontier(
+            &status.id,
+            &[format!("{base}/a"), format!("{base}/b")],
+            0,
+            T0,
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let claim = store
+            .claim_frontier(&status.id, "fabricator", 300, T0)
+            .await
+            .unwrap()
+            .expect("frontier page claimable");
+        assert!(store
+            .complete_frontier(
+                &claim,
+                "fabricator",
+                &nyx_store::FrontierOutcome::Success {
+                    status: 200,
+                    final_url: claim.url.clone(),
+                    snapshot_id: None,
+                    simhash: 0,
+                },
+                T0,
+            )
+            .await
+            .unwrap());
+    }
+    let owner = auth.bootstrap_owner(T0).await.unwrap();
+    assert!(auth.revoke_principal(&owner, &agent.id, T0).await.unwrap());
+
+    let executed = jobs
+        .run_worker_once("w1", &worker_cfg(), T0)
+        .await
+        .unwrap()
+        .expect("job claimed");
+    match executed.outcome {
+        JobOutcome::Failed { error_kind } => assert_eq!(error_kind, "authz_revoked"),
+        other => panic!("expected authz_revoked failure, got {other:?}"),
+    }
+    let usage = auth.check_budget(&agent, 0, 0, T0).await.unwrap();
+    assert_eq!(
+        usage.pages_used, 2,
+        "failed job keeps actuals incurred (2 done), releasing only the unspent hold"
+    );
+    cleanup(&db);
+}

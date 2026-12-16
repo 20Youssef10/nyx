@@ -998,10 +998,13 @@ impl NyxMcp {
             Ok(f) => f,
             Err(e) => return Ok(err_result("scrape", e)),
         };
+        // Atomic reservation (R2): hold before execution, reconcile
+        // to actuals below — no check-then-record race window.
+        let sync_reserved = nyx_auth::budget_is_capped(&principal);
         if let Err(e) = self
             .services
             .auth
-            .check_budget(&principal, 1, 1, now_unix())
+            .try_reserve_budget(&principal, 1, 1, now_unix())
             .await
         {
             return Ok(err_result("scrape", JobError::from(e)));
@@ -1026,14 +1029,42 @@ impl NyxMcp {
                 if !req.formats.contains(&nyx_iface::OutputFormat::Links) {
                     result.links = None;
                 }
-                let _ = self
+                let (delta_pages, delta_requests) = if sync_reserved {
+                    (0, result.usage.requests as i64 - 1)
+                } else {
+                    (1, result.usage.requests as i64)
+                };
+                if let Err(record_err) = self
                     .services
                     .auth
-                    .record_usage(&principal.id, 1, 1, now_unix())
-                    .await;
+                    .record_usage(&principal.id, delta_pages, delta_requests, now_unix())
+                    .await
+                {
+                    eprintln!(
+                        "error: nyx-mcp: scrape usage record failed for {}: {record_err}",
+                        principal.id
+                    );
+                }
                 Ok(ok_json(&result))
             }
-            Err(e) => Ok(err_result("scrape", e)),
+            Err(e) => {
+                // Attempt incurred its unit: a capped hold stands as
+                // counted actuals; uncapped records directly.
+                if !sync_reserved {
+                    if let Err(record_err) = self
+                        .services
+                        .auth
+                        .record_usage(&principal.id, 1, 1, now_unix())
+                        .await
+                    {
+                        eprintln!(
+                            "error: nyx-mcp: scrape failure usage record failed for {}: {record_err}",
+                            principal.id
+                        );
+                    }
+                }
+                Ok(err_result("scrape", e))
+            }
         }
     }
 
@@ -1216,10 +1247,15 @@ impl NyxMcp {
             Ok(f) => f,
             Err(e) => return Ok(err_result("map", e)),
         };
+        // Atomic reservation (R2), as on the scrape path.
+        // Irreducible remainder: MapResult carries no fetch-usage
+        // counters, so redirect/robots requests beyond the first
+        // stay uncounted here (pages are exact: one seed page).
+        let sync_reserved = nyx_auth::budget_is_capped(&principal);
         if let Err(e) = self
             .services
             .auth
-            .check_budget(&principal, 1, 1, now_unix())
+            .try_reserve_budget(&principal, 1, 1, now_unix())
             .await
         {
             return Ok(err_result("map", JobError::from(e)));
@@ -1230,14 +1266,37 @@ impl NyxMcp {
         };
         match nyx_jobs::execute_map(&req.url, &req, &opts).await {
             Ok(result) => {
-                let _ = self
+                let (delta_pages, delta_requests) =
+                    if sync_reserved { (0, 0) } else { (1, 1) };
+                if let Err(record_err) = self
                     .services
                     .auth
-                    .record_usage(&principal.id, 1, 1, now_unix())
-                    .await;
+                    .record_usage(&principal.id, delta_pages, delta_requests, now_unix())
+                    .await
+                {
+                    eprintln!(
+                        "error: nyx-mcp: map usage record failed for {}: {record_err}",
+                        principal.id
+                    );
+                }
                 Ok(ok_json(&result))
             }
-            Err(e) => Ok(err_result("map", e)),
+            Err(e) => {
+                if !sync_reserved {
+                    if let Err(record_err) = self
+                        .services
+                        .auth
+                        .record_usage(&principal.id, 1, 1, now_unix())
+                        .await
+                    {
+                        eprintln!(
+                            "error: nyx-mcp: map failure usage record failed for {}: {record_err}",
+                            principal.id
+                        );
+                    }
+                }
+                Ok(err_result("map", e))
+            }
         }
     }
 
@@ -1257,10 +1316,12 @@ impl NyxMcp {
         if let Err(e) = require(&principal, scopes::EXTRACT) {
             return Ok(err_result("extract", e));
         }
+        // Atomic reservation (R2), as on the scrape path.
+        let sync_reserved = nyx_auth::budget_is_capped(&principal);
         if let Err(e) = self
             .services
             .auth
-            .check_budget(&principal, 1, 1, now_unix())
+            .try_reserve_budget(&principal, 1, 1, now_unix())
             .await
         {
             return Ok(err_result("extract", JobError::from(e)));
@@ -1271,7 +1332,23 @@ impl NyxMcp {
         } else if let Some(url) = &req.url {
             let fetch = match build_fetch(&self.services, &principal, url, true, None).await {
                 Ok(f) => f,
-                Err(e) => return Ok(err_result("extract", e)),
+                Err(e) => {
+                    // Pre-execution failure: release the hold.
+                    if sync_reserved {
+                        if let Err(record_err) = self
+                            .services
+                            .auth
+                            .record_usage(&principal.id, -1, -1, now_unix())
+                            .await
+                        {
+                            eprintln!(
+                                "error: nyx-mcp: extract reservation release failed for {}: {record_err}",
+                                principal.id
+                            );
+                        }
+                    }
+                    return Ok(err_result("extract", e));
+                }
             };
             let cache = nyx_fetch::RobotsCache::new();
             match nyx_fetch::fetch_url_with_cache(url, &fetch, &cache).await {
@@ -1279,9 +1356,39 @@ impl NyxMcp {
                     String::from_utf8_lossy(&outcome.body).into_owned(),
                     outcome.final_url.clone(),
                 ),
-                Err(e) => return Ok(err_result("extract", JobError::from(e))),
+                Err(e) => {
+                    // Attempt incurred: capped hold stands counted;
+                    // uncapped records the actual directly.
+                    if !sync_reserved {
+                        if let Err(record_err) = self
+                            .services
+                            .auth
+                            .record_usage(&principal.id, 1, 1, now_unix())
+                            .await
+                        {
+                            eprintln!(
+                                "error: nyx-mcp: extract failure usage record failed for {}: {record_err}",
+                                principal.id
+                            );
+                        }
+                    }
+                    return Ok(err_result("extract", JobError::from(e)));
+                }
             }
         } else {
+            if sync_reserved {
+                if let Err(record_err) = self
+                    .services
+                    .auth
+                    .record_usage(&principal.id, -1, -1, now_unix())
+                    .await
+                {
+                    eprintln!(
+                        "error: nyx-mcp: extract reservation release failed for {}: {record_err}",
+                        principal.id
+                    );
+                }
+            }
             return Ok(err_result(
                 "extract",
                 JobError::InvalidRequest("extract requires either url or html".into()),
@@ -1302,11 +1409,18 @@ impl NyxMcp {
                 validation: rec.validation,
             })
             .collect();
-        let _ = self
+        let (delta_pages, delta_requests) = if sync_reserved { (0, 0) } else { (1, 1) };
+        if let Err(record_err) = self
             .services
             .auth
-            .record_usage(&principal.id, 1, 1, now_unix())
-            .await;
+            .record_usage(&principal.id, delta_pages, delta_requests, now_unix())
+            .await
+        {
+            eprintln!(
+                "error: nyx-mcp: extract usage record failed for {}: {record_err}",
+                principal.id
+            );
+        }
         Ok(ok_json(&ExtractResult {
             records,
             source_trust: nyx_iface::SOURCE_TRUST.to_string(),
