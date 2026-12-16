@@ -8,7 +8,7 @@ use axum::http::{Request, StatusCode};
 use nyx_iface::{Budget, CreatePrincipalRequest, PrincipalKind};
 use nyx_jobs::WorkerConfig;
 use nyx_server::{router_with_state, state_for, AppState};
-use nyx_store::StateStore as _;
+use nyx_store::{AuthStore as _, StateStore as _};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -94,12 +94,25 @@ async fn agent_key(state: &AppState, name: &str, scopes: &[&str], _now: i64) -> 
     created.api_key
 }
 
-async fn seed_dataset(state: &AppState) {
+async fn seed_dataset(state: &AppState, submitted_by: Option<&str>) {
     let store = &state.store;
-    store
-        .enqueue_job("job_seed3", "crawl", "{}", None, T0)
-        .await
-        .unwrap();
+    // Corpus-scoped reads (§6) only see items from jobs submitted by
+    // the caller (or owner); attribute the seed job to the acting
+    // principal where the flow acts through REST.
+    match submitted_by {
+        Some(pid) => {
+            store
+                .enqueue_job_for_principal("job_seed3", "crawl", "{}", None, Some(pid), None, T0)
+                .await
+                .unwrap();
+        }
+        None => {
+            store
+                .enqueue_job("job_seed3", "crawl", "{}", None, T0)
+                .await
+                .unwrap();
+        }
+    }
     store.create_dataset("ds_docs3", "docs3", T0).await.unwrap();
     for i in 0..3 {
         let html = format!("<html><body><main><h1>Title {i}</h1><p>words</p></main></body></html>");
@@ -125,7 +138,6 @@ async fn seed_dataset(state: &AppState) {
 async fn datasets_items_export_artifact_flow() {
     let db = temp_db("ds");
     let state = state_for(&db, false).await.unwrap();
-    seed_dataset(&state).await;
     let exporter = agent_key(
         &state,
         "exporter",
@@ -133,6 +145,14 @@ async fn datasets_items_export_artifact_flow() {
         T0,
     )
     .await;
+    let exporter_id = state
+        .store
+        .get_principal_by_name("exporter")
+        .await
+        .unwrap()
+        .expect("exporter principal")
+        .id;
+    seed_dataset(&state, Some(&exporter_id)).await;
     let limited = agent_key(&state, "limited3", &["job", "dataset"], T0).await;
 
     // List + get (by id and by name).
@@ -346,7 +366,7 @@ async fn monitors_and_webhooks_rest_validation_and_secret_hygiene() {
 async fn reprocess_rest_flow_and_scope() {
     let db = temp_db("repro");
     let state = state_for(&db, false).await.unwrap();
-    seed_dataset(&state).await;
+    seed_dataset(&state, None).await;
     let agent = agent_key(
         &state,
         "repro-agent",
