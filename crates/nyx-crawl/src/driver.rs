@@ -709,12 +709,20 @@ where
         .await?;
     let seeded_done = store.frontier_counts(job_id).await?.done as usize;
 
+    let dataset_name = cfg.dataset.clone().unwrap_or_else(|| job_id.to_string());
+    // Direct-personality crawls (embedded CLI, bench harness) bypass
+    // `JobService::submit`, which is where the dataset entity row is
+    // normally created; ensure it here — before any worker appends —
+    // so `dataset ls|export` can resolve the name (Batch 9
+    // experiment finding; JobService paths unaffected, idempotent).
+    store.ensure_dataset(&dataset_name, now_unix()).await?;
+
     let shared = Arc::new(Shared {
         store: Arc::new(store.clone()),
         cache: Arc::new(RobotsCache::new()),
         job_id: job_id.to_string(),
         cfg: Arc::new(cfg.clone()),
-        dataset: cfg.dataset.clone().unwrap_or_else(|| job_id.to_string()),
+        dataset: dataset_name,
         owner_base: owner.to_string(),
         politeness: StdMutex::new(HashMap::new()),
         done_total: AtomicUsize::new(seeded_done),

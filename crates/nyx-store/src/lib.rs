@@ -3985,6 +3985,15 @@ pub trait StateStore: Send + Sync {
     async fn delete_webhook(&self, id: &str) -> Result<bool, StoreError>;
     /// Create-if-absent dataset entity; returns its id.
     async fn create_dataset(&self, id: &str, name: &str, now: i64) -> Result<String, StoreError>;
+    /// Ensure a dataset entity exists under `name` (conventional
+    /// `ds_<name>` id) and return its id. Idempotent on both
+    /// backends via `create_dataset` (INSERT OR IGNORE /
+    /// ON CONFLICT DO NOTHING + select-by-name). Direct-personality
+    /// crawls call this before their first append; the JobService
+    /// submit/tick paths already create the entity themselves.
+    async fn ensure_dataset(&self, name: &str, now: i64) -> Result<String, StoreError> {
+        self.create_dataset(&format!("ds_{name}"), name, now).await
+    }
     /// Fetch a dataset entity by name.
     async fn get_dataset_by_id(&self, id: &str) -> Result<Option<DatasetRecord>, StoreError>;
     async fn get_dataset_by_name(&self, name: &str) -> Result<Option<DatasetRecord>, StoreError>;

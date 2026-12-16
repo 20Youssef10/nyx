@@ -572,5 +572,18 @@ async fn seq_counters_monotonic() {
         item_seqs.windows(2).all(|w| w[0] < w[1]),
         "dataset seqs strictly increasing: {item_seqs:?}"
     );
+
+    // ensure_dataset: create-if-absent by name, idempotent, and the
+    // entity resolves by name afterwards (Batch 9 direct-crawl fix).
+    let ensured1 = h.store.ensure_dataset("seq-ds", T0).await.unwrap();
+    let ensured2 = h.store.ensure_dataset("seq-ds", T0).await.unwrap();
+    assert_eq!(ensured1, ensured2, "ensure_dataset must be idempotent");
+    let rec = h
+        .store
+        .get_dataset_by_name("seq-ds")
+        .await
+        .unwrap()
+        .expect("ensured dataset resolves by name");
+    assert_eq!(rec.id, ensured1);
     drain_own_job(&h, &job_id).await;
 }
