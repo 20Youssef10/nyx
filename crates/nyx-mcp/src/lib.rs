@@ -78,8 +78,10 @@ pub struct McpServices {
     /// built from these services so retries verify across requests).
     pub codec: Arc<RequestStateCodec>,
     /// Sealed gate states already consumed (single-use approval
-    /// replay guard, §4.3): hashes of presented request states.
-    pub consumed_gate_states: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// replay guard, §4.3): state hash -> expiry (unix). Pruned
+    /// opportunistically on consume, so the set stays bounded by
+    /// the live expiry window, not process lifetime.
+    pub consumed_gate_states: Arc<std::sync::Mutex<std::collections::HashMap<String, i64>>>,
 }
 
 /// Services construction failure.
@@ -155,7 +157,7 @@ impl McpServices {
             monitors,
             fetch_options,
             codec,
-            consumed_gate_states: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            consumed_gate_states: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }))
     }
 }
@@ -176,7 +178,7 @@ impl McpServices {
             auth,
             monitors,
             fetch_options,
-            consumed_gate_states: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            consumed_gate_states: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             codec: Arc::new(
                 RequestStateCodec::try_new(random_bytes(32))
                     .expect("32-byte request-state key is valid"),
@@ -790,11 +792,12 @@ impl NyxMcp {
                 }
                 // Single-use: a presented, valid state is consumed
                 // whatever the decision; replays decline (§4.3).
-                let replayed = {
-                    let key = sha256_hex(sealed);
-                    let mut consumed = self.services.consumed_gate_states.lock().unwrap();
-                    !consumed.insert(key)
-                };
+                let replayed = consume_gate_state(
+                    &self.services.consumed_gate_states,
+                    sha256_hex(sealed),
+                    state.expires_at,
+                    now_unix(),
+                );
                 if replayed {
                     self.audit_gate_deny(principal, &tool, scope, "state_replayed")
                         .await;
@@ -2522,4 +2525,49 @@ pub fn tool_input_schemas_json() -> String {
         entry!("search", SEARCH_DESCRIPTION, SearchParams),
     ]);
     serde_json::to_string_pretty(&serde_json::json!({ "tools": tools })).unwrap_or_default()
+}
+
+/// Consume a sealed gate state (single-use): prune entries past
+/// their expiry window first — the set stays bounded by the live
+/// window, never process lifetime — then insert if absent.
+/// Returns true when the state was already consumed (replay).
+fn consume_gate_state(
+    consumed: &std::sync::Mutex<std::collections::HashMap<String, i64>>,
+    key: String,
+    expires_at: i64,
+    now: i64,
+) -> bool {
+    let mut guard = consumed.lock().unwrap();
+    guard.retain(|_, exp| *exp > now);
+    guard.insert(key, expires_at).is_some()
+}
+
+#[cfg(test)]
+mod gate_state_tests {
+    use super::consume_gate_state;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[test]
+    fn consumed_states_prune_expired_entries() {
+        let consumed = Mutex::new(HashMap::new());
+        // Three states expiring at 100, consumed at t=50.
+        assert!(!consume_gate_state(&consumed, "k1".into(), 100, 50));
+        assert!(!consume_gate_state(&consumed, "k2".into(), 100, 50));
+        assert!(!consume_gate_state(&consumed, "k3".into(), 100, 50));
+        assert_eq!(consumed.lock().unwrap().len(), 3);
+        // Replay within the window: detected, live entries retained.
+        assert!(consume_gate_state(&consumed, "k1".into(), 100, 60));
+        assert_eq!(consumed.lock().unwrap().len(), 3);
+        // After expiry, the next consume prunes every expired entry:
+        // only the fresh entry remains (bounded by the live window).
+        assert!(!consume_gate_state(&consumed, "k4".into(), 500, 200));
+        let guard = consumed.lock().unwrap();
+        assert_eq!(guard.len(), 1, "expired entries pruned: {guard:?}");
+        assert!(guard.contains_key("k4"));
+        // An expired-then-replayed key was pruned, so it is not a
+        // replay hit afterwards (the expiry check upstream declines
+        // the state itself before consumption in the real gate flow).
+        assert!(!consume_gate_state(&consumed, "k1".into(), 900, 300));
+    }
 }
