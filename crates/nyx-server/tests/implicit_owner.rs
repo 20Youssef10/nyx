@@ -4,8 +4,7 @@
 //! Bearer-auth mode is unaffected by forwarded/Host noise (keys
 //! behind a proxy are the documented pattern).
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use axum::body::Body;
@@ -222,23 +221,45 @@ async fn implicit_owner_gate_real_listener() {
         .await;
     });
 
-    let raw_get = |extra: &str| -> u16 {
-        let mut stream = TcpStream::connect(addr).unwrap();
+    // Async client (blocking std IO would deadlock the current-thread
+    // test runtime against the spawned server task).
+    async fn raw_get(addr: SocketAddr, extra: &str) -> u16 {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let req =
             format!("GET /v1/jobs HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{extra}\r\n");
-        stream.write_all(req.as_bytes()).unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
         let mut buf = Vec::new();
-        let _ = stream.read_to_end(&mut buf);
+        let mut chunk = [0u8; 2048];
+        let read_loop = async {
+            loop {
+                match stream.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), read_loop).await;
         let text = String::from_utf8_lossy(&buf);
         text.split_whitespace()
             .nth(1)
             .and_then(|s| s.parse().ok())
             .unwrap_or(0)
-    };
+    }
 
-    assert_eq!(raw_get(""), 200, "clean loopback request -> implicit owner");
     assert_eq!(
-        raw_get("X-Forwarded-For: 203.0.113.7\r\n"),
+        raw_get(addr, "").await,
+        200,
+        "clean loopback request -> implicit owner"
+    );
+    assert_eq!(
+        raw_get(addr, "X-Forwarded-For: 203.0.113.7\r\n").await,
         401,
         "forwarded header over real socket -> refused"
     );
