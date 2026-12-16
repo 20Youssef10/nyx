@@ -216,7 +216,7 @@ async fn implicit_owner_gate_matrix() {
         forwarded: None,
         bearer: None,
         peer: Some(loopback_peer()),
-        raw_authz: Some(vec![0xff, 0xfe, 0x00]),
+        raw_authz: Some(vec![0xff, 0xfe]),
     };
     assert_eq!(
         call(&state, "/v1/jobs", &opts).await,
