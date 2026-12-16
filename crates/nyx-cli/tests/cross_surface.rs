@@ -509,6 +509,20 @@ fn sdk_leg(fixture: &str, db: &Path) -> Option<LegResult> {
             return None;
         }
     }
+    // SDK import probe: without httpx the leg cannot run here (the
+    // ubuntu CI job installs it; other environments skip loudly).
+    let sdk_src_probe = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sdks/nyx-python/src");
+    let import_ok = Command::new("python3")
+        .arg("-c")
+        .arg("import nyx")
+        .env("PYTHONPATH", &sdk_src_probe)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !import_ok {
+        eprintln!("CROSSSURFACE sdk leg skipped: nyx SDK not importable (httpx missing?)");
+        return None;
+    }
     let port = TcpListener::bind("127.0.0.1:0")
         .expect("probe bind")
         .local_addr()

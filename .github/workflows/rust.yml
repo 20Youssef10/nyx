@@ -95,6 +95,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Python SDK cross-surface leg (nyx-cli tests): best-effort
+      # httpx install so the leg executes; the test probes and
+      # skips gracefully when the SDK is not importable.
+      - name: Install Python SDK deps (cross-surface SDK leg)
+        shell: bash
+        run: pip install --quiet "httpx>=0.27,<1" || echo "::warning::httpx unavailable; SDK cross-surface leg will skip"
+
       - name: Workspace tests
         shell: bash
         run: |
