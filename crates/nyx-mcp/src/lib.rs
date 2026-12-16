@@ -2244,10 +2244,10 @@ impl ServerHandler for NyxMcp {
         // (authz_scope_missing); audit them centrally with the tool
         // name (gate-path denies audit inside `gate`).
         if let Ok(response) = &result {
-            // Shape-agnostic: serialise the response envelope and
-            // look for the scope-deny error code in its text.
-            let denied =
-                serde_json::to_string(response).is_ok_and(|j| j.contains("authz_scope_missing"));
+            // Shape-agnostic: the Debug rendering of the response
+            // envelope carries the tool-result text (with the
+            // scope-deny error code visible inside it).
+            let denied = format!("{response:?}").contains("authz_scope_missing");
             if denied {
                 let _ = self
                     .services
