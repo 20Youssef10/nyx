@@ -43,6 +43,7 @@ fn serve_site_b() -> String {
 }
 
 fn serve_site_with(alpha_body: &str) -> String {
+    let alpha_body = alpha_body.to_string();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
