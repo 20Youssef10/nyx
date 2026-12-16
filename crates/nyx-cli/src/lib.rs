@@ -227,6 +227,71 @@ async fn http_scrape(
 /// filtering proxy. Browser discovery: `$NYX_CHROMIUM_PATH`, then
 /// doctor's system-browser PATH probe, then the managed runtimes
 /// dir; absent everywhere is `NoBrowser` with a remedy hint.
+/// Render-audit sink selection (Gate B F-B3 closeout): an explicit
+/// audit file (`NYX_RENDER_AUDIT_FILE`) must open or the render
+/// fails closed — silently degrading an explicitly-requested audit
+/// trail is not acceptable. Without an explicit file, the default
+/// path falls back to a bounded in-memory ring whose handle is
+/// RETAINED by the caller for the whole scrape, whose dropped
+/// counter is wired into policy stats, and whose degradation is
+/// surfaced (stderr + `render_reason`) — never a discarding sink.
+pub struct RenderAuditSelection {
+    /// File sink keepalive (Some in file mode).
+    pub _file: Option<std::sync::Arc<nyx_render::FileAuditSink>>,
+    /// Ring log keepalive (Some in degraded mode).
+    pub _log: Option<std::sync::Arc<std::sync::Mutex<nyx_render::AuditLog>>>,
+    /// The audit callback handed to the runtime.
+    pub audit: nyx_render::PolicyAudit,
+    /// Dropped-event counter wired into `RenderPolicy`.
+    pub dropped_counter: Option<std::sync::Arc<std::sync::AtomicU64>>,
+    /// True when running on the degraded in-memory fallback.
+    pub degraded: bool,
+}
+
+pub fn open_render_audit(
+    explicit: Option<PathBuf>,
+    default_path: PathBuf,
+) -> Result<RenderAuditSelection, nyx_render::RenderError> {
+    use std::sync::atomic::AtomicU64;
+    if let Some(path) = explicit {
+        let (sink, audit) = nyx_render::file_audit_sink(path)?;
+        let counter = sink.dropped_counter();
+        return Ok(RenderAuditSelection {
+            _file: Some(sink),
+            _log: None,
+            audit,
+            dropped_counter: Some(counter),
+            degraded: false,
+        });
+    }
+    match nyx_render::file_audit_sink(default_path) {
+        Ok((sink, audit)) => {
+            let counter = sink.dropped_counter();
+            Ok(RenderAuditSelection {
+                _file: Some(sink),
+                _log: None,
+                audit,
+                dropped_counter: Some(counter),
+                degraded: false,
+            })
+        }
+        Err(e) => {
+            eprintln!(
+                "warning: render audit file unavailable ({e}); using bounded in-memory audit sink (degraded)"
+            );
+            let (log, audit) = nyx_render::bounded_recording_audit(1024);
+            let counter = log.lock().unwrap().dropped_counter();
+            Ok(RenderAuditSelection {
+                _file: None,
+                _log: Some(log),
+                audit,
+                dropped_counter: Some(counter),
+                degraded: true,
+            })
+        }
+    }
+}
+
 /// Audit persists to `<state_dir>/render-audit.jsonl` (state dir =
 /// `$NYX_DB` parent, else `~/.nyx`); never the discarding sink.
 async fn render_scrape(
@@ -247,27 +312,17 @@ async fn render_scrape(
         )
     })?;
     let state_dir = render_state_dir();
-    // Audit sink: file-backed preferred. On open failure we degrade
-    // to a bounded in-memory ring whose handle is RETAINED for the
-    // whole scrape (dropped counter truthful via stats) and the
-    // degradation is surfaced on stderr + in render_reason — never
-    // a silently discarding sink (Gate B closeout F-B3).
-    let (audit_keepalive_file, audit_keepalive_log, audit, audit_dropped_counter, audit_degraded) =
-        match nyx_render::file_audit_sink(state_dir.join("render-audit.jsonl")) {
-            Ok((sink, audit)) => {
-                let counter = sink.dropped_counter();
-                (Some(sink), None, audit, Some(counter), false)
-            }
-            Err(e) => {
-                eprintln!(
-                    "warning: render audit file unavailable ({e}); using bounded in-memory audit sink (degraded)"
-                );
-                let (log, audit) = nyx_render::bounded_recording_audit(1024);
-                let counter = log.lock().unwrap().dropped_counter();
-                (None, Some(log), audit, Some(counter), true)
-            }
-        };
-    let _keepalive = (audit_keepalive_file, audit_keepalive_log);
+    // Audit sink selection (F-B3): an explicit NYX_RENDER_AUDIT_FILE
+    // must open or the render fails closed; the default path degrades
+    // to a retained bounded ring with truthful dropped accounting.
+    let explicit_audit = std::env::var_os("NYX_RENDER_AUDIT_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let selection = open_render_audit(explicit_audit, state_dir.join("render-audit.jsonl"))?;
+    let audit = selection.audit.clone();
+    let audit_dropped_counter = selection.dropped_counter.clone();
+    let audit_degraded = selection.degraded;
+    let _keepalive = selection;
     let effective_timeout_ms = config_timeout_ms()
         .unwrap_or(timeout_ms)
         .clamp(1, MAX_SCRAPE_TIMEOUT_MS);
@@ -329,7 +384,10 @@ async fn render_scrape(
     let total = extraction.links.len() as u64;
     let markdown_chars = extraction.markdown.chars().count() as u64;
     let reason = if audit_degraded {
-        format!("{render_reason}; audit degraded: in-memory bounded sink, file unavailable")
+        format!(
+            "{render_reason}; audit degraded: in-memory bounded sink, file unavailable (dropped={})",
+            stats.audit_dropped
+        )
     } else {
         render_reason
     };
@@ -2941,5 +2999,39 @@ mod render_grant_narrowing_tests {
         assert!(none.is_empty());
         let bad = render_grants_for_target(&[grant("127.0.0.1")], "file:///etc/passwd");
         assert!(bad.is_empty(), "non-http(s) targets mint no render grants");
+    }
+
+    #[test]
+    fn render_audit_explicit_file_fails_closed_default_degrades() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("nyx-raudit-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+
+        // Explicit audit file that cannot open -> Err (fail closed).
+        assert!(
+            open_render_audit(Some(blocker.join("audit.jsonl")), dir.join("default.jsonl"))
+                .is_err(),
+            "explicit audit file must fail closed"
+        );
+
+        // Explicit good path -> file mode, file created.
+        let good =
+            open_render_audit(Some(dir.join("good.jsonl")), dir.join("default.jsonl")).unwrap();
+        assert!(!good.degraded);
+        assert!(dir.join("good.jsonl").exists());
+        drop(good);
+
+        // Default path unwritable -> degraded bounded ring, retained,
+        // with dropped counter wired for stats.
+        let degraded = open_render_audit(None, blocker.join("default.jsonl")).unwrap();
+        assert!(degraded.degraded);
+        assert!(degraded.dropped_counter.is_some());
+        assert!(degraded._log.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -582,16 +582,32 @@ fn host_header_loopback(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Principal, JobError> {
+async fn authenticate(
+    state: &AppState,
+    headers: &HeaderMap,
+    target: &str,
+) -> Result<Principal, JobError> {
     if let Some(value) = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
-        return state
+        let principal = state
             .auth
             .authenticate(value, now_unix())
             .await
-            .map_err(JobError::from);
+            .map_err(JobError::from)?;
+        let _ = state
+            .auth
+            .audit(
+                &principal.id,
+                "authn.success",
+                target,
+                "allow",
+                "{\"via\":\"bearer\"}",
+                now_unix(),
+            )
+            .await;
+        return Ok(principal);
     }
     // Implicit owner (loopback dev mode) only for genuinely local,
     // unproxied requests: no Forwarded/X-Forwarded-* headers and a
@@ -599,11 +615,23 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Principal
     // is `implicit_owner_peer_gate`). Bearer-auth mode is unaffected:
     // presenting a key behind a proxy is the documented pattern.
     if state.allow_implicit_owner && !forwarded_present(headers) && host_header_loopback(headers) {
-        return state
+        let principal = state
             .auth
             .bootstrap_owner(now_unix())
             .await
-            .map_err(JobError::from);
+            .map_err(JobError::from)?;
+        let _ = state
+            .auth
+            .audit(
+                &principal.id,
+                "authn.success",
+                target,
+                "allow",
+                "{\"via\":\"implicit_owner\"}",
+                now_unix(),
+            )
+            .await;
+        return Ok(principal);
     }
     Err(JobError::Auth(AuthError::InvalidCredentials))
 }
@@ -613,8 +641,22 @@ async fn authorize(
     headers: &HeaderMap,
     scope: &str,
 ) -> Result<Principal, JobError> {
-    let principal = authenticate(state, headers).await?;
-    require_scope(&principal, scope).map_err(JobError::from)?;
+    let principal = authenticate(state, headers, scope).await?;
+    if let Err(e) = require_scope(&principal, scope) {
+        // Scope denies are audited (F2-04): principal + required scope.
+        let _ = state
+            .auth
+            .audit(
+                &principal.id,
+                "authz.scope_deny",
+                scope,
+                "deny",
+                &serde_json::json!({"scope": scope}).to_string(),
+                now_unix(),
+            )
+            .await;
+        return Err(JobError::from(e));
+    }
     Ok(principal)
 }
 
@@ -1311,7 +1353,7 @@ async fn metrics_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<([(axum::http::HeaderName, &'static str); 1], String)> {
-    authenticate(&state, &headers)
+    authenticate(&state, &headers, "/metrics")
         .await
         .map_err(|e| err("metrics", e))?;
     state.metrics.requests.fetch_add(1, Ordering::Relaxed);
@@ -1337,7 +1379,7 @@ async fn openapi_json_auth(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    authenticate(&state, &headers)
+    authenticate(&state, &headers, "/openapi.json")
         .await
         .map_err(|e| err("openapi", e))?;
     let value: Value = serde_json::from_str(&openapi_pretty_json()).unwrap_or(Value::Null);
@@ -2483,7 +2525,7 @@ async fn mcp_auth_middleware(
     mut request: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, ApiErrorResponse> {
-    let principal = authenticate(&state, &headers)
+    let principal = authenticate(&state, &headers, "/mcp")
         .await
         .map_err(|e| err("mcp", e))?;
     request

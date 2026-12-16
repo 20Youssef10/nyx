@@ -77,6 +77,9 @@ pub struct McpServices {
     /// MRTR request-state sealing key (shared by all NyxMcp instances
     /// built from these services so retries verify across requests).
     pub codec: Arc<RequestStateCodec>,
+    /// Sealed gate states already consumed (single-use approval
+    /// replay guard, §4.3): hashes of presented request states.
+    pub consumed_gate_states: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 /// Services construction failure.
@@ -152,6 +155,7 @@ impl McpServices {
             monitors,
             fetch_options,
             codec,
+            consumed_gate_states: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }))
     }
 }
@@ -172,6 +176,7 @@ impl McpServices {
             auth,
             monitors,
             fetch_options,
+            consumed_gate_states: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             codec: Arc::new(
                 RequestStateCodec::try_new(random_bytes(32))
                     .expect("32-byte request-state key is valid"),
@@ -508,7 +513,12 @@ struct GateState {
     tool: String,
     params_hash: String,
     principal_id: String,
+    /// Unix expiry (seal time + 5 min): stale approvals decline.
+    expires_at: i64,
 }
+
+/// Gate-state lifetime (seconds) sealed into MRTR request states.
+const GATE_STATE_TTL_SECS: i64 = 300;
 
 /// Consequential tool → required scope (spec §4.3 list, exact).
 /// `monitor_create` is gated only when a webhook is attached.
@@ -555,6 +565,29 @@ fn gate_declined(tool: &str) -> GateVerdict {
     ))
 }
 
+/// Target identifiers for the confirmation summary (§3b): which
+/// principal/dataset/webhook host is affected. Identifiers only —
+/// never secrets or page content.
+fn gate_target_summary(tool: &str, request: &CallToolRequestParams) -> Option<String> {
+    let args = request.arguments.as_ref()?;
+    let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+    match tool {
+        "principal_create" => text("name").map(|n| format!("principal '{n}'")),
+        "principal_revoke" => text("id").map(|n| format!("principal '{n}'")),
+        "webhook_register" => text("url").map(|u| format!("webhook {u}")),
+        "dataset_export" | "dataset_reprocess" => text("dataset").map(|d| format!("dataset '{d}'")),
+        "monitor_create" => {
+            let count = args
+                .get("urls")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            Some(format!("monitor over {count} URL(s)"))
+        }
+        _ => None,
+    }
+}
+
 fn gate_unavailable(tool: &str, detail: &str) -> GateVerdict {
     GateVerdict::Respond(Box::new(
         gate_error_result(
@@ -571,6 +604,24 @@ fn gate_unavailable(tool: &str, detail: &str) -> GateVerdict {
 }
 
 impl NyxMcp {
+    /// Audit a gate refusal with a machine-readable reason
+    /// (capability/seal/tamper/expiry/replay/malformed outcomes were
+    /// previously unaudited, §3c).
+    async fn audit_gate_deny(&self, principal: &Principal, tool: &str, scope: &str, reason: &str) {
+        let _ = self
+            .services
+            .auth
+            .audit(
+                &principal.id,
+                "elicitation.decision",
+                tool,
+                "deny",
+                &serde_json::json!({"scope": scope, "reason": reason}).to_string(),
+                now_unix(),
+            )
+            .await;
+    }
+
     async fn audit_gate(&self, principal: &Principal, tool: &str, scope: &str, approved: bool) {
         let _ = self
             .services
@@ -598,6 +649,18 @@ impl NyxMcp {
     ) -> GateVerdict {
         let tool = request.name.to_string();
         if let Err(e) = require_scope(principal, scope) {
+            let _ = self
+                .services
+                .auth
+                .audit(
+                    &principal.id,
+                    "authz.scope_deny",
+                    &tool,
+                    "deny",
+                    &serde_json::json!({"tool": tool, "scope": scope}).to_string(),
+                    now_unix(),
+                )
+                .await;
             return GateVerdict::Respond(Box::new(
                 CallToolResult::error(vec![ContentBlock::text(
                     serde_json::to_string(&JobError::Auth(e).into_error_body(&tool))
@@ -611,15 +674,24 @@ impl NyxMcp {
             .supported_elicitation_modes()
             .contains(&ElicitationMode::Form)
         {
+            self.audit_gate_deny(principal, &tool, scope, "capability_unavailable")
+                .await;
             return gate_unavailable(
                 &tool,
                 "Client did not declare elicitation form-mode capability.",
             );
         }
-        let summary = format!(
-            "Nyx consequential action: {tool} by principal {} (requires scope {scope}). Approve to execute once, deny to abort. No secrets are requested.",
-            principal.id
-        );
+        let target = gate_target_summary(&tool, request);
+        let summary = match &target {
+            Some(t) => format!(
+                "Nyx consequential action: {tool} on {t} by principal {} (requires scope {scope}). Approve to execute once, deny to abort. No secrets are requested.",
+                principal.id
+            ),
+            None => format!(
+                "Nyx consequential action: {tool} by principal {} (requires scope {scope}). Approve to execute once, deny to abort. No secrets are requested.",
+                principal.id
+            ),
+        };
         let params_hash =
             sha256_hex(&serde_json::to_string(&request.arguments).unwrap_or_default());
         let is_2026 = ctx
@@ -652,13 +724,16 @@ impl NyxMcp {
                     tool: tool.clone(),
                     params_hash: params_hash.to_string(),
                     principal_id: principal.id.clone(),
+                    expires_at: now_unix().saturating_add(GATE_STATE_TTL_SECS),
                 }) {
                     Ok(s) => s,
                     Err(e) => {
+                        self.audit_gate_deny(principal, &tool, scope, "seal_failed")
+                            .await;
                         return gate_unavailable(
                             &tool,
                             &format!("request state sealing failed: {e}"),
-                        )
+                        );
                     }
                 };
                 // Flat form schema (spec-restricted subset) built
@@ -690,24 +765,53 @@ impl NyxMcp {
             Some(sealed) => {
                 let state: GateState = match self.services.codec.open_json(sealed) {
                     Ok(s) => s,
-                    Err(_) => return gate_declined(&tool),
+                    Err(_) => {
+                        self.audit_gate_deny(principal, &tool, scope, "state_tampered")
+                            .await;
+                        return gate_declined(&tool);
+                    }
                 };
                 if state.tool != tool
                     || state.params_hash != params_hash
                     || state.principal_id != principal.id
                 {
+                    self.audit_gate_deny(principal, &tool, scope, "state_mismatch")
+                        .await;
                     return gate_declined(&tool);
+                }
+                if now_unix() > state.expires_at {
+                    self.audit_gate_deny(principal, &tool, scope, "state_expired")
+                        .await;
+                    return gate_declined(&tool);
+                }
+                // Single-use: a presented, valid state is consumed
+                // whatever the decision; replays decline (§4.3).
+                {
+                    let key = sha256_hex(sealed);
+                    let mut consumed = self.services.consumed_gate_states.lock().unwrap();
+                    if !consumed.insert(key) {
+                        drop(consumed);
+                        self.audit_gate_deny(principal, &tool, scope, "state_replayed")
+                            .await;
+                        return gate_declined(&tool);
+                    }
                 }
                 let response = request
                     .input_responses
                     .as_ref()
                     .and_then(|responses| responses.get("confirmation"));
                 let Some(response) = response else {
+                    self.audit_gate_deny(principal, &tool, scope, "malformed_response")
+                        .await;
                     return gate_declined(&tool);
                 };
                 let elicited = match ElicitResult::deserialize(response) {
                     Ok(r) => r,
-                    Err(_) => return gate_declined(&tool),
+                    Err(_) => {
+                        self.audit_gate_deny(principal, &tool, scope, "malformed_response")
+                            .await;
+                        return gate_declined(&tool);
+                    }
                 };
                 match elicited.action {
                     ElicitationAction::Accept => {
@@ -759,7 +863,11 @@ impl NyxMcp {
                 self.audit_gate(principal, tool, scope, false).await;
                 gate_declined(tool)
             }
-            Err(e) => gate_unavailable(tool, &format!("elicitation failed: {e}")),
+            Err(e) => {
+                self.audit_gate_deny(principal, tool, scope, "elicitation_failed")
+                    .await;
+                gate_unavailable(tool, &format!("elicitation failed: {e}"))
+            }
         }
     }
 }
@@ -2125,8 +2233,33 @@ impl ServerHandler for NyxMcp {
                 GateVerdict::Respond(response) => return Ok(*response),
             }
         }
+        let tool_name = request.name.to_string();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        self.tool_router.call(tcc).await
+        let result = self.tool_router.call(tcc).await;
+        // Scope denies from plain handlers surface as error JSON
+        // (authz_scope_missing); audit them centrally with the tool
+        // name (gate-path denies audit inside `gate`).
+        if let Ok(response) = &result {
+            let denied = response.content.iter().any(|c| {
+                matches!(c, ContentBlock::Text(t)
+                    if t.text.contains("\"authz_scope_missing\""))
+            });
+            if denied {
+                let _ = self
+                    .services
+                    .auth
+                    .audit(
+                        &principal.id,
+                        "authz.scope_deny",
+                        &tool_name,
+                        "deny",
+                        &serde_json::json!({"tool": tool_name}).to_string(),
+                        now_unix(),
+                    )
+                    .await;
+            }
+        }
+        result
     }
 
     async fn list_resources(

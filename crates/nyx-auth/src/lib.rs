@@ -340,7 +340,11 @@ impl<S: AuthStore + ?Sized> PrincipalService<S> {
                 "principal.create",
                 &principal.id,
                 "allow",
-                &format!("{{\"kind\":\"{}\"}}", kind_str(principal.kind)),
+                &serde_json::json!({
+                    "kind": kind_str(principal.kind),
+                    "scopes": principal.scopes,
+                })
+                .to_string(),
                 now,
             )
             .await?;
