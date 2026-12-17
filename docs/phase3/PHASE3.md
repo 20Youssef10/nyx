@@ -757,7 +757,7 @@ the standing bottleneck (~29–32 worker-ms/page in tx).
 [50023357993](https://github.com/20Youssef10/nyx/actions/runs/50023357993):
 lint/test/msrv/gen all success; earlier reds were fmt/clippy
 cascades plus one real compile error in the new sync extract
-error wrap, fixed in `b399f15` — named here per close-out
+error wrap, fixed in `0cd0958` — named here per close-out
 discipline). Store-contract green (above). `s3-spike.yml` runs
 49781647768 / 50024302727 are red by design on the legacy legs
 (main-leg WebRTC leak, 6 packets) — verdicts above are read from
