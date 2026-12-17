@@ -722,7 +722,11 @@ production proxy-pointed launch on pinned Chromium 159.0.8154.59,
 0.80 fps as measured (stimulus-bound at 1 DOM mutation/s; maximum
 sustainable fps unmeasured, unclaimed), JPEG 8,452–38,396 bytes
 (mean 28,825; 1280×800, quality 80), ack round-trip mean 0 ms /
-max 2 ms, stream resumed after a 3 s slow-consumer pause. Batch 5
+max 2 ms, stream resumed after a 3 s slow-consumer pause. (Disclosure,
+17 Dec 2026: the probe's own ≥60-frame sustained-flow bar returned
+`R12_VERDICT_FAIL` in-log — 52 frames were collected; "PARTIAL
+PASS" is the disclosed mapping to the architecture §7.2 criteria,
+not a pass of the probe bar.) Batch 5
 claims only this measured envelope; `Capabilities.screencast`
 stays false until the Batch 5 trait implementation lands.
 (`architecture.md` §7.2 outcome recorded.)
@@ -770,9 +774,65 @@ environment-incapable (non-claim shipped), R4 rotation race
 (documented), R7 measured residual (numbers above), sync-map
 request-counting remainder (documented in code).
 
-### Batch 1 status
+### Batch 1 status — entered (17 December 2026)
 
-_Not started._
+Entry conditions discharged: Batch 0 complete (above); security
+delta review verdict **YES** clearing Batch 1 entry
+([`reviews/security-batch0-delta.md`](reviews/security-batch0-delta.md));
+QA evidence verification accurate
+([`reviews/qa-batch0-evidence.md`](reviews/qa-batch0-evidence.md)).
+The session-wiring Gate B conditions (R3) are implemented inside
+this batch **before** any wiring (see the Gate B evidence record
+appended at batch close). R12 disclosure clause added to the
+Batch 0 summary above (17 Dec 2026): the probe's ≥60-frame bar
+failed in-log; PARTIAL PASS is the §7.2 mapping.
+
+**FR-22 disposition (Item 0, recorded before implementation).**
+All twelve actions are built in Batch 1; none deferred. The core
+seven are contract-tested on pinned Chromium through the proxy
+path as the batch gate, and the remaining five are built and
+contract-tested in the same suite (adapter primitives exist for
+each; deferring buildable actions would only move the cost):
+
+| Action | Disposition | One-line reason |
+|---|---|---|
+| `navigate` | Build, contract-tested (core) | Existing gated navigate path; typed outcome adds final URL |
+| `click` | Build, contract-tested (core) | Trusted-input click exists on the adapter |
+| `fill` | Build, contract-tested (core) | Trusted-input fill exists; env/credential value classes gated (§2) |
+| `wait_for` | Build, contract-tested (core) | Poll-until-visible exists; widened to typed targets |
+| `extract` | Build, contract-tested (core) | Page content + existing ladder; snapshot attribution per R9 |
+| `screenshot` | Build, contract-tested (core) | Adapter screenshot exists; typed format/full-page added |
+| `evaluate` | Build, contract-tested (core) | Behind the `session:evaluate` consequential class (Gate B) |
+| `select` | Build, contract-tested | Native `<select>` value+change dispatch below the trait |
+| `hover` | Build, contract-tested | Adapter hover (mouse move) exists below the trait |
+| `scroll` | Build, contract-tested | Top/bottom/target/amount below the trait |
+| `press_key` | Build, contract-tested | CDP `Input.dispatchKeyEvent` below the trait |
+| `assert` | Build, contract-tested | Selector-visible/text/url conditions over dump+content |
+
+**Recording → script disposition:** build in Batch 1 (Item 6),
+exported from the durable ActionLog. Steps for navigate, click,
+select, hover, scroll, press_key, wait_for, extract, screenshot,
+assert, checkpoint and list round-trip as script steps; fill,
+evaluate and credential steps are emitted as **recorded gaps**
+(the log is redacted by design, so no value or script body is
+invented on export). Replay determinism is stated precisely in
+Item 6: same script over the same starting page state yields the
+same ActionLog shape (kinds, targets, statuses); no determinism
+is claimed against a live, changing site.
+
+**FR-21 `cdp_endpoint` attach disposition:** build in Batch 1
+behind the session-wiring Gate B consequential class (chief
+ruling F-4: IN for v1). Rules: `session:cdp` scope required;
+endpoint must exactly match the operator allow-list; `wss://`
+required off-loopback; loopback attach owner-only; attach audited
+fail-closed; credentialed profiles over external endpoints stay
+denied (Batch 2 classes). Deferral is not taken.
+
+**Consequential classes in this batch (Gate B):** `evaluate` and
+cdp attach are implemented with fail-closed audit (§2.2).
+Credential-fill and profile-mount classes **fail closed**
+(denied, audited, counted) until Batch 2 lands the vault/profile
+machinery — no silent pass, no fake success.
 
 ### Batch 2 status
 
