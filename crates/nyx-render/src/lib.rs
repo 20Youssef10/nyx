@@ -1645,12 +1645,21 @@ impl ChromiumCdpRuntime {
         // chromiumoxide (R1 next step): a launch failure surfaces
         // the tail below instead of a bare DevTools timeout.
         let chrome_stderr_log = wrapper_dir.join("chrome.stderr");
+        // `sudo` strips the environment, so the re-entry guard must
+        // be re-set inside the sudo command (`env NYX_IN_NS=1`),
+        // otherwise the wrapper nsenters itself forever and Chrome
+        // never runs (diagnosed from spike run 49781647768: bare
+        // DevTools timeout, Chrome stderr empty).
+        let nsenter_cmd = if use_sudo {
+            format!("sudo -n env NYX_IN_NS=1 nsenter -t {sleeper_pid} -n")
+        } else {
+            format!("nsenter -t {sleeper_pid} -n")
+        };
         let script = format!(
-            "#!/bin/bash\nset -u\nif [ -z \"${{NYX_IN_NS:-}}\" ]; then\n  export NYX_IN_NS=1\n  exec {sudo_prefix}nsenter -t {sleeper_pid} -n \"$0\" \"$@\"\nfi\nexec \"{}\" \"$@\" 2> >(tee -a \"{}\" | sed -u 's|ws://127.0.0.1|ws://10.99.0.2|g' >&2)\n",
+            "#!/bin/bash\nset -u\nif [ -z \"${{NYX_IN_NS:-}}\" ]; then\n  export NYX_IN_NS=1\n  exec {nsenter_cmd} \"$0\" \"$@\"\nfi\nexec \"{}\" \"$@\" 2> >(tee -a \"{}\" | sed -u 's|ws://127.0.0.1|ws://10.99.0.2|g' >&2)\n",
             real_chrome.display(),
             chrome_stderr_log.display(),
-            sudo_prefix = if use_sudo { "sudo -n " } else { "" },
-            sleeper_pid = sleeper_pid,
+            nsenter_cmd = nsenter_cmd,
         );
         let write_res: Result<(), RenderError> = (|| {
             std::fs::create_dir_all(&wrapper_dir)
@@ -3998,19 +4007,33 @@ mod tests {
         };
         use futures_util::StreamExt as _;
         let exe = std::env::var_os("NYX_CHROMIUM_PATH").map(PathBuf::from);
+        let no_sandbox = std::env::var("NYX_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1");
         let (base, good_port, _evil_base, _evil_port, _evil_hits) = serve_s3_fixture();
-        let mut rt = ChromiumCdpRuntime::launch_with_policy(
-            exe.as_deref(),
-            vec![rgrant(
-                "http",
-                "127.0.0.1",
-                Some(good_port),
-                "r12 screencast fixture",
-            )],
-            capturing_audit().1,
-        )
-        .await
-        .expect("r12 proxy-pointed launch");
+        // Production proxy-pointed launch (`launch_config` with the
+        // policy grants, exactly as the S3 main leg launches). The
+        // sandbox flag follows the workflow's container-only
+        // NYX_CHROMIUM_NO_SANDBOX=1 accommodation (harness fix from
+        // spike run 49781647768, where sandbox-on launch exited 134
+        // in the GH container before any frame could be measured);
+        // outside the container the env is unset and the sandbox
+        // stays on.
+        let cfg = super::LaunchConfig {
+            executable: exe,
+            no_sandbox,
+            policy: super::RenderPolicy {
+                grants: vec![rgrant(
+                    "http",
+                    "127.0.0.1",
+                    Some(good_port),
+                    "r12 screencast fixture",
+                )],
+                ..super::RenderPolicy::default()
+            },
+            ..super::LaunchConfig::default()
+        };
+        let mut rt = ChromiumCdpRuntime::launch_config(cfg, capturing_audit().1)
+            .await
+            .expect("r12 proxy-pointed launch");
         rt.navigate(&base).await.unwrap();
         let page = rt.page.clone().expect("r12 page");
         let mut events = page
