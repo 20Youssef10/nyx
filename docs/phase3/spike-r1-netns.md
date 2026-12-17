@@ -78,4 +78,48 @@ escapes the namespace toward that address is counted.
 
 ## Verdict
 
-_Pending dispatch run (recorded 16 December 2026, before the run)._
+**Verdict: ENVIRONMENT-INCAPABLE** (17 December 2026) — its own
+verdict per the pre-registered criteria, never a pass. Two
+dispatch attempts spent (the Batch 0 maximum; no further attempts
+were made):
+
+- **Attempt 1 — run [49781647768](https://github.com/20Youssef10/nyx/actions/runs/49781647768)**
+  (s3 job `153366161276`, HEAD `42da35a`): positive control PASSED
+  (`R1_POSITIVE_CONTROL: leaked=6`, QUIC state `attempted` — the
+  counting setup demonstrably observes leaks). Isolated trial 1
+  never launched: `Timeout while resolving websocket URL from
+  browser process, stderr: BrowserStderr("")`. Harness diagnosis:
+  the netns wrapper's `NYX_IN_NS` re-entry guard was stripped by
+  `sudo` (env reset), so the wrapper nsentered itself in a loop
+  and Chrome never ran (empty stderr). Harness-only fix landed
+  (`a8f6e5b`: guard re-set via `sudo env NYX_IN_NS=1 nsenter …`);
+  criteria unchanged.
+- **Attempt 2 — run [50024302727](https://github.com/20Youssef10/nyx/actions/runs/50024302727)**
+  (HEAD `a8f6e5b`): positive control PASSED again (`leaked=6`).
+  The env fix worked — Chrome started inside the netns and
+  printed `DevTools listening on ws://127.0.0.1:39123/devtools/browser/…`
+  (captured via the wrapper stderr tee) — but the host-side CDP
+  connection to the rewritten `ws://10.99.0.2:39123/…` endpoint
+  was refused (`IO error: Connection refused (os error 111)`),
+  so no isolated trial could be measured (0 of 3 trials ran).
+
+**Exact blocker:** in the GitHub Actions container, Chrome-in-netns
+now launches, but the DevTools websocket on the veth peer address
+refuses the host connection. **What environment could prove it:**
+a Linux host/runner where netns+veth setup and peer-address
+reachability can be debugged interactively (self-hosted runner or
+local Linux machine with passwordless `sudo ip netns`), using the
+named next steps from architecture.md §7.1 — a host-side DevTools
+port forwarder instead of stderr rewriting, and/or connect-retry
+in the isolated launch — then re-running this same pre-registered
+protocol (3 trials + positive control).
+
+**Non-claim explicitly reaffirmed:** sessions claim TCP/HTTP(S)/WS
+proxy containment only; WebRTC UDP egress is NOT contained;
+`network_isolated` stays `false` (code capability unchanged). The
+non-claim text landed in `SECURITY.md` (Scope notes) and `README.md`
+in the Batch 0 close-out commit. Fail-closed launch behaviour
+(never silently unisolated when isolation was requested) is
+unchanged. The legacy S3 main leg in the same runs leaked 6 direct
+UDP packets unisolated (7 hits incl. the sanity packet), matching
+the Phase 1 record.

@@ -46,6 +46,12 @@ nyx serve                               # REST + MCP + Studio on :7410
 7. **Benchmarked in public.** Superiority claims are only made when NyxBench
    results back them.
 
+Render-path containment is TCP-only: HTTP(S)/WebSocket browser
+traffic goes through Nyx's filtering proxy; WebRTC/QUIC UDP egress
+is **not** contained and `network_isolated` remains unclaimed
+(Phase 3 Batch 0 spike verdict — see `SECURITY.md` and
+`docs/phase3/spike-r1-netns.md`).
+
 ## Layout
 
 | Path | What |

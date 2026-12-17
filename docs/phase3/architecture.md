@@ -1243,6 +1243,17 @@ launch timed out across 7 mechanism iterations; wrapper stderr capture
   designs to the TCP claim); the spike decides the claim, not the
   schedule.
 
+**Batch 0 outcome (17 Dec 2026): ENVIRONMENT-INCAPABLE.**
+Spike runs 49781647768 and 50024302727 (full record:
+[`spike-r1-netns.md`](spike-r1-netns.md)). Positive control leaked
+6 UDP packets on both attempts (counting proven); Chrome-in-netns
+launch could not be completed in the GH container (attempt 2:
+Chrome starts and prints its DevTools line inside the netns, but
+the host connection to `ws://10.99.0.2:<port>` is refused), so no
+isolated trial was measurable. `network_isolated` stays false and
+the TCP-only non-claim stands (also in `SECURITY.md`); proving it
+needs a netns-capable Linux environment per the spike record.
+
 ### 7.2 Screencast probe
 
 **Question:** does CDP screencast (`Page.startScreencast` + per-frame
@@ -1266,6 +1277,18 @@ proxy-pointed launch on the pinned build, at what envelope?
   `configuration_required`). Partial pass (works, envelope below spec
   defaults) → claim with the measured envelope written into
   `ScreencastConfig` defaults; docs quote measured numbers only.
+
+**Batch 0 outcome (17 Dec 2026): PARTIAL PASS.** Probe runs
+49781647768 (harness sandbox failure, fixed) and 50024302727
+(full record: [`probe-r12-screencast.md`](probe-r12-screencast.md)):
+52 ack-flow-controlled frames over 65.2 s under the production
+proxy-pointed launch on the pinned build (0.80 fps as measured,
+stimulus-bound at one DOM mutation/second — maximum sustainable
+fps unmeasured and unclaimed); JPEG sizes 8,452–38,396 bytes
+(mean 28,825; 1280×800, quality 80); ack round-trip mean 0 ms /
+max 2 ms; stream resumed after a 3 s slow-consumer pause. Batch 5
+claims only this measured envelope; `Capabilities.screencast`
+stays false until the trait implementation lands.
 
 ### 7.3 Budget-estimate / audit-append fixes (design touchpoints)
 

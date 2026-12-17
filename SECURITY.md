@@ -17,6 +17,18 @@ paths from page content to tool use, sandbox/plugin escapes, credential or
 profile leakage, and authentication/authorisation flaws across the
 CLI/REST/MCP surfaces.
 
+Render-path containment boundary (Phase 3 Batch 0, R1): browser
+traffic containment is claimed for TCP only — HTTP(S)/WebSocket
+traffic traverses Nyx's filtering proxy, and no other egress path
+is claimed. WebRTC/QUIC **UDP egress is not contained**: the
+`network_isolated` capability remains `false`, the netns UDP
+containment spike could not be proven in the GitHub Actions
+environment (environment-incapable verdict, 17 Dec 2026 — see
+`docs/phase3/spike-r1-netns.md`), and an isolated launch fails
+closed rather than ever running silently unisolated. Treat pages
+that attempt WebRTC/MediaDevices/QUIC as able to emit direct UDP
+until a capable-environment spike proves otherwise.
+
 ## Supported versions
 
 Pre-1.0: only the latest `main` and the latest tagged release receive fixes.

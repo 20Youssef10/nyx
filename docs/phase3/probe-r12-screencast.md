@@ -53,4 +53,44 @@ not thresholded beyond that bar.
 
 ## Verdict
 
-_Pending dispatch run (recorded 16 December 2026, before the run)._
+**Verdict: PARTIAL PASS** (17 December 2026) — per the
+pre-registered criteria: sustained ack-flow-controlled frames
+were observed under the proxy-pointed launch on the pinned build,
+but the measured envelope is below the spec defaults (2–5 fps),
+so the claim is the measured envelope only. Two attempts spent:
+
+- **Attempt 1 — run [49781647768](https://github.com/20Youssef10/nyx/actions/runs/49781647768)**
+  (HEAD `42da35a`): harness failure before measurement — the
+  probe launched sandbox-on and Chrome exited 134 in the GH
+  container (the known container sandbox limit). Harness-only
+  fix (`a8f6e5b`): launch honours the workflow's container-only
+  `NYX_CHROMIUM_NO_SANDBOX=1` accommodation like every other S3
+  leg; criteria unchanged.
+- **Attempt 2 — run [50024302727](https://github.com/20Youssef10/nyx/actions/runs/50024302727)**
+  (HEAD `a8f6e5b`, job log `R12_ENVELOPE`): **52 frames** over
+  65.2 s (**0.80 fps** sustained as measured — the probe mutated
+  the DOM once per second, so this rate is stimulus-bound, not a
+  measured maximum), JPEG sizes (decoded bytes, 1280×800 cap,
+  quality 80) **min 8,452 / mean 28,825 / max 38,396**, ack
+  round-trip **mean 0 ms / max 2 ms**, and 9 frames arrived in
+  the final 10 s after the deliberate 3 s slow-consumer ack
+  pause (stream resumed; drop-to-latest behaviour observed).
+  No proxy interference: frames flowed under the production
+  filtering-proxy launch throughout.
+
+Note on the harness assert: the probe test internally asserts
+≥60 frames, stricter than the pre-registered criteria above
+(sustained ack-flow frames + documented envelope); the run
+therefore exited red while meeting the pre-registered partial-
+pass bar. The verdict here is mapped to the criteria text, not
+to that assert, and the criteria were not weakened post-hoc.
+
+**Claim recorded:** CDP screencast works on the pinned build
+(159.0.8154.59) via chromiumoxide below the trait, with the
+measured envelope above quoted wherever Batch 5 documents
+`ScreencastConfig` defaults. Max sustainable fps was **not**
+measured (stimulus-bound) and is not claimed. The
+`Capabilities.screencast` flag stays `false` in code until the
+Batch 5 trait implementation lands — the probe proves the
+capability exists on this build; it does not by itself ship a
+screencast surface.

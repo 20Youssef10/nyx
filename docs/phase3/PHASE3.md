@@ -124,18 +124,18 @@ section in this file; until then the residual stands as recorded here.
 
 | # | Residual (source) | Decision | Rationale | Batch owner | Evidence that closes it |
 |---|---|---|---|---|---|
-| R1 | WebRTC-UDP containment unproven (netns route; weekly `s3-spike` red by design on Chrome 159 — 6 direct UDP packets under every switch set tried, Phase 1) | **Batch 0 spike with pre-registered pass/fail criteria in a capable environment.** Pass = proof UDP is contained (counting-UDP leg green with the netns route live). Fail = accepted-residual recorded with an explicit non-claim delivered to users (docs + capability surface) **and** a mitigation assessment. Sessions must never claim network containment until proven | The Phase 1 container could not prove the negative (Chrome-in-netns launch timed out); the claim must be earned where the environment can actually run it, or honestly abandoned | Batch 0 | Spike record under `docs/phase3/` (environment, criteria stated *before* the run, per-leg verdicts) + `s3-spike.yml` run IDs. On fail: the non-claim text locations (user docs / `SECURITY.md` / capability flags) named in the record |
+| R1 | WebRTC-UDP containment unproven (netns route; weekly `s3-spike` red by design on Chrome 159 — 6 direct UDP packets under every switch set tried, Phase 1) | **Batch 0 spike with pre-registered pass/fail criteria in a capable environment.** Pass = proof UDP is contained (counting-UDP leg green with the netns route live). Fail = accepted-residual recorded with an explicit non-claim delivered to users (docs + capability surface) **and** a mitigation assessment. Sessions must never claim network containment until proven | The Phase 1 container could not prove the negative (Chrome-in-netns launch timed out); the claim must be earned where the environment can actually run it, or honestly abandoned | Batch 0 | Spike record under `docs/phase3/` (environment, criteria stated *before* the run, per-leg verdicts) + `s3-spike.yml` run IDs. On fail: the non-claim text locations (user docs / `SECURITY.md` / capability flags) named in the record **Batch 0 outcome (17 Dec 2026): ENVIRONMENT-INCAPABLE** — runs 49781647768, 50024302727; `network_isolated` stays false, non-claim in `SECURITY.md`/`README.md`; see [`spike-r1-netns.md`](spike-r1-netns.md) |
 | R2 | Budget-estimate integrity: estimates from caller-declared `max_pages`; sync check-then-record race; failure-path undercount (security delta §3, §7.1) | **FIX in Batch 0.** Server-side estimate derived from the submitted spec (profile/depth/page caps — incl. nested `CrawlSpec.max_pages` and batch URL counts); reservation retained; sync paths brought under the same check. Gates session wiring (Batch 1 entry) | The catastrophic concurrent-submit bypass is closed (Phase 2 MF-3), but a capped principal can still under-reserve and overshoot; sessions multiply the page surface and must not inherit a self-declared estimate | Batch 0 | Derivation contract tests (estimate table over spec shapes) + concurrent over-budget denial test on sync and async paths, green on SQLite and PG (`store-contract.yml`); security re-review record for the delta (see Batch 0) |
 | R3 | Session-wiring Gate B conditions: persistent audit; per-session/per-navigation grants; page content never authorises `evaluate` (Phase 1 Gate-B lineage; security delta §4 residuals) | These conditions **ARE the Batch 1 entry gate** (qualified name: *session-wiring* Gate B — distinct from the Phase 1 render Gate B, which landed for the CLI render path). `session_*` MCP/REST tools stay honest 503 stubs until grants + audit are implemented **and reviewed** | Interactive sessions expose `evaluate` and credentialed contexts — a strictly stronger power than one-shot render, which is what render Gate B covered. No-power-before-review is the standing Phase 2 rule | Batch 1 (entry gate, satisfied inside the batch before any wiring) | Security review record naming the three conditions + contract tests: `evaluate` without grant denied and audited; page-content-injected `evaluate` attempt denied and audited; per-navigation grant expiry/revocation rows in the audit log |
-| R4 | Audit-append failures swallowed (`let _ =` on the DB path); stdio startup authn unaudited; cross-process rotation race (security delta §4, §7.2) | **FIX audit-append visibility + stdio startup authn in Batch 0** — failure becomes visible (logged/metriced/counted), never silent. Rotation race = documented residual **unless** a cheap fix is evident in Batch 0's assessment, in which case the fix and its test land in Batch 0 and the assessment says why it was cheap | Audit that fails silently is fail-open exactly when the DB is distressed — the moment the trail matters most. The rotation race is Low and single-write already prevents line interleaving within a process | Batch 0 | Failure-injection test asserting the counter/log/metric fires (no silent `let _ =` remains on DB audit paths); stdio startup audit-row test. Rotation: either the fix + test, or the recorded assessment + residual text carried to the exit table |
+| R4 | Audit-append failures swallowed (`let _ =` on the DB path); stdio startup authn unaudited; cross-process rotation race (security delta §4, §7.2) | **FIX audit-append visibility + stdio startup authn in Batch 0** — failure becomes visible (logged/metriced/counted), never silent. Rotation race = documented residual **unless** a cheap fix is evident in Batch 0's assessment, in which case the fix and its test land in Batch 0 and the assessment says why it was cheap | Audit that fails silently is fail-open exactly when the DB is distressed — the moment the trail matters most. The rotation race is Low and single-write already prevents line interleaving within a process | Batch 0 | Failure-injection test asserting the counter/log/metric fires (no silent `let _ =` remains on DB audit paths); stdio startup audit-row test. Rotation: either the fix + test, or the recorded assessment + residual text carried to the exit table **Batch 0 outcome:** visibility + stdio fixes landed; rotation race documented residual (no cheap correct fix — assessment in Batch 0 status) |
 | R5 | Real-user U11 run outstanding (Phase 2 criterion 1 UNMET pending a real non-developer run; owner decision D4) | **Owner-arranged human action.** Tracked as a pre-launch owner blocker in §Flags; never automated, never worded as met. Not a code blocker for Batches 0–5 | D4 is an owner decision: a scripted substitute is supporting evidence only, and Phase 2 exit already recorded the criterion UNMET on exactly that basis | Owner (tracked here; no batch owns the code) | Dated real-user run record (protocol, timings, zero-terminal attestation, moderator notes) appended by the owner. CI transcripts never close this row |
 | R6 | Bench corpus only 14 scored pages vs exit criterion F1 on the 60-target suite (Phase 1 exit table criterion 1) | **Corpus expansion is in-scope Phase 3 work** (Batch 3, the ladder batch), with suite-composition rules stated up front: **no invented fields** (scorer asserts invented = 0); targets **frozen before scoring** (manifest recorded before any scored run); heuristic-learning train/held-out split disjoint per `testing-and-benchmarks.md` | F1 ≥ 0.95 over 14 pages would prove almost nothing; the suite must be composed and frozen before it can gate anything, or scores can be fitted to the corpus | Batch 3 | Frozen corpus manifest + rights ledger (`bench/corpora/`) committed before the first scored run; `bench-exit.yml` run with the F1/invented-field table recorded in Batch 3 status |
-| R7 | Store writer bottleneck (Phase 1 residual: store was ~93% of phased worker-ms at the 86 pps attempt-1 baseline; after the R3 optimisation it is ~38% of phased time at 154.93 pps median — figures as recorded in `docs/phase1/PHASE1.md`) | **Measure in Batch 0** on the current head; fix only if a scoped, evidenced improvement exists — otherwise carry as a measured residual **with numbers** into the exit evidence | The 93% figure is the pre-optimisation baseline and must not be quoted as current; throughput is a §6 release gate (≥98% of previous release), so the number needs re-baselining before session write loads are added on top | Batch 0 | Bench artefact with phase split on the Batch 0 head + recorded decision (fix with before/after runs, or carried residual with the numbers stated) |
+| R7 | Store writer bottleneck (Phase 1 residual: store was ~93% of phased worker-ms at the 86 pps attempt-1 baseline; after the R3 optimisation it is ~38% of phased time at 154.93 pps median — figures as recorded in `docs/phase1/PHASE1.md`) | **Measure in Batch 0** on the current head; fix only if a scoped, evidenced improvement exists — otherwise carry as a measured residual **with numbers** into the exit evidence | The 93% figure is the pre-optimisation baseline and must not be quoted as current; throughput is a §6 release gate (≥98% of previous release), so the number needs re-baselining before session write loads are added on top | Batch 0 | Bench artefact with phase split on the Batch 0 head + recorded decision (fix with before/after runs, or carried residual with the numbers stated) **Batch 0 outcome:** measured at `42da35a`, median 192.82 pps over 3 runs, store 91–94% of top-level phased worker-ms; carried as measured residual (see Batch 0 status) |
 | R8 | WSL2 clock: met on the native-fs clone path (192 s), unmet on the 9p source-build path (Phase 1 criterion 4) | **Claim boundary stays as recorded.** Re-verify cheaply only if the Batch 6 clean-machine demo touches WSL2 claims; otherwise carried without further work | The boundary is already honestly worded; re-litigating it costs a spike slot for no claim gained | Batch 6 (only if triggered) | If triggered: clean-machine demo transcript with the WSL2 leg timed, boundary reworded or confirmed. If not: the row is restated verbatim in the exit table |
 | R9 | Sync-scrape snapshots owner-visible-only (no job attribution); dataset entity metadata store-wide readable (security delta §2, §7.5) | **Accepted documented boundaries, carried.** Binding forward constraint: session-created snapshots **MUST** carry session/principal attribution by design — no new invisibility class may be created by Batch 1 | Both boundaries fail closed or expose only metadata names/counts, and were accepted at Phase 2 sign-off. But a *new* surface (sessions) has no excuse to repeat the attribution gap | Batch 1 (constraint); carried residual at exit | Contract test: a session-created snapshot is recall-visible to its creating principal under scoped queries (own-corpus wording honoured), and foreign-principal recall still returns nothing |
 | R10 | Plaintext webhook secrets at rest; operator-configured PG/S3 TLS; export whole-file memory read; DB `-wal`/`-shm` perms window; Studio CSP `unsafe-inline` bootstrap (security delta §5–§7) | **Accepted documented tradeoffs, carried.** Revisit only if a batch touches that code for other reasons (touch-decision recorded in that batch's status). Vault work (Batch 2) must **NOT** silently absorb webhook-secret migration without explicit scope | Each is bounded, documented, and was accepted at sign-off; opportunistic fixes attached to unrelated batches are how unreviewed crypto migrations happen | Owning batch if touched; otherwise exit table | Touch log entries in batch status sections (touched → revisit decision recorded; untouched → row restated at exit). Any Batch 2 webhook-secret proposal requires its own scoped security review record |
 | R11 | Trademark clearance outstanding (owner; pre-publication gate — `docs/phase0/publishing-names.md`) | **Blocks PyPI/npm/crates/Docker publication**, and therefore the "pip install nyx" leg of exit criterion 4 *as a published claim*. Batch 6 must script the demo against a **locally built wheel/SDK install** and record the publish leg as gated on R11 | Names are decided (`nyx-py`, `@nyx-js/sdk`, `nyx-*`, `shinzero/nyx`; bare `nyx` is taken) but professional clearance is an owner-side legal gate no CI run can discharge | Owner (gate); Batch 6 (demo scripting) | Owner-recorded clearance decision (dated) closes the gate. Batch 6 evidence shows the local-wheel leg green and the publish leg explicitly marked gated — never worded as shipped |
-| R12 | Screencast capability unprobed (live-view claim boundary; Phase 1 inventory: `screencast` flag false) | **Batch 0 probe with pre-registered pass/fail criteria.** Live-view work (Batch 5) claims only what the probe proves, per the AGENTS.md cell-claim rule | Live view is an exit-adjacent headline feature built on an unprobed capability; probing first is what keeps Batch 5 from designing against an assumption (incl. any BiDi screencast assumption, which is forbidden without probe evidence) | Batch 0 (probe); Batch 5 (claims bounded by it) | Probe record (pinned Chromium build, criteria stated before the run, frames/ack-flow verdicts) + `s3-spike.yml` run IDs; capability assertions in contract tests match the probe verdict exactly |
+| R12 | Screencast capability unprobed (live-view claim boundary; Phase 1 inventory: `screencast` flag false) | **Batch 0 probe with pre-registered pass/fail criteria.** Live-view work (Batch 5) claims only what the probe proves, per the AGENTS.md cell-claim rule | Live view is an exit-adjacent headline feature built on an unprobed capability; probing first is what keeps Batch 5 from designing against an assumption (incl. any BiDi screencast assumption, which is forbidden without probe evidence) | Batch 0 (probe); Batch 5 (claims bounded by it) | Probe record (pinned Chromium build, criteria stated before the run, frames/ack-flow verdicts) + `s3-spike.yml` run IDs; capability assertions in contract tests match the probe verdict exactly **Batch 0 outcome: PARTIAL PASS** — run 50024302727, 52 ack-flow-controlled frames/65.2 s, envelope in [`probe-r12-screencast.md`](probe-r12-screencast.md); flag stays false until Batch 5 impl |
 
 ## Locked constraints (do not relitigate)
 
@@ -644,9 +644,131 @@ Verdicts once recorded are annotated, never rewritten. The Phase 3 exit
 declaration is appended only after chief arbitration on the Batch 6
 evidence table — this plan's author does not pre-write it.
 
-### Batch 0 status
+### Batch 0 status — complete (17 December 2026)
 
-_Not started — plan authored 16 December 2026._
+**R2 — budget-estimate integrity: FIXED** (gates Batch 1 entry).
+Server-side estimator `nyx_jobs::estimate_from_spec(op, spec)`
+(`crates/nyx-jobs/src/lib.rs:pure`, exported) derives the hold from
+the submitted spec — distinct-seed/URL floor, depth-0 and batch
+hard-cap ceilings, engine defaults (absent `max_pages` = 100,
+absent `depth` = 3, declared 0 = unbounded) — never from declared
+`max_pages` alone; nested `{spec: …}` wrappers unwrapped.
+Atomic reservation/reconcile retained. Failure/cancel/claim-reject
+paths settle to frontier actuals (done / done+failed) instead of
+refunding the whole hold, and usage-record failures log at error
+level. Sync scrape/map/extract (REST + MCP) moved from
+check-then-record to `try_reserve_budget` before execution,
+reconciled to actuals on success and counted on failure; recorded
+irreducible remainder: `MapResult` carries no fetch counters, so
+redirect/robots requests beyond the first stay uncounted there.
+Commits: `b53bc7d` (estimator + sync reservation + actuals),
+`b399f15` (CI fmt/type fixes), `41dba02` (clippy lifetime).
+Tests: `budget_estimate` (8 derivation cases incl. declared-low
+floor, declared-high depth-0 ceiling, nested wrapper, engine
+defaults, unbounded 0, batch URL pricing);
+`declared_low_max_pages_cannot_under_reserve`,
+`declared_high_max_pages_clipped_at_spec_ceiling`,
+`failed_job_records_actual_usage_incurred` (jobs_service),
+`concurrent_sync_extracts_admit_exactly_cap_many` (server
+budget_sync). Existing Phase 2 budget tests unchanged in
+assertion (specs there already priced identically under the new
+derivation). Store-contract (Postgres leg) green at `a8f6e5b`:
+run [50024313890](https://github.com/20Youssef10/nyx/actions/runs/50024313890).
+
+**R4 — audit visibility: FIXED (visibility + stdio); rotation
+race documented residual.** `PrincipalService::audit` now counts
+every append failure (`audit_failure_count()`) and logs it at
+error level before propagating; new `audit_best_effort` replaces
+all 19 `let _ = …audit(…)` swallows across `nyx-server` (5),
+`nyx-mcp` (8), `nyx-jobs` (5), `nyx-cli` (1) — no silent swallow
+remains on DB audit paths (grep-verified). `nyx-server` `/metrics`
+gains `nyx_audit_dropped_total` from the counter. Stdio startup
+authentication audited in `nyx_cli::mcp_principal`: `authn.success`
+(agent/owner) and `authn.failure` (missing/unknown/revoked/
+owner-via-agent/TTY) rows, target `mcp.stdio`. Rotation
+cross-process race: **documented residual, not fixed** — assessed
+in Batch 0: a correct fix needs an inter-process lock protocol on
+the shared audit file; in-process serialisation (mutex + single
+`write_all`) already prevents line interleaving, and the
+supported topology is one sink file per long-lived personality.
+Residual text added at `FileAuditSink` (`nyx-render`) and carried
+to the exit table. Commits: `0cd0958`, `b399f15` (fmt).
+Tests: `audit_append_failures_are_counted_never_silent`
+(injected failing `AuthStore` sink; nyx-jobs `audit_visibility`),
+`stdio_principal_resolution_success_and_failure_are_audited`
+(nyx-cli `mcp_stdio_audit`).
+
+**R1 — netns UDP containment spike: ENVIRONMENT-INCAPABLE**
+(pre-registered criteria in [`spike-r1-netns.md`](spike-r1-netns.md),
+copied from architecture.md §7.1 before running; criteria
+unchanged). Runs 49781647768 (attempt 1: wrapper `NYX_IN_NS`
+stripped by `sudo` — harness loop diagnosed and fixed in
+`a8f6e5b`) and 50024302727 (attempt 2: Chrome starts in-netns and
+prints its DevTools line, host connection to the veth peer
+`ws://10.99.0.2:<port>` refused, os error 111). Positive control
+leaked 6 packets on both attempts (counting proven); 0 of 3
+isolated trials were measurable. Both Batch 0 dispatches spent.
+`network_isolated` stays **false**; TCP-only non-claim landed in
+`SECURITY.md` Scope notes + `README.md`. Environment that could
+prove it: netns-capable Linux host/self-hosted runner (see spike
+record for named next steps).
+
+**R12 — screencast probe: PARTIAL PASS** (criteria in
+[`probe-r12-screencast.md`](probe-r12-screencast.md), copied from
+architecture.md §7.2 before running). Run 50024302727 (attempt 1,
+49781647768, was a harness sandbox-launch failure, fixed in
+`a8f6e5b`): 52 ack-flow-controlled frames over 65.2 s under the
+production proxy-pointed launch on pinned Chromium 159.0.8154.59,
+0.80 fps as measured (stimulus-bound at 1 DOM mutation/s; maximum
+sustainable fps unmeasured, unclaimed), JPEG 8,452–38,396 bytes
+(mean 28,825; 1280×800, quality 80), ack round-trip mean 0 ms /
+max 2 ms, stream resumed after a 3 s slow-consumer pause. Batch 5
+claims only this measured envelope; `Capabilities.screencast`
+stays false until the Batch 5 trait implementation lands.
+(`architecture.md` §7.2 outcome recorded.)
+
+**R7 — store measurement: CARRIED AS MEASURED RESIDUAL** (no fix
+attempted in Batch 0; no scoped improvement with before/after
+evidence presented itself within Batch 0 scope). NyxBench
+throughput (60 s window, 30 s warmup, 8 workers, zero-delay
+profile) at `42da35a`, three dispatch runs — artefact
+`nyxbench-throughput-<run>`, `results.json` phase split:
+
+| Run | pps | pages | fetch ms | store ms | store share* | tx/page | claim/page | blob/page |
+|---|---|---|---|---|---|---|---|---|
+| [49781660810](https://github.com/20Youssef10/nyx/actions/runs/49781660810) | 183.97 | 11,080 | 33,970 | 356,224 | 91.3% | 31.78 | 6.63 | 0.03 |
+| [49781686379](https://github.com/20Youssef10/nyx/actions/runs/49781686379) | 192.82 | 11,560 | 24,557 | 369,727 | 93.8% | 31.62 | 5.51 | 0.04 |
+| [49818739603](https://github.com/20Youssef10/nyx/actions/runs/49818739603) | 206.33 | 12,376 | 27,247 | 361,594 | 93.0% | 28.76 | 5.59 | 0.16 |
+
+Median-of-3 (runs): **192.82 pps** (vs post-R3 Phase 1 median
+154.93 pps, different runner CPUs). *Share = top-level `store`
+phase_ms ÷ (fetch+extract+store+other) phase_ms — the same
+definition behind the Phase 1 attempt-1 "93%" figure. The
+superseded "~38% post-R3" figure is **not reproduced** under this
+definition and must not be quoted as current; like-for-like
+subcounter sums per page are ~35–38 worker-ms now (tx ~29–32,
+claim ~5.5–6.6, blob ~0 from rename-only blobs) vs ~47.8 post-R3
+(blob 22.1 / claim 17.9 / tx 7.8) — blob and claim costs fell,
+tx dominates. Decision: **carry as measured residual into the
+exit evidence** with these numbers; the store write path remains
+the standing bottleneck (~29–32 worker-ms/page in tx).
+
+**Batch 0 evidence:** Rust CI green at `a8f6e5b` (run
+[50023357993](https://github.com/20Youssef10/nyx/actions/runs/50023357993):
+lint/test/msrv/gen all success; earlier reds were fmt/clippy
+cascades plus one real compile error in the new sync extract
+error wrap, fixed in `b399f15` — named here per close-out
+discipline). Store-contract green (above). `s3-spike.yml` runs
+49781647768 / 50024302727 are red by design on the legacy legs
+(main-leg WebRTC leak, 6 packets) — verdicts above are read from
+the R1/R12 markers, not the job colour.
+
+**Remaining for Batch 1 entry:** security delta re-review of
+R2+R4 (separate record; Batch 1 waits on it plus the
+session-wiring Gate B conditions). Residuals carried: R1
+environment-incapable (non-claim shipped), R4 rotation race
+(documented), R7 measured residual (numbers above), sync-map
+request-counting remainder (documented in code).
 
 ### Batch 1 status
 
