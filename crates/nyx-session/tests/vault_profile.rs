@@ -124,17 +124,10 @@ impl SessionDriver for FakeDriver {
     async fn hover(&mut self, _t: &Target) -> Result<(), nyx_render::RenderError> {
         Ok(())
     }
-    async fn scroll(
-        &mut self,
-        _s: &nyx_iface::ScrollSpec,
-    ) -> Result<(), nyx_render::RenderError> {
+    async fn scroll(&mut self, _s: &nyx_iface::ScrollSpec) -> Result<(), nyx_render::RenderError> {
         Ok(())
     }
-    async fn press_key(
-        &mut self,
-        _k: &str,
-        _m: &[String],
-    ) -> Result<(), nyx_render::RenderError> {
+    async fn press_key(&mut self, _k: &str, _m: &[String]) -> Result<(), nyx_render::RenderError> {
         Ok(())
     }
     async fn wait_for(
@@ -175,7 +168,11 @@ impl SessionDriver for FakeDriver {
         &mut self,
         cookies: &[CookieRecord],
     ) -> Result<(), nyx_render::RenderError> {
-        self.0.cookies.lock().unwrap().extend(cookies.iter().cloned());
+        self.0
+            .cookies
+            .lock()
+            .unwrap()
+            .extend(cookies.iter().cloned());
         Ok(())
     }
     async fn import_local_storage(
@@ -617,9 +614,7 @@ async fn profile_mount_roundtrip_isolation_and_cdp_hard_deny() {
         .close_session(
             &agent_a,
             &info1.id,
-            &nyx_iface::CloseSessionRequest {
-                save_profile: true,
-            },
+            &nyx_iface::CloseSessionRequest { save_profile: true },
         )
         .await
         .unwrap();
@@ -767,14 +762,12 @@ async fn crash_replay_skips_credential_and_evaluate_with_gaps() {
         vec![SENTINEL.to_string()]
     );
     // Kill the driver mid-session (harness kill + supervisor hook).
-    h.drivers.lock().unwrap()[0].dead.store(true, Ordering::SeqCst);
+    h.drivers.lock().unwrap()[0]
+        .dead
+        .store(true, Ordering::SeqCst);
     h.service.crash_session(&agent, &info.id).await.unwrap();
 
-    let report = h
-        .service
-        .recover_session(&agent, &info.id)
-        .await
-        .unwrap();
+    let report = h.service.recover_session(&agent, &info.id).await.unwrap();
     // Declared-safe actions replayed in order through the act path.
     assert!(
         report.replayed_kinds.contains(&"navigate".to_string()),

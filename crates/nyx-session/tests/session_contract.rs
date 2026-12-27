@@ -700,9 +700,7 @@ async fn profile_storage_roundtrip_and_credential_fill_contract() {
         .close_session(
             &owner,
             &info1.id,
-            &nyx_iface::CloseSessionRequest {
-                save_profile: true,
-            },
+            &nyx_iface::CloseSessionRequest { save_profile: true },
         )
         .await
         .unwrap();
@@ -799,10 +797,7 @@ async fn profile_storage_roundtrip_and_credential_fill_contract() {
         !export.yaml.contains(SENTINEL),
         "sentinel leaked into recording export"
     );
-    assert!(export
-        .gaps
-        .iter()
-        .any(|g| g.action == "fill_credential"));
+    assert!(export.gaps.iter().any(|g| g.action == "fill_credential"));
     use nyx_store::AuthStore as _;
     let audit = store.list_audit(500).await.unwrap();
     let audit_text: String = audit
@@ -830,7 +825,11 @@ async fn profile_storage_roundtrip_and_credential_fill_contract() {
         "sentinel leaked into element dump: {dump_json}"
     );
     let _ = service
-        .close_session(&owner, &info2.id, &nyx_iface::CloseSessionRequest::default())
+        .close_session(
+            &owner,
+            &info2.id,
+            &nyx_iface::CloseSessionRequest::default(),
+        )
         .await
         .unwrap();
     let _ = std::fs::remove_dir_all(db.parent().unwrap());

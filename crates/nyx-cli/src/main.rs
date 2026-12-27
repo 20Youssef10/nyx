@@ -1635,10 +1635,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            ProfileCommand::Grant {
-                profile,
-                principal,
-            } => {
+            ProfileCommand::Grant { profile, principal } => {
                 let db_path = nyx_cli::default_db_path();
                 match nyx_cli::profile_grant_cli(&db_path, &profile, &principal).await {
                     Ok(meta) => {

@@ -3355,9 +3355,10 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                     obj
                 })
                 .collect();
-            let params: SetCookiesParams =
-                serde_json::from_value(serde_json::json!({ "cookies": params_json }))
-                    .map_err(|e| RenderError::NavigationFailed(format!("setCookies params: {e}")))?;
+            let params: SetCookiesParams = serde_json::from_value(
+                serde_json::json!({ "cookies": params_json }),
+            )
+            .map_err(|e| RenderError::NavigationFailed(format!("setCookies params: {e}")))?;
             page.execute(params)
                 .await
                 .map_err(|e| RenderError::NavigationFailed(format!("setCookies: {e}")))?;

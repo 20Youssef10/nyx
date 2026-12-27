@@ -942,7 +942,7 @@ pub struct ElementDump {
 /// One cookie in a profile storage-state snapshot (Batch 2). Cookie
 /// values can carry session tokens: values live only inside sealed
 /// profile state at rest and are never logged by the session layer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CookieRecord {
     /// Cookie name.
@@ -984,7 +984,7 @@ pub struct LocalStorageEntry {
 /// + localStorage restore only; IndexedDB is experimental-only and
 /// is **not** part of this shape). Export captures all cookies plus
 /// the localStorage of the page's current origin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct StorageState {
     /// Snapshot format version (1).

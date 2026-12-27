@@ -1075,7 +1075,9 @@ async fn profiles_grant(
         )
         .await;
     state.metrics.requests.fetch_add(1, Ordering::Relaxed);
-    Ok(Json(serde_json::json!({ "granted": true, "profile_id": id })))
+    Ok(Json(
+        serde_json::json!({ "granted": true, "profile_id": id }),
+    ))
 }
 
 fn not_found(op: &str, what: &str) -> ApiErrorResponse {

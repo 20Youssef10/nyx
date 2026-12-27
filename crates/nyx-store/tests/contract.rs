@@ -701,7 +701,12 @@ async fn fresh_schema_version_is_current() {
                 vec![1, 2, 3, 4, 5, 6, 7, 8],
                 "fresh SQLite DB must apply v1..=v8 in order"
             );
-            for table in ["vault_meta", "vault_secrets", "profiles", "profile_principals"] {
+            for table in [
+                "vault_meta",
+                "vault_secrets",
+                "profiles",
+                "profile_principals",
+            ] {
                 let name: Option<String> = sqlx::query_scalar(
                     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
                 )

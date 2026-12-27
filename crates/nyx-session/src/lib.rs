@@ -168,7 +168,9 @@ impl SessionError {
     pub fn status(&self) -> u16 {
         match self.code() {
             "not_found" => 404,
-            "authz_scope_missing" | "authn_failed" | "credential_origin_mismatch"
+            "authz_scope_missing"
+            | "authn_failed"
+            | "credential_origin_mismatch"
             | "credential_not_found" => 403,
             "configuration_required" => 503,
             "budget_exceeded" => 429,
@@ -975,9 +977,7 @@ where
         let bytes = serde_json::to_vec(&state).map_err(|e| {
             SessionError::InvalidRequest(format!("storage-state encode failed: {e}"))
         })?;
-        Ok(provider
-            .save_profile_state(profile_id, &bytes, now)
-            .await?)
+        Ok(provider.save_profile_state(profile_id, &bytes, now).await?)
     }
 
     /// Create a session: caps, TTL ceilings, grant attenuation, driver
@@ -1297,8 +1297,14 @@ where
         if let Some(meta) = &profile_meta {
             if let Err(e) = self.import_profile_into(&mut driver, meta).await {
                 let _ = driver.close_driver().await;
-                let _ = self.store.set_session_state(&session_id, "failed", now).await;
-                let _ = self.store.revoke_session_grant(&session_id, None, now).await;
+                let _ = self
+                    .store
+                    .set_session_state(&session_id, "failed", now)
+                    .await;
+                let _ = self
+                    .store
+                    .revoke_session_grant(&session_id, None, now)
+                    .await;
                 return Err(e);
             }
         }
@@ -1584,17 +1590,17 @@ where
         session_id: &str,
     ) -> Result<(), SessionError> {
         let rec = self.load_owned(actor, session_id).await?;
-        if matches!(
-            SessionState::from_stored(&rec.state),
-            SessionState::Closed
-        ) {
+        if matches!(SessionState::from_stored(&rec.state), SessionState::Closed) {
             return Err(SessionError::Closed);
         }
         let now = now_unix();
         if let Some(mut entry) = self.live.lock().await.remove(session_id) {
             let _ = entry.driver.close_driver().await;
         }
-        let _ = self.store.set_session_state(session_id, "crashed", now).await;
+        let _ = self
+            .store
+            .set_session_state(session_id, "crashed", now)
+            .await;
         self.audit_row(
             &actor.id,
             "session.crash",
@@ -2837,11 +2843,9 @@ where
 /// only — a value never exists at this layer.
 fn credential_parts(action: &SessionAction) -> (Target, String, String) {
     match action {
-        SessionAction::FillCredential {
-            target,
-            alias,
-            key,
-        } => (target.clone(), alias.clone(), key.clone()),
+        SessionAction::FillCredential { target, alias, key } => {
+            (target.clone(), alias.clone(), key.clone())
+        }
         SessionAction::Fill {
             target,
             selector,
