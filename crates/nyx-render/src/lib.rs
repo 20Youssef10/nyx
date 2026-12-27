@@ -3184,10 +3184,13 @@ impl ChromiumCdpRuntime {
         &mut self,
         t: &nyx_iface::Target,
     ) -> Result<chromiumoxide::Element, RenderError> {
+        // `Page` is Clone (an Arc handle internally); take a clone so
+        // the Ref arm can re-dump (&mut self) without a live borrow.
         let page = self
             .page
             .as_ref()
-            .ok_or(RenderError::UnsupportedCapability("no page loaded"))?;
+            .ok_or(RenderError::UnsupportedCapability("no page loaded"))?
+            .clone();
         match t {
             nyx_iface::Target::Css { selector } => page
                 .find_element(selector.as_str())
