@@ -7,6 +7,9 @@
 //! therefore carries trait/type definitions and nothing else — no engine
 //! dependencies beyond `nyx-iface` types (architecture §2).
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use nyx_iface::ExtractSpec;
 
 /// Outcome of one strategy-slot attempt. `None`-equivalent exhaustion of
@@ -24,7 +27,7 @@ pub enum SlotOutcome {
 /// The internal strategy slot. Implementations are chosen by
 /// `ExtractSpec.strategy == "plugin:<id>"` in v1; the same trait shape is
 /// what the v2 WASM host will expose across the component boundary.
-pub trait StrategySlot {
+pub trait StrategySlot: Send + Sync {
     /// Stable slot identifier (the `<id>` in `plugin:<id>`, and the
     /// `strategy` stamp written into provenance).
     fn id(&self) -> &'static str;
@@ -36,4 +39,51 @@ pub trait StrategySlot {
     /// (determinism contract, api-spec §10) and must never invent fields
     /// that are absent from the page.
     fn extract(&self, html: &str, spec: &ExtractSpec) -> SlotOutcome;
+}
+
+/// In-process registry of strategy slots for one host (Batch 3,
+/// FR-43a internal slot only). Registration is a host/composition
+/// act — there is no loading, discovery, or enablement path in v1:
+/// an unregistered `plugin:<id>` is `configuration_required` at
+/// the extraction layer, never a silent miss. The map is a
+/// `BTreeMap`, so id listings are sorted and deterministic.
+#[derive(Default)]
+pub struct StrategySlotRegistry {
+    slots: BTreeMap<String, Arc<dyn StrategySlot>>,
+}
+
+impl StrategySlotRegistry {
+    /// An empty registry (the v1 default: every `plugin:<id>`
+    /// honestly unavailable until a host registers an internal
+    /// implementation).
+    pub fn new() -> Self {
+        StrategySlotRegistry {
+            slots: BTreeMap::new(),
+        }
+    }
+
+    /// Register one slot implementation under its stable `id()`.
+    /// Returns the id. Re-registering an id replaces the entry
+    /// (host composition, not page-driven — never reachable from
+    /// page content).
+    pub fn register(&mut self, slot: Arc<dyn StrategySlot>) -> String {
+        let id = slot.id().to_string();
+        self.slots.insert(id.clone(), slot);
+        id
+    }
+
+    /// Resolve `plugin:<id>` to its registered implementation.
+    pub fn get(&self, id: &str) -> Option<Arc<dyn StrategySlot>> {
+        self.slots.get(id).cloned()
+    }
+
+    /// Whether `id` is registered.
+    pub fn contains(&self, id: &str) -> bool {
+        self.slots.contains_key(id)
+    }
+
+    /// Registered slot ids, sorted (deterministic).
+    pub fn ids(&self) -> Vec<String> {
+        self.slots.keys().cloned().collect()
+    }
 }

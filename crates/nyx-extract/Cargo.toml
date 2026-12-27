@@ -11,7 +11,13 @@ description = "Nyx extraction pipeline: sanitise -> readability -> markdown, ext
 [dependencies]
 scraper.workspace = true
 ego-tree.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+nyx-plugin-api = { path = "../nyx-plugin-api" }
+
+[dev-dependencies]
+nyx-iface = { path = "../nyx-iface" }
 
 [lints]
 workspace = true

@@ -1,26 +1,43 @@
-//! `nyx-extract` — content pipeline (Phase 1 v0 slice).
+//! `nyx-extract` — content pipeline and the deterministic
+//! extraction ladder (extraction-spec §3, Phase 3 Batch 3).
 //!
-//! Pipeline (extraction-spec): sanitize → readability → Markdown. Phase 1
-//! v0 implements: script/style/boilerplate stripping, main-content region
-//! selection (article/main/content heuristics), block+inline Markdown
-//! rendering (emphasis, links, lists, tables, code), metadata and link
-//! extraction. The deterministic extraction ladder proper (css/xpath →
-//! jsonld → …) lands on top of this in Phase 1 proper; the Phase 0
-//! [`toy_title`] harness plumbing below is retained for the golden-file
-//! contract test.
+//! Pipeline (extraction-spec): sanitize → readability → Markdown.
+//! The ladder rungs, in `auto` precedence order, are
+//! `css → xpath → jsonld → semantic → heuristic` (a pinned recipe;
+//! see [`Recipe`]) `→ llm:` (Batch 4, honestly unavailable here)
+//! `→ plugin:` (the FR-43a internal slot, [`StrategySlotRegistry`]).
+//! Every rung in this crate is a **pure function** of
+//! `(snapshot bytes, schema, options incl. recipe/plugin hashes,
+//! pipeline_version)` — same inputs, byte-identical output, no
+//! clocks, no RNG, no iteration-order nondeterminism (schema
+//! fields are processed in canonical sorted order, JSON-LD object
+//! traversal is key-sorted, semantic candidate claims are totally
+//! ordered by `(score desc, field, node path)`). Heuristic
+//! template *learning* is the separate meta-op [`learn_recipe`]:
+//! it consumes a frozen snapshot set and emits a versioned recipe
+//! artefact; applying that artefact at runtime is the pure
+//! `heuristic` rung (extraction-spec §3.2 determinism split).
+//! Missing stays missing (§3.3): no rung invents fields or values.
 //!
 //! Determinism: [`extract`] is a pure function of (html bytes, options,
 //! base URL) — same input, byte-identical Markdown (api-spec §10).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 use ego_tree::NodeRef;
 use scraper::{Html, Node, Selector};
+use sha2::{Digest, Sha256};
+
+/// Plugin-slot registry + trait types (FR-43a internal slot only;
+/// re-exported so ladder callers need not depend on the slot crate
+/// directly).
+pub use nyx_plugin_api::{SlotOutcome, StrategySlot, StrategySlotRegistry};
 
 /// Extraction pipeline version. Golden artefacts are reproducible iff
 /// (snapshot bytes, options incl. recipe/plugin hashes, pipeline version,
 /// deterministic strategy) are identical (api-spec §10).
-pub const PIPELINE_VERSION: &str = "0.2.0-v0";
+pub const PIPELINE_VERSION: &str = "0.3.0";
 
 /// Options mirroring the iface scrape surface (api-spec §3.2).
 #[derive(Debug, Clone)]
@@ -147,13 +164,19 @@ pub fn extract_markdown(html: &str) -> String {
 /// Provenance of one extracted record (mirrors `nyx-iface::Provenance`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordProvenance {
-    /// Strategy that produced the record (`"css"`, `"xpath"`, `"jsonld"`).
+    /// Strategy that produced the record (`"css"`, `"xpath"`,
+    /// `"jsonld"`, `"semantic"`, `"heuristic"`, or `"plugin:<id>"`).
     pub strategy: String,
     /// Selector/locator that matched (first matched field's, for
-    /// css/xpath; the ld+json script selector for jsonld).
+    /// css/xpath; the ld+json script selector for jsonld; the
+    /// winning node's path for semantic; the recipe field's
+    /// selector for heuristic).
     pub selector: Option<String>,
     /// Confidence in `[0, 1]`.
     pub confidence: f64,
+    /// Pinned recipe hash when the `heuristic` rung applied a
+    /// recipe (`None` for every non-recipe strategy).
+    pub recipe_hash: Option<String>,
 }
 
 /// One candidate record from a ladder strategy.
@@ -178,10 +201,18 @@ pub struct ExtractRecordOutcome {
 }
 
 fn schema_fields(schema: &serde_json::Value) -> Vec<(String, serde_json::Value)> {
-    match schema.get("properties").and_then(|p| p.as_object()) {
-        Some(props) => props.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        None => Vec::new(),
-    }
+    // Canonical (sorted) field order, always: serde_json's map may
+    // preserve insertion order under some feature unifications, and
+    // the ladder must be byte-deterministic under every build —
+    // field processing, provenance naming, and failure lists all
+    // read in this order.
+    let mut fields: Vec<(String, serde_json::Value)> =
+        match schema.get("properties").and_then(|p| p.as_object()) {
+            Some(props) => props.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            None => Vec::new(),
+        };
+    fields.sort_by(|a, b| a.0.cmp(&b.0));
+    fields
 }
 
 fn required_fields(schema: &serde_json::Value) -> std::collections::HashSet<String> {
@@ -315,6 +346,7 @@ fn record_from_data(
     strategy: &str,
     confidence: f64,
     selector: Option<String>,
+    recipe_hash: Option<String>,
     data: serde_json::Map<String, serde_json::Value>,
     required: &std::collections::HashSet<String>,
     failures: Vec<String>,
@@ -327,6 +359,7 @@ fn record_from_data(
             strategy: strategy.to_string(),
             selector,
             confidence,
+            recipe_hash,
         },
         validation,
     }
@@ -412,6 +445,7 @@ fn extract_css(
         "css",
         1.0,
         first_selector,
+        None,
         data,
         required,
         failures,
@@ -680,6 +714,7 @@ fn extract_xpath(
         "xpath",
         0.9,
         first_selector,
+        None,
         data,
         required,
         failures,
@@ -696,32 +731,7 @@ fn extract_jsonld(
     required: &std::collections::HashSet<String>,
     schema: &serde_json::Value,
 ) -> Option<Record> {
-    let selector = Selector::parse("script[type=\"application/ld+json\"]").ok()?;
-    let mut objects: Vec<serde_json::Value> = Vec::new();
-    fn collect_objects(value: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
-        match value {
-            serde_json::Value::Object(_) => {
-                out.push(value.clone());
-                if let serde_json::Value::Object(map) = value {
-                    for child in map.values() {
-                        collect_objects(child, out);
-                    }
-                }
-            }
-            serde_json::Value::Array(items) => {
-                for item in items {
-                    collect_objects(item, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    for el in document.select(&selector) {
-        let text: String = el.text().collect();
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
-            collect_objects(&parsed, &mut objects);
-        }
-    }
+    let objects = jsonld_objects(document);
     if objects.is_empty() {
         return None;
     }
@@ -797,6 +807,7 @@ fn extract_jsonld(
         "jsonld",
         0.98,
         Some("script[type=\"application/ld+json\"]".to_string()),
+        None,
         data,
         required,
         failures,
@@ -827,21 +838,1558 @@ fn unwrap_jsonld_value(raw: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Semantic strategy (Batch 3, extraction-spec §3.2 rung 3)
+// ---------------------------------------------------------------------------
+//
+// Contract (pinned): `semantic` is a pure function
+// `(snapshot DOM, schema, pipeline_version) → one candidate record`.
+// "Semantic" here means deterministic readability mapping only —
+// versioned in-code tables and rules, never embeddings, weights,
+// clocks, or RNGs:
+//
+//   * label/value structures: `<dt>`→`<dd>`, `<th>`→`<td>`, a
+//     `<label for>` binding, a `<strong>Label:</strong> value`
+//     run, and leaf text of the form `Label: value`;
+//   * schema.org signals: `itemprop` microdata and `data-field`
+//     attributes matched against field names/aliases
+//     (JSON-LD proper is the preceding `jsonld` rung);
+//   * hook attributes: element `id`/class tokens equal to a field
+//     name or alias;
+//   * table-header mapping: the first data row of a table whose
+//     header cells match field names/aliases (all rows for
+//     `type: "array"` fields);
+//   * heading proximity: the first `<h1>` for title-like fields;
+//   * typed text patterns: currency amounts for price-like
+//     fields, ISO dates for date-like fields, `N/5`-style ratings
+//     for rating-like fields (short leaf text only).
+//
+// Field names and labels are compared after one pinned
+// normalisation (lowercase, camelCase split, `_`/`-`/punctuation
+// folded to spaces, whitespace collapsed) plus a small versioned
+// synonym table. Each candidate carries a fixed confidence by
+// rule kind (label 0.95 … typed pattern 0.70); claims are resolved
+// greedily in the totally-ordered order `(confidence desc, field
+// asc, node path asc)`, one value node serving at most one field.
+// Below-threshold or unmatched fields stay absent — never
+// invented, never null-filled. Record confidence is the mean of
+// the winning per-field scores; provenance `selector` is the
+// winning node's path (`/html/body/...`), never a fabricated
+// selector. Array-typed fields collect schema.org/table/hook
+// candidates; scalar fields take the single best claim.
+
+/// One raw semantic candidate (pre-claim).
+struct SemanticHit<'a> {
+    field: String,
+    text: String,
+    score: f64,
+    path: String,
+    order: usize,
+    node: NodeRef<'a, Node>,
+}
+
+/// Successful semantic claims plus coercion diagnostics.
+struct ClaimedSemantic<'a> {
+    hits: Vec<SemanticHit<'a>>,
+    failures: Vec<String>,
+    coerced_any: bool,
+}
+
+/// Pinned label normalisation: camelCase split, lowercase,
+/// punctuation/underscore folding, whitespace collapse.
+fn normalize_label(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_lower_or_digit = false;
+    for ch in text.chars() {
+        if ch.is_uppercase() && prev_lower_or_digit {
+            out.push(' ');
+        }
+        if ch.is_alphanumeric() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+            prev_lower_or_digit = ch.is_lowercase() || ch.is_numeric();
+        } else {
+            out.push(' ');
+            prev_lower_or_digit = false;
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn compact_label(text: &str) -> String {
+    normalize_label(text).replace(' ', "")
+}
+
+/// Versioned alias table (a constant of `pipeline_version`): the
+/// normalised field name first, then its pinned synonyms.
+fn field_label_forms(field: &str) -> Vec<String> {
+    let primary = normalize_label(field);
+    let synonyms: &[&str] = match compact_label(field).as_str() {
+        "name" | "title" | "headline" => &["title", "name", "headline"],
+        "price" | "cost" | "amount" => &["price", "cost"],
+        "sku" | "itemcode" | "partnumber" | "productcode" => {
+            &["sku", "item code", "part number", "product code", "code"]
+        }
+        "availability" | "stock" | "instock" => &["availability", "in stock", "stock", "status"],
+        "author" | "byline" | "writer" => &["author", "by", "byline", "written by"],
+        "publishedat" | "datepublished" | "published" => {
+            &["published", "published at", "date published", "date"]
+        }
+        "updatedat" | "datemodified" | "modifiedat" | "modified" => &[
+            "updated",
+            "updated at",
+            "last updated",
+            "modified",
+            "date modified",
+        ],
+        "startsat" | "startdate" | "start" => {
+            &["starts", "start", "starts at", "start date", "date", "when"]
+        }
+        "location" | "venue" | "place" => &["location", "venue", "place", "where"],
+        "organizer" | "organiser" | "host" => &["organizer", "organiser", "host"],
+        "rating" | "score" => &["rating", "score", "stars"],
+        "category" | "section" | "topic" => &["category", "section", "topic"],
+        "version" | "release" => &["version", "release"],
+        "preptime" | "preparationtime" => &["prep", "prep time", "preparation time", "preparation"],
+        "servings" | "serves" | "yield" => &["servings", "serves", "yield"],
+        "duration" | "runtime" => &["duration", "runtime", "length"],
+        "difficulty" | "level" => &["difficulty", "level"],
+        "audience" => &["audience", "for"],
+        "description" | "summary" | "abstract" => &["description", "summary", "abstract"],
+        _ => &[],
+    };
+    let mut forms: Vec<String> = vec![primary];
+    for synonym in synonyms {
+        let form = normalize_label(synonym);
+        if !forms.contains(&form) {
+            forms.push(form);
+        }
+    }
+    forms
+}
+
+fn node_path(node: NodeRef<Node>) -> String {
+    let mut chain: Vec<NodeRef<Node>> = Vec::new();
+    let mut current = Some(node);
+    while let Some(n) = current {
+        chain.push(n);
+        current = n.parent();
+    }
+    chain.reverse();
+    let mut segments: Vec<String> = Vec::new();
+    for n in &chain {
+        let Some(tag) = tag_of(*n) else {
+            continue;
+        };
+        match n.parent() {
+            Some(parent) => {
+                let mut total = 0usize;
+                let mut pos = 0usize;
+                for sibling in parent.children() {
+                    if tag_of(sibling).as_deref() == Some(tag.as_str()) {
+                        total += 1;
+                        if sibling.id() == n.id() {
+                            pos = total;
+                        }
+                    }
+                }
+                if total > 1 {
+                    segments.push(format!("{tag}[{pos}]"));
+                } else {
+                    segments.push(tag);
+                }
+            }
+            None => segments.push(tag),
+        }
+    }
+    format!("/{}", segments.join("/"))
+}
+
+fn candidate_value_text(node: NodeRef<Node>, tag: &str) -> String {
+    match tag {
+        "time" => attr_of(node, "datetime")
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| node_text(node)),
+        "meta" => attr_of(node, "content").unwrap_or_else(|| node_text(node)),
+        "input" => attr_of(node, "value").unwrap_or_else(|| node_text(node)),
+        _ => node_text(node),
+    }
+}
+
+fn first_following_element(
+    parent: NodeRef<Node>,
+    after: NodeRef<Node>,
+    want_tag: &str,
+) -> Option<NodeRef<Node>> {
+    let mut seen = false;
+    for child in parent.children() {
+        if !seen {
+            if child.id() == after.id() {
+                seen = true;
+            }
+            continue;
+        }
+        if matches!(child.value(), Node::Element(_)) {
+            if tag_of(child).as_deref() == Some(want_tag) {
+                return Some(child);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn is_leaf_element(node: NodeRef<Node>) -> bool {
+    node.children()
+        .all(|c| !matches!(c.value(), Node::Element(_)))
+}
+
+/// Currency amount at the whole of a short leaf text: returns the
+/// bare numeric token (commas removed) or `None`.
+fn match_price_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 40 {
+        return None;
+    }
+    let mut tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let is_code = |t: &str| matches!(t.to_uppercase().as_str(), "USD" | "GBP" | "EUR");
+    if tokens.len() > 1 && is_code(tokens[0]) {
+        tokens.remove(0);
+    }
+    if tokens.len() > 1 && is_code(tokens[tokens.len() - 1]) {
+        tokens.pop();
+    }
+    if tokens.len() != 1 {
+        return None;
+    }
+    let token = tokens[0]
+        .trim()
+        .trim_start_matches(['£', '$', '€', '¥'])
+        .trim_end_matches(['£', '$', '€', '¥']);
+    if token.is_empty()
+        || !token
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | '-'))
+        || !token.chars().any(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let cleaned: String = token.chars().filter(|c| *c != ',').collect();
+    cleaned.parse::<f64>().ok().filter(|n| n.is_finite())?;
+    Some(cleaned)
+}
+
+fn iso_date_prefix(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let head: String = trimmed.chars().take(10).collect();
+    let bytes: Vec<char> = head.chars().collect();
+    if bytes.len() != 10
+        || bytes[4] != '-'
+        || bytes[7] != '-'
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    {
+        return None;
+    }
+    let month: u32 = head[5..7].parse().ok()?;
+    let day: u32 = head[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(head)
+}
+
+fn match_rating_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 40 {
+        return None;
+    }
+    let token: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if token.is_empty() || token == "." {
+        return None;
+    }
+    let rest = &trimmed[token.len()..];
+    let lower = rest.to_lowercase();
+    if rest.contains("/5")
+        || lower.contains("star")
+        || lower.contains("out of 5")
+        || rest.contains('★')
+    {
+        token.parse::<f64>().ok().filter(|n| n.is_finite())?;
+        Some(token)
+    } else {
+        None
+    }
+}
+
+fn semantic_hits<'a>(
+    document: &'a Html,
+    fields: &[(String, serde_json::Value)],
+) -> Vec<SemanticHit<'a>> {
+    let star = Selector::parse("*").expect("static selector");
+    let elements: Vec<NodeRef<Node>> = document.select(&star).map(|el| *el).collect();
+    // id -> first element in document order (label-for binding).
+    let mut by_id: BTreeMap<String, NodeRef<Node>> = BTreeMap::new();
+    for node in &elements {
+        if let Some(id) = attr_of(*node, "id") {
+            if !id.is_empty() {
+                by_id.entry(id).or_insert(*node);
+            }
+        }
+    }
+    let aliases: Vec<(String, Vec<String>, serde_json::Value)> = fields
+        .iter()
+        .map(|(name, prop)| (name.clone(), field_label_forms(name), prop.clone()))
+        .collect();
+    let mut hits: Vec<SemanticHit<'a>> = Vec::new();
+    let mut order = 0usize;
+    let mut push = |hits: &mut Vec<SemanticHit<'a>>,
+                    order: &mut usize,
+                    field: &str,
+                    text: String,
+                    score: f64,
+                    node: NodeRef<'a, Node>| {
+        if text.trim().is_empty() {
+            return;
+        }
+        let hit = SemanticHit {
+            field: field.to_string(),
+            text,
+            score,
+            path: node_path(node),
+            order: *order,
+            node,
+        };
+        *order += 1;
+        hits.push(hit);
+    };
+    let matches_label = |forms: &[String], label: &str| -> bool {
+        let normalized = normalize_label(label.trim_end_matches(':'));
+        forms.iter().any(|f| f == &normalized)
+    };
+
+    for node in &elements {
+        let node = *node;
+        let Some(tag) = tag_of(node) else {
+            continue;
+        };
+        if matches!(tag.as_str(), "script" | "style" | "noscript") {
+            continue;
+        }
+        // Schema.org microdata + data-field hooks.
+        for (attr, score) in [("itemprop", 0.92f64), ("data-field", 0.93f64)] {
+            if let Some(raw) = attr_of(node, attr) {
+                for (field, forms, _prop) in &aliases {
+                    if matches_label(forms, &raw) {
+                        push(
+                            &mut hits,
+                            &mut order,
+                            field,
+                            candidate_value_text(node, &tag),
+                            score,
+                            node,
+                        );
+                    }
+                }
+            }
+        }
+        // id / class hook tokens.
+        let id_tokens: Vec<String> = attr_of(node, "id").map(|v| vec![v]).unwrap_or_default();
+        let class_tokens: Vec<String> = attr_of(node, "class")
+            .map(|v| v.split_whitespace().map(str::to_string).collect())
+            .unwrap_or_default();
+        for (field, forms, _prop) in &aliases {
+            if id_tokens
+                .iter()
+                .any(|t| forms.contains(&normalize_label(t)))
+            {
+                push(
+                    &mut hits,
+                    &mut order,
+                    field,
+                    candidate_value_text(node, &tag),
+                    0.90,
+                    node,
+                );
+            }
+            if class_tokens
+                .iter()
+                .any(|t| forms.contains(&normalize_label(t)))
+            {
+                push(
+                    &mut hits,
+                    &mut order,
+                    field,
+                    candidate_value_text(node, &tag),
+                    0.88,
+                    node,
+                );
+            }
+        }
+        // Definition list: <dt> label, following <dd> value.
+        if tag == "dt" {
+            if let Some(parent) = node.parent() {
+                if let Some(dd) = first_following_element(parent, node, "dd") {
+                    let label = node_text(node);
+                    for (field, forms, _prop) in &aliases {
+                        if matches_label(forms, &label) {
+                            push(&mut hits, &mut order, field, node_text(dd), 0.95, dd);
+                        }
+                    }
+                }
+            }
+        }
+        // Vertical table row: <th> label, following <td> value.
+        if tag == "th" {
+            if let Some(parent) = node.parent() {
+                if let Some(td) = first_following_element(parent, node, "td") {
+                    let label = node_text(node);
+                    for (field, forms, _prop) in &aliases {
+                        if matches_label(forms, &label) {
+                            push(&mut hits, &mut order, field, node_text(td), 0.95, td);
+                        }
+                    }
+                }
+            }
+        }
+        // <label for="…"> bound to its control's value.
+        if tag == "label" {
+            if let Some(target_id) = attr_of(node, "for") {
+                if let Some(target) = by_id.get(&target_id) {
+                    let label = node_text(node);
+                    let target_tag = tag_of(*target).unwrap_or_default();
+                    for (field, forms, _prop) in &aliases {
+                        if matches_label(forms, &label) {
+                            push(
+                                &mut hits,
+                                &mut order,
+                                field,
+                                candidate_value_text(*target, &target_tag),
+                                0.94,
+                                *target,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // <strong>Label:</strong> value… inside a carrying parent.
+        if matches!(tag.as_str(), "strong" | "b") {
+            if let Some(parent) = node.parent() {
+                let label = node_text(node);
+                let parent_text = node_text(parent);
+                if let Some(rest) = parent_text.strip_prefix(label.trim_end()) {
+                    let value = rest
+                        .trim_start_matches([' ', ':', '—', '-', '\t'])
+                        .trim()
+                        .to_string();
+                    if !value.is_empty() && value != parent_text {
+                        for (field, forms, _prop) in &aliases {
+                            if matches_label(forms, &label) {
+                                push(&mut hits, &mut order, field, value.clone(), 0.90, parent);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Heading proximity: first <h1> for title-like fields.
+        if tag == "h1" {
+            for (field, _forms, _prop) in &aliases {
+                if matches!(compact_label(field).as_str(), "title" | "name" | "headline") {
+                    push(&mut hits, &mut order, field, node_text(node), 0.85, node);
+                }
+            }
+        }
+        // Leaf rules: "Label: value" text and typed patterns.
+        if is_leaf_element(node) && !matches!(tag.as_str(), "title" | "script" | "style") {
+            let text = node_text(node);
+            // Labelled text (colon or em-dash separator).
+            let split_at = text.find(": ").or_else(|| text.find(" — "));
+            if let Some(at) = split_at {
+                let (label, raw_value) = text.split_at(at);
+                let value = raw_value
+                    .trim_start_matches([' ', ':', '—', '-'])
+                    .trim()
+                    .to_string();
+                if !value.is_empty() && label.chars().count() <= 40 {
+                    for (field, forms, _prop) in &aliases {
+                        if matches_label(forms, label) {
+                            push(&mut hits, &mut order, field, value.clone(), 0.88, node);
+                        }
+                    }
+                }
+            }
+            // Typed patterns (short leaf text only).
+            for (field, _forms, prop) in &aliases {
+                let compact = compact_label(field);
+                let format = prop.get("format").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(compact.as_str(), "price" | "cost" | "amount")
+                    || compact.contains("price")
+                {
+                    if let Some(value) = match_price_text(&text) {
+                        push(&mut hits, &mut order, field, value, 0.70, node);
+                    }
+                }
+                let date_like = compact.contains("date")
+                    || compact.contains("time")
+                    || compact.ends_with("at")
+                    || matches!(format, "date" | "date-time");
+                if date_like {
+                    if let Some(value) = iso_date_prefix(&text) {
+                        push(&mut hits, &mut order, field, value, 0.70, node);
+                    }
+                }
+                if compact.contains("rating") || compact == "score" {
+                    if let Some(value) = match_rating_text(&text) {
+                        push(&mut hits, &mut order, field, value, 0.72, node);
+                    }
+                }
+            }
+        }
+    }
+
+    // Table-header mapping: header row → first data row (all rows
+    // for array fields; the claim step keeps first for scalars).
+    let table_sel = Selector::parse("table").expect("static selector");
+    for table_ref in document.select(&table_sel) {
+        let table: NodeRef<Node> = *table_ref;
+        let rows: Vec<NodeRef<Node>> = table
+            .descendants()
+            .filter(|n| tag_of(*n).as_deref() == Some("tr"))
+            .collect();
+        if rows.len() < 2 {
+            continue;
+        }
+        let cells_of = |row: NodeRef<Node>| -> Vec<NodeRef<Node>> {
+            row.children()
+                .filter(|c| matches!(tag_of(*c).as_deref(), Some("td") | Some("th")))
+                .collect()
+        };
+        let headers = cells_of(rows[0]);
+        let header_fields: Vec<Option<String>> = headers
+            .iter()
+            .map(|cell| {
+                let label = node_text(*cell);
+                aliases
+                    .iter()
+                    .find(|(_f, forms, _p)| matches_label(forms, &label))
+                    .map(|(f, _forms, _p)| f.clone())
+            })
+            .collect();
+        for (index, field) in header_fields.iter().enumerate() {
+            let Some(field) = field else {
+                continue;
+            };
+            for row in &rows[1..] {
+                let cells = cells_of(*row);
+                if let Some(cell) = cells.get(index) {
+                    push(&mut hits, &mut order, field, node_text(*cell), 0.90, *cell);
+                }
+            }
+        }
+    }
+    hits
+}
+
+fn claim_semantic_hits<'a>(
+    mut hits: Vec<SemanticHit<'a>>,
+    fields: &[(String, serde_json::Value)],
+) -> ClaimedSemantic<'a> {
+    let prop_by_field: BTreeMap<String, serde_json::Value> = fields.iter().cloned().collect();
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.field.cmp(&b.field))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.order.cmp(&b.order))
+    });
+    let mut claimed_fields: BTreeSet<String> = BTreeSet::new();
+    let mut claimed_paths: BTreeSet<String> = BTreeSet::new();
+    let mut failures: Vec<String> = Vec::new();
+    let mut coerced_any = false;
+    let mut won: Vec<SemanticHit<'a>> = Vec::new();
+    for hit in hits {
+        if claimed_paths.contains(&hit.path) {
+            continue;
+        }
+        let Some(prop) = prop_by_field.get(&hit.field) else {
+            continue;
+        };
+        let is_array = prop.get("type").and_then(|t| t.as_str()) == Some("array");
+        if !is_array && claimed_fields.contains(&hit.field) {
+            continue;
+        }
+        claimed_paths.insert(hit.path.clone());
+        let item_schema = if is_array {
+            prop.get("items")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({"type": "string"}))
+        } else {
+            prop.clone()
+        };
+        let (_value, coerced, failed) = coerce_text(&hit.text, &item_schema);
+        coerced_any |= coerced;
+        if failed {
+            failures.push(format!(
+                "{}: cannot coerce {:?} to declared type",
+                hit.field, hit.text
+            ));
+            if !is_array {
+                claimed_fields.insert(hit.field.clone());
+            }
+            continue;
+        }
+        if !is_array {
+            claimed_fields.insert(hit.field.clone());
+        }
+        won.push(hit);
+    }
+    ClaimedSemantic {
+        hits: won,
+        failures,
+        coerced_any,
+    }
+}
+
+fn extract_semantic(
+    document: &Html,
+    fields: &[(String, serde_json::Value)],
+    required: &HashSet<String>,
+) -> Option<Record> {
+    let hits = semantic_hits(document, fields);
+    let claimed = claim_semantic_hits(hits, fields);
+    if claimed.hits.is_empty() {
+        return None;
+    }
+    let mut data = serde_json::Map::new();
+    let mut best_scores: BTreeMap<String, f64> = BTreeMap::new();
+    for (name, prop) in fields {
+        let mut field_hits: Vec<&SemanticHit> =
+            claimed.hits.iter().filter(|h| &h.field == name).collect();
+        if field_hits.is_empty() {
+            continue;
+        }
+        // Document order for array values; scalars take the best
+        // claim (first after the claim ordering for this field).
+        field_hits.sort_by_key(|h| h.order);
+        let is_array = prop.get("type").and_then(|t| t.as_str()) == Some("array");
+        if is_array {
+            let item_schema = prop
+                .get("items")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({"type": "string"}));
+            let mut items = Vec::new();
+            for hit in &field_hits {
+                let (value, _coerced, failed) = coerce_text(&hit.text, &item_schema);
+                if !failed {
+                    items.push(value);
+                }
+            }
+            data.insert(name.clone(), serde_json::Value::Array(items));
+        } else {
+            let hit = field_hits[0];
+            let (value, _coerced, failed) = coerce_text(&hit.text, prop);
+            if !failed {
+                data.insert(name.clone(), value);
+            }
+        }
+        let score = claimed
+            .hits
+            .iter()
+            .filter(|h| &h.field == name)
+            .map(|h| h.score)
+            .fold(0.0f64, f64::max);
+        best_scores.insert(name.clone(), score);
+    }
+    if data.is_empty() {
+        return None;
+    }
+    let (confidence, selector) = {
+        let mut best: Option<&SemanticHit> = None;
+        for hit in &claimed.hits {
+            match best {
+                None => best = Some(hit),
+                Some(current) => {
+                    if hit.score > current.score
+                        || (hit.score == current.score && hit.path < current.path)
+                    {
+                        best = Some(hit);
+                    }
+                }
+            }
+        }
+        let mean = if best_scores.is_empty() {
+            0.0
+        } else {
+            best_scores.values().sum::<f64>() / best_scores.len() as f64
+        };
+        (mean.clamp(0.0, 1.0), best.map(|h| h.path.clone()))
+    };
+    Some(record_from_data(
+        "semantic",
+        confidence,
+        selector,
+        None,
+        data,
+        required,
+        claimed.failures,
+        claimed.coerced_any,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// JSON-LD object collection (key-sorted traversal: build-independent)
+// ---------------------------------------------------------------------------
+
+fn jsonld_objects(document: &Html) -> Vec<serde_json::Value> {
+    fn collect(value: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                out.push(value.clone());
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for key in keys {
+                    collect(&map[key], out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut objects = Vec::new();
+    if let Ok(selector) = Selector::parse("script[type=\"application/ld+json\"]") {
+        for el in document.select(&selector) {
+            let text: String = el.text().collect();
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
+                collect(&parsed, &mut objects);
+            }
+        }
+    }
+    objects
+}
+
+// ---------------------------------------------------------------------------
+// Recipes: artefact types, validation (allowlist), canonical hash
+// ---------------------------------------------------------------------------
+//
+// A recipe is DATA, never code (Batch 3, security §8 preview gates):
+// one CSS/XPath/JSON-LD/semantic locator per field, nothing else.
+// `deny_unknown_fields` plus an explicit forbidden-key sweep make
+// script/evaluate/plugin content unrepresentable; the strategy
+// allowlist (`css|xpath|jsonld|semantic`) is enforced on parse
+// (read) and again at runtime application. `recipe_hash` is
+// SHA-256 over the canonical serialisation (object keys sorted at
+// every level, fields in sorted order) of every artefact field
+// except `recipe_id`/`recipe_hash` themselves.
+
+/// Current recipe artefact format version.
+pub const RECIPE_FORMAT_VERSION: u32 = 1;
+/// Heuristic learner identity recorded in recipe provenance
+/// (a constant of the artefact; bumps with the algorithm).
+pub const LEARNER_VERSION: &str = "heuristic-learner-v1";
+/// Strategy ids a recipe field may carry. `heuristic` (recursive),
+/// `llm:*`, `plugin:*`, and `evaluate` are never recipe data.
+pub const RECIPE_STRATEGY_ALLOWLIST: [&str; 4] = ["css", "xpath", "jsonld", "semantic"];
+/// Confidence stamped on records produced by an in-tree plugin
+/// slot (the slot trait carries no confidence; pinned here).
+pub const SLOT_CONFIDENCE: f64 = 0.85;
+
+fn sha256_hex_local(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Content-addressed snapshot id (`sha256:<hex>`) for snapshot bytes.
+pub fn snapshot_id_for_html(html: &str) -> String {
+    format!("sha256:{}", sha256_hex_local(html.as_bytes()))
+}
+
+fn canonical_json_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<String, serde_json::Value> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), canonical_json_value(v)))
+                .collect();
+            serde_json::Value::Object(
+                sorted
+                    .into_iter()
+                    .collect::<serde_json::Map<String, serde_json::Value>>(),
+            )
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonical_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn is_sha256_id(text: &str) -> bool {
+    match text.strip_prefix("sha256:") {
+        Some(hex) => {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        }
+        None => false,
+    }
+}
+
+/// SHA-256 over the canonical serialisation of a JSON Schema
+/// (recorded in recipes as `schema_hash`).
+pub fn schema_hash(schema: &serde_json::Value) -> String {
+    format!(
+        "sha256:{}",
+        sha256_hex_local(canonical_json_value(schema).to_string().as_bytes())
+    )
+}
+
+/// One recipe field locator: data only, validated against
+/// [`RECIPE_STRATEGY_ALLOWLIST`] on read and at application.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeField {
+    /// Locator text (CSS selector, XPath expression, JSON-LD key,
+    /// or — for `semantic` — the field name itself).
+    pub selector: String,
+    /// Strategy id in [`RECIPE_STRATEGY_ALLOWLIST`].
+    pub strategy: String,
+    /// Learner confidence in `[0, 1]` (support ratio × mean
+    /// semantic score, halved when no single selector validated
+    /// across the whole supporting set).
+    pub confidence: f64,
+    /// Support evidence, `"<hits>/<snapshots>"` (e.g. `"38/40"`).
+    pub support: String,
+}
+
+/// A versioned heuristic recipe artefact (extraction-spec §3.2
+/// step 4): serialised selectors + provenance, hash-pinned. The
+/// artefact carries no timestamp — identical frozen inputs yield
+/// a byte-identical artefact, `created_at` store bookkeeping
+/// lives in the store row, never in the hashed content.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recipe {
+    /// Recipe identifier (`rec_<hash-prefix>` for learned recipes).
+    pub recipe_id: String,
+    /// `sha256:<hex>` over the canonical serialisation (see
+    /// [`compute_recipe_hash`]).
+    pub recipe_hash: String,
+    /// Artefact format version ([`RECIPE_FORMAT_VERSION`]).
+    pub version: u32,
+    /// Pipeline version the recipe was learned under.
+    pub pipeline_version: String,
+    /// Canonical hash of the schema the recipe was learned for.
+    pub schema_hash: String,
+    /// Frozen source snapshot ids (`sha256:…`), canonical sorted
+    /// order — the created-from set (provenance).
+    pub source_snapshots: Vec<String>,
+    /// Learner identity ([`LEARNER_VERSION`]).
+    pub learner_version: String,
+    /// Licence label (SPDX for shared artefacts).
+    pub licence: String,
+    /// Per-field locators, keyed by schema field name (sorted).
+    pub fields: BTreeMap<String, RecipeField>,
+}
+
+fn recipe_canonical_value(recipe: &Recipe) -> serde_json::Value {
+    let mut fields = serde_json::Map::new();
+    for (name, spec) in &recipe.fields {
+        fields.insert(
+            name.clone(),
+            serde_json::json!({
+                "confidence": spec.confidence,
+                "selector": spec.selector,
+                "strategy": spec.strategy,
+                "support": spec.support,
+            }),
+        );
+    }
+    canonical_json_value(&serde_json::json!({
+        "fields": serde_json::Value::Object(fields),
+        "learner_version": recipe.learner_version,
+        "licence": recipe.licence,
+        "pipeline_version": recipe.pipeline_version,
+        "schema_hash": recipe.schema_hash,
+        "source_snapshots": recipe.source_snapshots,
+        "version": recipe.version,
+    }))
+}
+
+/// Canonical `recipe_hash` (`sha256:<hex>`) for an artefact.
+pub fn compute_recipe_hash(recipe: &Recipe) -> String {
+    format!(
+        "sha256:{}",
+        sha256_hex_local(recipe_canonical_value(recipe).to_string().as_bytes())
+    )
+}
+
+/// Validate a recipe artefact: format version, provenance shape,
+/// per-field allowlist (strategy, selector sanity, confidence),
+/// canonical source ordering, and the hash pin. Any failure is a
+/// typed `Err(String)` safety message — never a panic, never a
+/// partially-applied recipe (callers must not apply on `Err`).
+pub fn validate_recipe(recipe: &Recipe) -> Result<(), String> {
+    if recipe.version != RECIPE_FORMAT_VERSION {
+        return Err(format!(
+            "unsupported recipe format version {} (this build reads version {RECIPE_FORMAT_VERSION})",
+            recipe.version
+        ));
+    }
+    if recipe.recipe_id.trim().is_empty() {
+        return Err("recipe_id must not be empty".to_string());
+    }
+    if recipe.pipeline_version.trim().is_empty() || recipe.learner_version.trim().is_empty() {
+        return Err("recipe pipeline_version/learner_version must not be empty".to_string());
+    }
+    if recipe.licence.trim().is_empty() {
+        return Err("recipe licence must not be empty".to_string());
+    }
+    if !is_sha256_id(&recipe.schema_hash) {
+        return Err("recipe schema_hash is not a sha256:<64-hex> id".to_string());
+    }
+    for source in &recipe.source_snapshots {
+        if !is_sha256_id(source) {
+            return Err(format!(
+                "recipe source snapshot '{source}' is not a sha256:<64-hex> id"
+            ));
+        }
+    }
+    let mut canonical_sources: Vec<String> = recipe.source_snapshots.clone();
+    canonical_sources.sort();
+    canonical_sources.dedup();
+    if canonical_sources != recipe.source_snapshots {
+        return Err("recipe source_snapshots are not in canonical sorted-unique order".to_string());
+    }
+    if recipe.fields.is_empty() {
+        return Err("recipe carries no fields".to_string());
+    }
+    for (name, spec) in &recipe.fields {
+        if name.trim().is_empty() {
+            return Err("recipe field name must not be empty".to_string());
+        }
+        if !RECIPE_STRATEGY_ALLOWLIST.contains(&spec.strategy.as_str()) {
+            return Err(format!(
+                "recipe field '{name}' strategy '{}' is not in the deterministic allowlist (css|xpath|jsonld|semantic)",
+                spec.strategy
+            ));
+        }
+        let selector = spec.selector.trim();
+        if selector.is_empty() || spec.selector.chars().count() > 1024 {
+            return Err(format!(
+                "recipe field '{name}' selector is empty or over the 1024-char cap"
+            ));
+        }
+        let lowered = spec.selector.to_lowercase();
+        if lowered.contains("javascript:")
+            || lowered.contains("<script")
+            || lowered.contains("evaluate(")
+        {
+            return Err(format!(
+                "recipe field '{name}' selector carries executable content"
+            ));
+        }
+        if !spec.confidence.is_finite() || !(0.0..=1.0).contains(&spec.confidence) {
+            return Err(format!(
+                "recipe field '{name}' confidence is outside [0, 1]"
+            ));
+        }
+        if spec.support.chars().count() > 32 {
+            return Err(format!("recipe field '{name}' support string is over-long"));
+        }
+    }
+    if !is_sha256_id(&recipe.recipe_hash) {
+        return Err("recipe_hash is not a sha256:<64-hex> id".to_string());
+    }
+    if compute_recipe_hash(recipe) != recipe.recipe_hash {
+        return Err(
+            "recipe_hash mismatch: artefact content does not hash to recipe_hash (tampered or swapped recipe)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn reject_forbidden_recipe_keys(value: &serde_json::Value) -> Result<(), String> {
+    const FORBIDDEN: [&str; 9] = [
+        "evaluate", "script", "code", "shell", "command", "exec", "wasm", "plugin", "plugins",
+    ];
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                let lowered = key.to_lowercase();
+                if FORBIDDEN.contains(&lowered.as_str()) {
+                    return Err(format!(
+                        "recipe carries a forbidden '{lowered}' entry: recipes are data (selectors only), never code"
+                    ));
+                }
+                reject_forbidden_recipe_keys(child)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                reject_forbidden_recipe_keys(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Parse + validate a recipe artefact JSON text (the internal
+/// file format). Untrusted input: malformed JSON, unknown or
+/// forbidden keys (`script`, `evaluate`, `plugin`, …), off-
+/// allowlist strategies, and hash mismatches are all typed
+/// rejects before any application can occur.
+pub fn parse_recipe_json(text: &str) -> Result<Recipe, String> {
+    let raw: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("malformed recipe JSON: {e}"))?;
+    reject_forbidden_recipe_keys(&raw)?;
+    let recipe: Recipe = serde_json::from_value(raw)
+        .map_err(|e| format!("recipe does not match format v{RECIPE_FORMAT_VERSION}: {e}"))?;
+    validate_recipe(&recipe)?;
+    Ok(recipe)
+}
+
+/// Serialise a (validated) recipe artefact to its internal JSON
+/// file form. Deterministic: struct field order is fixed and
+/// `fields` is a `BTreeMap`, so identical artefacts serialise to
+/// identical bytes.
+pub fn recipe_to_json(recipe: &Recipe) -> Result<String, String> {
+    validate_recipe(recipe)?;
+    serde_json::to_string_pretty(recipe).map_err(|e| format!("recipe serialisation failed: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// Heuristic template learning (meta-op; extraction-spec §3.2 step 4)
+// ---------------------------------------------------------------------------
+
+/// One frozen input snapshot for [`learn_recipe`].
+#[derive(Debug, Clone)]
+pub struct LearnInput {
+    /// Content-addressed snapshot id (`sha256:<hex>`).
+    pub snapshot_id: String,
+    /// Snapshot bytes (HTML text form).
+    pub html: String,
+}
+
+struct LearnedHit {
+    text: String,
+    score: f64,
+    candidates: Vec<String>,
+}
+
+fn valid_css_ident(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => (first.is_alphabetic() || first == '_' || first == '-'),
+        None => return false,
+    }
+    &&text
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+}
+
+fn selector_candidates_for(node: NodeRef<Node>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |candidate: String| {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+    let tag = tag_of(node).unwrap_or_default();
+    // 1. #id anchor.
+    if let Some(id) = attr_of(node, "id") {
+        if valid_css_ident(id.trim()) {
+            push(format!("#{}", id.trim()));
+        }
+    }
+    // 2. data-* attribute anchors, attribute-name order.
+    if let Node::Element(el) = node.value() {
+        let mut data_attrs: Vec<(String, String)> = el
+            .attrs
+            .iter()
+            .map(|(name, value)| (name.local.to_string(), value.to_string()))
+            .filter(|(name, _)| name.starts_with("data-"))
+            .collect();
+        data_attrs.sort();
+        data_attrs.dedup();
+        for (name, value) in data_attrs {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            push(format!("{tag}[{name}=\"{escaped}\"]"));
+        }
+    }
+    // 3. tag.class path.
+    if let Some(class) = attr_of(node, "class") {
+        let tokens: Vec<&str> = class
+            .split_whitespace()
+            .filter(|t| valid_css_ident(t))
+            .collect();
+        if !tokens.is_empty() {
+            push(format!("{}.{}", tag, tokens.join(".")));
+        }
+    }
+    // 4. Positional path (always constructible, always specific).
+    let mut chain: Vec<NodeRef<Node>> = Vec::new();
+    let mut current = Some(node);
+    while let Some(n) = current {
+        chain.push(n);
+        current = n.parent();
+    }
+    chain.reverse();
+    let mut segments: Vec<String> = Vec::new();
+    for n in &chain {
+        let seg_tag = tag_of(*n).unwrap_or_default();
+        match n.parent() {
+            Some(parent) => {
+                let mut pos = 0usize;
+                for sibling in parent.children() {
+                    if tag_of(sibling).as_deref() == Some(seg_tag.as_str()) {
+                        pos += 1;
+                        if sibling.id() == n.id() {
+                            break;
+                        }
+                    }
+                }
+                segments.push(format!("{seg_tag}:nth-of-type({})", pos.max(1)));
+            }
+            None => segments.push(seg_tag),
+        }
+    }
+    push(segments.join(" > "));
+    out
+}
+
+fn selector_validates(selector: &str, document: &Html, expected_text: &str) -> bool {
+    let Ok(sel) = Selector::parse(selector) else {
+        return false;
+    };
+    let Some(first) = document.select(&sel).next() else {
+        return false;
+    };
+    let node: NodeRef<Node> = *first;
+    let tag = tag_of(node).unwrap_or_default();
+    candidate_value_text(node, &tag) == expected_text
+}
+
+/// Learn a versioned recipe from a frozen snapshot set
+/// (deterministic induction, no RNG — same frozen inputs always
+/// produce a byte-identical artefact, `recipe_hash` included).
+///
+/// Algorithm: snapshots are processed in canonical
+/// `(snapshot_id, bytes)` order; per snapshot the semantic rung's
+/// winning claim per field is recorded; a field is learned when
+/// claimed in at least half the set. Its locator generalisation
+/// tries, in order, `#id`, `tag[data-*="…"]` (attribute order),
+/// `tag.class…`, then the positional `:nth-of-type` path — the
+/// first candidate whose first match reproduces the semantic
+/// value in **every** supporting snapshot wins at full
+/// confidence; otherwise the most common candidate across the
+/// supporting set (ties: lexicographically smallest) is used at
+/// halved confidence. Confidence = support ratio × mean winning
+/// semantic score (×1 validated / ×0.5 fallback). Output fields
+/// are `css` locators only — learning never emits `semantic`,
+/// `plugin:`, `llm:`, or executable content.
+pub fn learn_recipe(inputs: &[LearnInput], schema: &serde_json::Value) -> Result<Recipe, String> {
+    if inputs.is_empty() {
+        return Err("learning requires at least one frozen snapshot".to_string());
+    }
+    let fields = schema_fields(schema);
+    if fields.is_empty() {
+        return Err("learning requires a schema with at least one property".to_string());
+    }
+    let mut ordered: Vec<&LearnInput> = inputs.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.snapshot_id
+            .cmp(&b.snapshot_id)
+            .then_with(|| a.html.cmp(&b.html))
+    });
+    ordered.dedup_by(|a, b| a.snapshot_id == b.snapshot_id && a.html == b.html);
+    let documents: Vec<Html> = ordered
+        .iter()
+        .map(|input| Html::parse_document(&input.html))
+        .collect();
+    // Per-snapshot winning semantic claim per field (owned data).
+    let mut per_snapshot: Vec<BTreeMap<String, LearnedHit>> = Vec::new();
+    for document in &documents {
+        let claimed = claim_semantic_hits(semantic_hits(document, &fields), &fields);
+        let mut map: BTreeMap<String, LearnedHit> = BTreeMap::new();
+        for hit in &claimed.hits {
+            map.entry(hit.field.clone()).or_insert_with(|| LearnedHit {
+                text: hit.text.clone(),
+                score: hit.score,
+                candidates: selector_candidates_for(hit.node),
+            });
+        }
+        per_snapshot.push(map);
+    }
+    let total = ordered.len();
+    let mut learned_fields: BTreeMap<String, RecipeField> = BTreeMap::new();
+    for (field, _prop) in &fields {
+        let supporting: Vec<usize> = per_snapshot
+            .iter()
+            .enumerate()
+            .filter(|(_i, map)| map.contains_key(field))
+            .map(|(i, _map)| i)
+            .collect();
+        if supporting.is_empty() || supporting.len() * 2 < total {
+            continue;
+        }
+        let mean_score = supporting
+            .iter()
+            .map(|&i| per_snapshot[i][field].score)
+            .sum::<f64>()
+            / supporting.len() as f64;
+        let first_candidates = per_snapshot[supporting[0]][field].candidates.clone();
+        let mut chosen: Option<String> = None;
+        for candidate in &first_candidates {
+            if supporting.iter().all(|&i| {
+                selector_validates(candidate, &documents[i], &per_snapshot[i][field].text)
+            }) {
+                chosen = Some(candidate.clone());
+                break;
+            }
+        }
+        let validated = chosen.is_some();
+        if chosen.is_none() {
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for &i in &supporting {
+                for candidate in &per_snapshot[i][field].candidates {
+                    *counts.entry(candidate.clone()).or_insert(0) += 1;
+                }
+            }
+            let mut best: Option<(&String, usize)> = None;
+            for (candidate, count) in &counts {
+                match best {
+                    Some((_c, best_count)) if *count <= best_count => {}
+                    _ => best = Some((candidate, *count)),
+                }
+            }
+            chosen = best.map(|(candidate, _count)| candidate.clone());
+        }
+        let Some(selector) = chosen else {
+            continue;
+        };
+        let confidence = ((supporting.len() as f64 / total as f64)
+            * mean_score
+            * if validated { 1.0 } else { 0.5 })
+        .clamp(0.0, 1.0);
+        learned_fields.insert(
+            field.clone(),
+            RecipeField {
+                selector,
+                strategy: "css".to_string(),
+                confidence,
+                support: format!("{}/{}", supporting.len(), total),
+            },
+        );
+    }
+    if learned_fields.is_empty() {
+        return Err(
+            "no schema field reached the support threshold (claimed semantically in at least half the frozen set)"
+                .to_string(),
+        );
+    }
+    let source_snapshots: Vec<String> = ordered
+        .iter()
+        .map(|input| input.snapshot_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut recipe = Recipe {
+        recipe_id: String::new(),
+        recipe_hash: String::new(),
+        version: RECIPE_FORMAT_VERSION,
+        pipeline_version: PIPELINE_VERSION.to_string(),
+        schema_hash: schema_hash(schema),
+        source_snapshots,
+        learner_version: LEARNER_VERSION.to_string(),
+        licence: "Apache-2.0".to_string(),
+        fields: learned_fields,
+    };
+    let hash = compute_recipe_hash(&recipe);
+    recipe.recipe_id = format!("rec_{}", &hash[7..hash.len().min(23)]);
+    recipe.recipe_hash = hash;
+    validate_recipe(&recipe)?;
+    Ok(recipe)
+}
+
+// ---------------------------------------------------------------------------
+// Heuristic rung (apply a pinned recipe) + plugin-slot rung
+// ---------------------------------------------------------------------------
+
+fn extract_with_recipe(
+    document: &Html,
+    fields: &[(String, serde_json::Value)],
+    required: &HashSet<String>,
+    recipe: &Recipe,
+) -> Option<Record> {
+    let prop_by_field: BTreeMap<String, serde_json::Value> = fields.iter().cloned().collect();
+    let semantic_claimed: Option<ClaimedSemantic> =
+        if recipe.fields.values().any(|f| f.strategy == "semantic") {
+            Some(claim_semantic_hits(semantic_hits(document, fields), fields))
+        } else {
+            None
+        };
+    let jsonld_objs: Vec<serde_json::Value> =
+        if recipe.fields.values().any(|f| f.strategy == "jsonld") {
+            jsonld_objects(document)
+        } else {
+            Vec::new()
+        };
+    let mut data = serde_json::Map::new();
+    let mut failures: Vec<String> = Vec::new();
+    let mut coerced_any = false;
+    let mut confidences: Vec<f64> = Vec::new();
+    let mut first_selector: Option<String> = None;
+    for (name, spec) in &recipe.fields {
+        let Some(prop) = prop_by_field.get(name) else {
+            failures.push(format!("{name}: recipe field is not in the schema"));
+            continue;
+        };
+        let is_array = prop.get("type").and_then(|t| t.as_str()) == Some("array");
+        // Gather this field's raw values per its pinned strategy.
+        let mut json_value: Option<serde_json::Value> = None;
+        let mut texts: Vec<String> = Vec::new();
+        match spec.strategy.as_str() {
+            "css" => match Selector::parse(&spec.selector) {
+                Ok(sel) => {
+                    for el in document.select(&sel) {
+                        let node: NodeRef<Node> = *el;
+                        let tag = tag_of(node).unwrap_or_default();
+                        texts.push(candidate_value_text(node, &tag));
+                    }
+                }
+                Err(_e) => failures.push(format!("{name}: invalid recipe css selector")),
+            },
+            "xpath" => match parse_xpath(&spec.selector) {
+                Ok(steps) => {
+                    for node in eval_xpath(document, &steps) {
+                        let tag = tag_of(node).unwrap_or_default();
+                        texts.push(candidate_value_text(node, &tag));
+                    }
+                }
+                Err(e) => failures.push(format!("{name}: invalid recipe xpath: {e}")),
+            },
+            "semantic" => {
+                if let Some(claimed) = &semantic_claimed {
+                    for hit in claimed.hits.iter().filter(|h| &h.field == name) {
+                        texts.push(hit.text.clone());
+                    }
+                }
+            }
+            "jsonld" => {
+                for obj in &jsonld_objs {
+                    if let Some(raw) = obj.get(&spec.selector) {
+                        json_value = Some(unwrap_jsonld_value(raw));
+                        break;
+                    }
+                }
+            }
+            other => {
+                failures.push(format!(
+                    "{name}: recipe strategy '{other}' is not applicable"
+                ));
+            }
+        }
+        if first_selector.is_none() && (!texts.is_empty() || json_value.is_some()) {
+            first_selector = Some(spec.selector.clone());
+        }
+        if let Some(value) = json_value {
+            let (coerced_value, coerced, failed) = coerce_value(value, prop);
+            coerced_any |= coerced;
+            if failed {
+                failures.push(format!(
+                    "{name}: cannot coerce JSON-LD value to declared type"
+                ));
+            } else {
+                data.insert(name.clone(), coerced_value);
+                confidences.push(spec.confidence.clamp(0.0, 1.0));
+            }
+            continue;
+        }
+        if texts.is_empty() {
+            continue;
+        }
+        if is_array {
+            let item_schema = prop
+                .get("items")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({"type": "string"}));
+            let mut items = Vec::new();
+            for text in &texts {
+                let (value, coerced, failed) = coerce_text(text, &item_schema);
+                coerced_any |= coerced;
+                if failed {
+                    failures.push(format!("{name}: cannot coerce {text:?} to array item type"));
+                } else {
+                    items.push(value);
+                }
+            }
+            if !items.is_empty() {
+                data.insert(name.clone(), serde_json::Value::Array(items));
+                confidences.push(spec.confidence.clamp(0.0, 1.0));
+            }
+        } else {
+            let (value, coerced, failed) = coerce_text(&texts[0], prop);
+            coerced_any |= coerced;
+            if failed {
+                failures.push(format!(
+                    "{name}: cannot coerce {:?} to declared type",
+                    texts[0]
+                ));
+            } else {
+                data.insert(name.clone(), value);
+                confidences.push(spec.confidence.clamp(0.0, 1.0));
+            }
+        }
+    }
+    if data.is_empty() {
+        return None;
+    }
+    let confidence = if confidences.is_empty() {
+        0.0
+    } else {
+        (confidences.iter().sum::<f64>() / confidences.len() as f64).clamp(0.0, 1.0)
+    };
+    Some(record_from_data(
+        "heuristic",
+        confidence,
+        first_selector,
+        Some(recipe.recipe_hash.clone()),
+        data,
+        required,
+        failures,
+        coerced_any,
+    ))
+}
+
+fn extract_with_slot(
+    html: &str,
+    schema: &serde_json::Value,
+    strategy: &str,
+    slot: &Arc<dyn StrategySlot>,
+    fields: &[(String, serde_json::Value)],
+    required: &HashSet<String>,
+) -> Result<Record, String> {
+    let spec = nyx_iface::ExtractSpec {
+        schema: schema.clone(),
+        strategy: strategy.to_string(),
+    };
+    match slot.extract(html, &spec) {
+        SlotOutcome::Produced(value) => {
+            let Some(obj) = value.as_object() else {
+                return Err(format!(
+                    "failed: strategy_failed: plugin strategy '{strategy}' produced a non-object value"
+                ));
+            };
+            let mut data = serde_json::Map::new();
+            let mut failures = Vec::new();
+            let mut coerced_any = false;
+            for (name, prop) in fields {
+                let Some(raw) = obj.get(name) else {
+                    continue;
+                };
+                let (coerced_value, coerced, failed) = coerce_value(raw.clone(), prop);
+                coerced_any |= coerced;
+                if failed {
+                    failures.push(format!(
+                        "{name}: cannot coerce plugin value to declared type"
+                    ));
+                } else {
+                    data.insert(name.clone(), coerced_value);
+                }
+            }
+            if data.is_empty() {
+                return Err(format!(
+                    "failed: strategy_failed: plugin strategy '{strategy}' produced no schema fields"
+                ));
+            }
+            Ok(record_from_data(
+                strategy,
+                SLOT_CONFIDENCE,
+                None,
+                None,
+                data,
+                required,
+                failures,
+                coerced_any,
+            ))
+        }
+        SlotOutcome::Declined => Err(format!(
+            "failed: strategy_failed: plugin strategy '{strategy}' declined"
+        )),
+    }
+}
+
 /// Extract structured records from HTML by JSON Schema (extraction-spec §3).
 ///
-/// `strategy` is `"css"`, `"xpath"`, `"jsonld"`, or `"auto"`
-/// (css → jsonld ladder order: first validated candidate wins,
-/// else the candidate satisfying the most required fields, ladder
-/// order breaking ties). Unsupported expressions/strategies produce
-/// a `failed:` validation outcome, never a panic. `base_url` is
-/// currently unused by the v0 ladder (values are text/coerced
-/// scalars; link-typed absolute-URI resolution lands with recipes)
-/// and kept for signature stability with the v0 pipeline.
+/// `strategy` is `"css"`, `"xpath"`, `"jsonld"`, `"semantic"`,
+/// `"heuristic"`, `"plugin:<id>"`, `"llm:<provider>"`, or `"auto"`.
+/// `auto` precedence (pinned): css → xpath → jsonld → semantic →
+/// heuristic (pinned recipe only, when one is supplied via
+/// [`extract_record_with_recipe`]) — the first validated
+/// (`ok`/`coerced`) candidate wins; otherwise the candidate
+/// satisfying the most required fields wins, ties broken by
+/// ladder order. `plugin:`/`llm:` never run implicitly in `auto`.
+/// Unsupported expressions/strategies, unconfigured slots, and
+/// invalid recipes produce a typed `failed:` validation outcome
+/// (`configuration_required` where the rung is honestly
+/// unavailable), never a panic and never invented fields.
+/// `base_url` is currently unused by the ladder (values are
+/// text/coerced scalars) and kept for signature stability.
 pub fn extract_record(
+    html: &str,
+    base_url: Option<&str>,
+    schema: &serde_json::Value,
+    strategy: &str,
+) -> ExtractRecordOutcome {
+    extract_record_runtime(html, base_url, schema, strategy, None, None)
+}
+
+/// [`extract_record`] with a pinned recipe for the `heuristic`
+/// rung (and for `auto`'s recipe step). The recipe is validated
+/// (allowlist + hash pin) before application; an invalid recipe
+/// fails closed and is never applied.
+pub fn extract_record_with_recipe(
+    html: &str,
+    base_url: Option<&str>,
+    schema: &serde_json::Value,
+    strategy: &str,
+    recipe: Option<&Recipe>,
+) -> ExtractRecordOutcome {
+    extract_record_runtime(html, base_url, schema, strategy, recipe, None)
+}
+
+/// Full ladder entry point: recipe + plugin-slot registry are
+/// host-supplied composition (never page-derived). An empty or
+/// absent registry makes every `plugin:<id>` honestly
+/// `configuration_required`.
+pub fn extract_record_runtime(
     html: &str,
     _base_url: Option<&str>,
     schema: &serde_json::Value,
     strategy: &str,
+    recipe: Option<&Recipe>,
+    slots: Option<&StrategySlotRegistry>,
 ) -> ExtractRecordOutcome {
     let document = Html::parse_document(html);
     let fields = schema_fields(schema);
@@ -850,74 +2398,123 @@ pub fn extract_record(
         records: Vec::new(),
         validation,
     };
+    let one = |record: Record| {
+        let validation = record.validation.clone();
+        ExtractRecordOutcome {
+            records: vec![record],
+            validation,
+        }
+    };
     match strategy {
         "css" => match extract_css(&document, &fields, &required) {
-            Some(record) => {
-                let validation = record.validation.clone();
-                ExtractRecordOutcome {
-                    records: vec![record],
-                    validation,
-                }
-            }
+            Some(record) => one(record),
             None => empty_failed("failed: no x-css selectors matched any field".to_string()),
         },
         "xpath" => match extract_xpath(&document, &fields, &required) {
-            Ok(Some(record)) => {
-                let validation = record.validation.clone();
-                ExtractRecordOutcome {
-                    records: vec![record],
-                    validation,
-                }
-            }
+            Ok(Some(record)) => one(record),
             Ok(None) => {
                 empty_failed("failed: no x-xpath expressions matched any field".to_string())
             }
             Err(e) => empty_failed(format!("failed: unsupported xpath: {e}")),
         },
         "jsonld" => match extract_jsonld(&document, &fields, &required, schema) {
-            Some(record) => {
-                let validation = record.validation.clone();
-                ExtractRecordOutcome {
-                    records: vec![record],
-                    validation,
-                }
-            }
+            Some(record) => one(record),
             None => {
                 empty_failed("failed: no application/ld+json object matched the schema".to_string())
             }
+        },
+        "semantic" => match extract_semantic(&document, &fields, &required) {
+            Some(record) => one(record),
+            None => empty_failed(
+                "failed: no semantic candidate reached threshold for any field".to_string(),
+            ),
+        },
+        "heuristic" => match recipe {
+            None => empty_failed(
+                "failed: configuration_required: heuristic strategy requires a pinned recipe (recipe_id/recipe_hash); none supplied"
+                    .to_string(),
+            ),
+            Some(recipe) => match validate_recipe(recipe) {
+                Err(e) => empty_failed(format!("failed: invalid recipe: {e}")),
+                Ok(()) => match extract_with_recipe(&document, &fields, &required, recipe) {
+                    Some(record) => one(record),
+                    None => empty_failed(
+                        "failed: pinned recipe matched no fields on this snapshot".to_string(),
+                    ),
+                },
+            },
         },
         "auto" => {
             let mut candidates: Vec<Record> = Vec::new();
             if let Some(record) = extract_css(&document, &fields, &required) {
                 candidates.push(record);
             }
+            if let Ok(Some(record)) = extract_xpath(&document, &fields, &required) {
+                candidates.push(record);
+            }
             if let Some(record) = extract_jsonld(&document, &fields, &required, schema) {
                 candidates.push(record);
             }
+            if let Some(record) = extract_semantic(&document, &fields, &required) {
+                candidates.push(record);
+            }
+            if let Some(recipe) = recipe {
+                if validate_recipe(recipe).is_ok() {
+                    if let Some(record) =
+                        extract_with_recipe(&document, &fields, &required, recipe)
+                    {
+                        candidates.push(record);
+                    }
+                }
+            }
             if candidates.is_empty() {
                 return empty_failed(
-                    "failed: no strategy produced a candidate (css/jsonld missed)".to_string(),
+                    "failed: no strategy produced a candidate (css/xpath/jsonld/semantic/heuristic missed)"
+                        .to_string(),
                 );
             }
-            let winner = candidates
-                .iter()
-                .find(|r| r.validation == "ok" || r.validation == "coerced")
-                .cloned()
-                .or_else(|| {
-                    candidates
-                        .iter()
-                        .max_by_key(|r| satisfied_required(r, &required))
-                        .cloned()
-                })
-                .expect("candidates non-empty");
-            let validation = winner.validation.clone();
-            ExtractRecordOutcome {
-                records: vec![winner],
-                validation,
+            // First validated candidate wins; otherwise the most
+            // required fields satisfied, ladder order on ties
+            // (strictly-greater replacement keeps the earliest).
+            let mut winner: Option<&Record> = None;
+            for candidate in &candidates {
+                if candidate.validation == "ok" || candidate.validation == "coerced" {
+                    winner = Some(candidate);
+                    break;
+                }
+            }
+            if winner.is_none() {
+                let mut best_count = 0usize;
+                for candidate in &candidates {
+                    let count = satisfied_required(candidate, &required);
+                    if winner.is_none() || count > best_count {
+                        winner = Some(candidate);
+                        best_count = count;
+                    }
+                }
+            }
+            let winner = winner.expect("candidates non-empty").clone();
+            one(winner)
+        }
+        _ if strategy.starts_with("plugin:") => {
+            let slot_id = &strategy["plugin:".len()..];
+            match slots.and_then(|registry| registry.get(slot_id)) {
+                Some(slot) => {
+                    match extract_with_slot(html, schema, strategy, &slot, &fields, &required) {
+                        Ok(record) => one(record),
+                        Err(validation) => empty_failed(validation),
+                    }
+                }
+                None => empty_failed(format!(
+                    "failed: configuration_required: plugin strategy '{strategy}' is not registered on this host"
+                )),
             }
         }
+        _ if strategy.starts_with("llm:") => empty_failed(format!(
+            "failed: configuration_required: llm strategy '{strategy}' is not configured (Batch 4)"
+        )),
         other => empty_failed(format!(
-            "failed: unsupported strategy {other:?} (v0 supports css|xpath|jsonld|auto)"
+            "failed: unsupported strategy {other:?} (supports css|xpath|jsonld|semantic|heuristic|auto|plugin:<id>|llm:<provider>)"
         )),
     }
 }
@@ -1541,12 +3138,11 @@ mod tests {
         assert_eq!(record.validation, "coerced");
         assert_eq!(record.provenance.strategy, "css");
         assert_eq!(record.provenance.confidence, 1.0);
-        // First matched field in schema order (title declared first)
-        // names provenance.
-        assert_eq!(
-            record.provenance.selector.as_deref(),
-            Some("div.product h1")
-        );
+        // First matched field in canonical (sorted) field order
+        // names provenance: "price" sorts before "title" (Batch 3
+        // determinism audit — field order is sorted, never
+        // insertion-dependent).
+        assert_eq!(record.provenance.selector.as_deref(), Some(".price"));
     }
 
     #[test]
@@ -1636,6 +3232,143 @@ mod tests {
         let record = &out.records[0];
         assert_eq!(record.provenance.strategy, "jsonld");
         assert_eq!(record.data["name"], "Fixture Widget");
+    }
+
+    // --- Batch 3 ladder completion ------------------------------------
+
+    const SEMANTIC_PAGE: &str = r#"<!DOCTYPE html>
+<html><head><title>Ignored Title Tag</title></head><body><main>
+<h1>Trail Boots</h1>
+<dl>
+<dt>Price</dt><dd>£12.50</dd>
+<dt>SKU</dt><dd>TB-100</dd>
+</dl>
+<p>Status: In stock</p>
+<span>4.5 / 5</span>
+<table><thead><tr><th>Category</th></tr></thead>
+<tbody><tr><td>Footwear</td></tr></tbody></table>
+</main></body></html>"#;
+
+    #[test]
+    fn semantic_maps_labels_heading_table_and_patterns() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["title", "price", "sku"],
+            "properties": {
+                "title": {"type": "string"},
+                "price": {"type": "number"},
+                "sku": {"type": "string"},
+                "availability": {"type": "string"},
+                "rating": {"type": "number"},
+                "category": {"type": "string"}
+            }
+        });
+        let out = extract_record(SEMANTIC_PAGE, None, &schema, "semantic");
+        assert_eq!(out.records.len(), 1, "validation: {}", out.validation);
+        let record = &out.records[0];
+        assert_eq!(record.provenance.strategy, "semantic");
+        assert_eq!(record.data["title"], "Trail Boots");
+        assert_eq!(record.data["price"], 12.5);
+        assert_eq!(record.data["sku"], "TB-100");
+        assert_eq!(record.data["availability"], "In stock");
+        assert_eq!(record.data["rating"], 4.5);
+        assert_eq!(record.data["category"], "Footwear");
+        assert_eq!(record.validation, "coerced");
+        // Provenance selector is the winning node's path.
+        let selector = record.provenance.selector.as_deref().expect("path");
+        assert!(selector.starts_with("/html"), "selector: {selector}");
+        // Determinism: a second run is byte-identical.
+        let again = extract_record(SEMANTIC_PAGE, None, &schema, "semantic");
+        assert_eq!(
+            serde_json::to_string(&out.records).unwrap(),
+            serde_json::to_string(&again.records).unwrap()
+        );
+    }
+
+    #[test]
+    fn semantic_missing_stays_missing_and_unconfigured_slots_are_honest() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["price"],
+            "properties": {"price": {"type": "number"}}
+        });
+        let out = extract_record(
+            "<html><body><p>Nothing priced here.</p></body></html>",
+            None,
+            &schema,
+            "semantic",
+        );
+        assert!(out.records.is_empty(), "{out:?}");
+        assert!(out.validation.starts_with("failed: no semantic candidate"));
+
+        let plugin = extract_record(SEMANTIC_PAGE, None, &schema, "plugin:nope");
+        assert!(plugin.records.is_empty());
+        assert!(
+            plugin.validation.contains("configuration_required"),
+            "{}",
+            plugin.validation
+        );
+        let llm = extract_record(SEMANTIC_PAGE, None, &schema, "llm:openai");
+        assert!(llm.records.is_empty());
+        assert!(
+            llm.validation.contains("configuration_required"),
+            "{}",
+            llm.validation
+        );
+        // Heuristic without a pinned recipe is configuration, not a guess.
+        let heuristic = extract_record(SEMANTIC_PAGE, None, &schema, "heuristic");
+        assert!(heuristic.records.is_empty());
+        assert!(
+            heuristic.validation.contains("configuration_required"),
+            "{}",
+            heuristic.validation
+        );
+    }
+
+    #[test]
+    fn recipe_validation_rejects_plugin_strategy_and_script_content() {
+        let page = |name: &str, price: &str| {
+            format!(
+                "<html><body><main><dl><dt>Name</dt><dd>{name}</dd>\
+                 <dt>Price</dt><dd>{price}</dd></dl></main></body></html>"
+            )
+        };
+        let inputs = vec![
+            LearnInput {
+                snapshot_id: snapshot_id_for_html(&page("Alpha", "1.00")),
+                html: page("Alpha", "1.00"),
+            },
+            LearnInput {
+                snapshot_id: snapshot_id_for_html(&page("Beta", "2.00")),
+                html: page("Beta", "2.00"),
+            },
+        ];
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["name", "price"],
+            "properties": {
+                "name": {"type": "string"},
+                "price": {"type": "number"}
+            }
+        });
+        let recipe = learn_recipe(&inputs, &schema).expect("learn");
+        validate_recipe(&recipe).expect("learned recipe validates");
+        // Plugin strategy in a recipe field: allowlist reject.
+        let mut tampered = recipe.clone();
+        tampered.fields.get_mut("price").unwrap().strategy = "plugin:evil".to_string();
+        let err = validate_recipe(&tampered).expect_err("plugin strategy must reject");
+        assert!(err.contains("allowlist"), "{err}");
+        // Script-bearing artefact: forbidden-key reject on parse.
+        let mut value = serde_json::to_value(&recipe).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("script".to_string(), serde_json::json!("alert(1)"));
+        let err = parse_recipe_json(&value.to_string()).expect_err("script must reject");
+        assert!(err.contains("script"), "{err}");
+        // Malformed serialisation.
+        let err = parse_recipe_json("{not json").expect_err("malformed must reject");
+        assert!(err.contains("malformed"), "{err}");
     }
 
     #[test]

@@ -1603,6 +1603,7 @@ async fn extract_sync(
                 strategy: rec.provenance.strategy,
                 selector: rec.provenance.selector,
                 confidence: rec.provenance.confidence,
+                recipe_hash: rec.provenance.recipe_hash,
             },
             validation: rec.validation,
         })

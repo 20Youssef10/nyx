@@ -203,6 +203,12 @@ pub struct Provenance {
     pub selector: Option<String>,
     /// Confidence in `[0, 1]`.
     pub confidence: f64,
+    /// Pinned recipe hash (`sha256:…`) when the `heuristic` rung
+    /// applied a recipe (Batch 3). Additive: absent for every
+    /// non-recipe strategy; enters the determinism inputs
+    /// (same snapshot + options incl. `recipe_hash` ⇒ same bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_hash: Option<String>,
 }
 
 /// One extracted record plus its provenance.

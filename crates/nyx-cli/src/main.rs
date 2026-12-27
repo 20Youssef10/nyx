@@ -1227,6 +1227,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "strategy": r.provenance.strategy,
                                 "selector": r.provenance.selector,
                                 "confidence": r.provenance.confidence,
+                                "recipe_hash": r.provenance.recipe_hash,
                             },
                             "validation": r.validation,
                         })
