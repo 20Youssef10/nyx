@@ -190,8 +190,21 @@ async fn session_core_actions_contract() {
         return;
     }
     let base = serve_site();
-    let host = base.strip_prefix("http://").unwrap().to_string();
-    let (service, auth, _store, db) = service_with_browser("core", &[host]).await;
+    // RenderGrant host is the bare host; the port (ephemeral listener)
+    // is found via the `port: None` any-port grant in the factory.
+    let host = base
+        .strip_prefix("http://")
+        .unwrap()
+        .rsplit(':')
+        .next_back()
+        .unwrap_or("127.0.0.1")
+        .to_string();
+    let host_only = if host.contains(':') {
+        host.rsplit(':').next_back().unwrap().to_string()
+    } else {
+        "127.0.0.1".to_string()
+    };
+    let (service, auth, _store, db) = service_with_browser("core", &[host_only]).await;
     let agent = make_agent(
         &auth,
         "core-agent",
