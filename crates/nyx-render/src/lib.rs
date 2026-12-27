@@ -249,6 +249,7 @@ pub trait BrowserRuntime {
 
     /// Deterministic interactive-element dump of the current page
     /// (pure read; no input dispatched).
+    #[allow(clippy::manual_async_fn)]
     fn dom_dump_interactive(
         &mut self,
     ) -> impl std::future::Future<Output = Result<nyx_iface::ElementDump, RenderError>> + Send {
@@ -3052,6 +3053,7 @@ impl BrowserRuntime for ChromiumCdpRuntime {
         }
     }
 
+    #[allow(clippy::manual_async_fn)]
     fn dom_dump_interactive(
         &mut self,
     ) -> impl std::future::Future<Output = Result<nyx_iface::ElementDump, RenderError>> + Send {

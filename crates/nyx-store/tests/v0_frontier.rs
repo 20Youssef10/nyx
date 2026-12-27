@@ -39,7 +39,7 @@ async fn schema_versions_apply_in_order_and_idempotently() {
             .fetch_all(store.pool())
             .await
             .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7]); // v7: Phase 3 Batch 1 sessions
     for table in ["snapshots", "pages", "frontier"] {
         let name: Option<String> =
             sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1")
