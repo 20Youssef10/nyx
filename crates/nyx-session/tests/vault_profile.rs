@@ -621,7 +621,7 @@ async fn profile_mount_roundtrip_isolation_and_cdp_hard_deny() {
     assert!(summary.save_profile, "close with save must seal state");
 
     // Session 2 (A, mounted again): state restored into the fresh driver.
-    let info2 = h
+    let _info2 = h
         .service
         .create_session(
             &agent_a,
