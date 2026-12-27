@@ -82,8 +82,7 @@ pub fn parse_script(text: &str) -> Result<SessionScript, ScriptError> {
     // JSON fast path (JSON is a YAML subset; recording exports emit
     // commented YAML, hand-authored scripts may be either).
     let value: serde_json::Value = if trimmed.starts_with('{') {
-        serde_json::from_str(trimmed)
-            .map_err(|e| ScriptError::Parse(format!("json: {e}")))?
+        serde_json::from_str(trimmed).map_err(|e| ScriptError::Parse(format!("json: {e}")))?
     } else {
         parse_yaml_subset(text)?
     };
@@ -91,10 +90,7 @@ pub fn parse_script(text: &str) -> Result<SessionScript, ScriptError> {
         .as_object()
         .ok_or_else(|| ScriptError::Invalid("script root must be a mapping".into()))?;
 
-    let version = obj
-        .get("version")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1) as u32;
+    let version = obj.get("version").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
     if version != SCRIPT_VERSION {
         return Err(ScriptError::Invalid(format!(
             "unsupported script version {version} (expected {SCRIPT_VERSION})"
@@ -120,9 +116,8 @@ pub fn parse_script(text: &str) -> Result<SessionScript, ScriptError> {
         .ok_or_else(|| ScriptError::Invalid("'steps' must be a sequence".into()))?;
     let mut steps = Vec::with_capacity(steps_arr.len());
     for (i, step) in steps_arr.iter().enumerate() {
-        let action: SessionAction = serde_json::from_value(step.clone()).map_err(|e| {
-            ScriptError::Invalid(format!("steps[{i}] is not a valid action: {e}"))
-        })?;
+        let action: SessionAction = serde_json::from_value(step.clone())
+            .map_err(|e| ScriptError::Invalid(format!("steps[{i}] is not a valid action: {e}")))?;
         steps.push(action);
     }
 
@@ -141,13 +136,19 @@ pub fn parse_script(text: &str) -> Result<SessionScript, ScriptError> {
 fn create_from_value(root: &serde_json::Value) -> CreateSessionRequest {
     let obj = root.as_object();
     let get = |k: &str| obj.and_then(|o| o.get(k));
-    let budget = get("budget").and_then(|b| serde_json::from_value::<SessionBudget>(b.clone()).ok());
+    let budget =
+        get("budget").and_then(|b| serde_json::from_value::<SessionBudget>(b.clone()).ok());
     CreateSessionRequest {
         profile: get("profile").and_then(|v| v.as_str()).map(str::to_string),
-        budget_pages: get("budget").and_then(|b| b.get("pages")).and_then(|v| v.as_u64()).map(|n| n as u32),
+        budget_pages: get("budget")
+            .and_then(|b| b.get("pages"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32),
         budget,
         engine: get("engine").and_then(|v| v.as_str()).map(str::to_string),
-        cdp_endpoint: get("cdp_endpoint").and_then(|v| v.as_str()).map(str::to_string),
+        cdp_endpoint: get("cdp_endpoint")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
         idle_ttl_s: get("idle_ttl_s").and_then(|v| v.as_u64()),
         hard_ttl_s: get("hard_ttl_s").and_then(|v| v.as_u64()),
         save_profile_on_close: get("save_profile_on_close")
@@ -159,9 +160,15 @@ fn create_from_value(root: &serde_json::Value) -> CreateSessionRequest {
 fn lint_steps(steps: &[SessionAction], lints: &mut Vec<String>) -> Result<(), ScriptError> {
     for (i, step) in steps.iter().enumerate() {
         match step {
-            SessionAction::Fill { target, selector, value, text } => {
+            SessionAction::Fill {
+                target,
+                selector,
+                value,
+                text,
+            } => {
                 let css = target_css(target).or_else(|| selector.clone());
-                let literal = matches!(value, Some(nyx_iface::FillValue::Text { .. })) || text.is_some();
+                let literal =
+                    matches!(value, Some(nyx_iface::FillValue::Text { .. })) || text.is_some();
                 if literal {
                     if let Some(sel) = &css {
                         if sel.contains("password") {
@@ -204,7 +211,10 @@ fn target_css(t: &Option<nyx_iface::Target>) -> Option<String> {
 /// emitted header). Output round-trips through [`parse_script`].
 pub fn script_to_yaml(script: &SessionScript) -> String {
     let mut out = String::new();
-    out.push_str(&format!("# nyx session script (version {})\n", script.version));
+    out.push_str(&format!(
+        "# nyx session script (version {})\n",
+        script.version
+    ));
     out.push_str(&format!("version: {}\n", script.version));
     out.push_str(&format!("on_failure: {}\n", script.on_failure));
     if let Some(engine) = &script.create.engine {
@@ -278,9 +288,7 @@ pub struct ScriptExport {
 /// Export a session's ActionLog rows to a script. Steps whose payloads
 /// are fully recorded round-trip; fills/evaluates/credential steps
 /// become recorded gaps (the log is redacted by design).
-pub fn export_recording_to_script(
-    rows: &[nyx_store::ActionLogRecord],
-) -> ScriptExport {
+pub fn export_recording_to_script(rows: &[nyx_store::ActionLogRecord]) -> ScriptExport {
     let mut steps = Vec::new();
     let mut gaps = Vec::new();
     for row in rows {
@@ -345,7 +353,10 @@ pub fn export_recording_to_script(
          # a live, changing site. Grants are re-checked at replay.\n"
     );
     for gap in &gaps {
-        yaml.push_str(&format!("# gap seq {} ({}): {}\n", gap.seq, gap.action, gap.reason));
+        yaml.push_str(&format!(
+            "# gap seq {} ({}): {}\n",
+            gap.seq, gap.action, gap.reason
+        ));
     }
     yaml.push_str(&script_to_yaml(&script));
     ScriptExport { script, gaps, yaml }
@@ -414,7 +425,9 @@ fn looks_like_mapping(s: &str) -> bool {
         Some(i) => {
             let key = &s[..i];
             !key.is_empty()
-                && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
                 && (i + 1 == s.len() || s.as_bytes()[i + 1] == b' ')
         }
         None => false,
@@ -440,9 +453,9 @@ fn parse_mapping(lines: &[&str], pos: &mut usize, indent: usize) -> YamlResult {
         if trimmed.starts_with("- ") || trimmed == "-" {
             break;
         }
-        let colon = trimmed.find(':').ok_or_else(|| {
-            ScriptError::Parse(format!("expected 'key:' at line {}", *pos + 1))
-        })?;
+        let colon = trimmed
+            .find(':')
+            .ok_or_else(|| ScriptError::Parse(format!("expected 'key:' at line {}", *pos + 1)))?;
         let key = trimmed[..colon].trim().to_string();
         let rest = trimmed[colon + 1..].trim();
         *pos += 1;
@@ -537,15 +550,17 @@ fn parse_inline(s: &str) -> YamlResult {
     let t = s.trim();
     // strip trailing comment for plain scalars only (flow handled by JSON)
     if t.starts_with('{') || t.starts_with('[') {
-        return serde_json::from_str(t)
-            .map_err(|e| ScriptError::Parse(format!("flow value: {e}")));
+        return serde_json::from_str(t).map_err(|e| ScriptError::Parse(format!("flow value: {e}")));
     }
     if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
         || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
     {
         let inner = &t[1..t.len() - 1];
         let unescaped = if t.starts_with('"') {
-            inner.replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\")
+            inner
+                .replace("\\n", "\n")
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
         } else {
             inner.replace("''", "'")
         };
@@ -579,7 +594,7 @@ mod tests {
 
     #[test]
     fn parses_block_script() {
-        let text = r#"
+        let text = r##"
 version: 1
 on_failure: stop
 engine: chromium
@@ -592,7 +607,7 @@ steps:
     target: {kind: css, selector: "#go"}
   - type: wait_for
     spec: {kind: selector, target: {kind: css, selector: ".done"}}
-"#;
+"##;
         let script = parse_script(text).unwrap();
         assert_eq!(script.version, 1);
         assert_eq!(script.steps.len(), 3);

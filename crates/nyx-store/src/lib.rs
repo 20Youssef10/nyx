@@ -5682,6 +5682,7 @@ impl SessionStore for SqliteStore {
     }
 }
 
+#[async_trait::async_trait]
 impl AuthStore for SqliteStore {
     async fn create_principal(&self, rec: &PrincipalRecord) -> Result<(), StoreError> {
         SqliteStore::create_principal(self, rec).await
