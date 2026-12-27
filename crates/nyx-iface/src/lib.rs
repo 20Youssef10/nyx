@@ -1124,6 +1124,24 @@ impl SessionAction {
         matches!(self, SessionAction::Evaluate { .. })
     }
 
+    /// Page-consuming actions for the per-session `budget.pages` cap
+    /// (Phase 3 Batch 2 entry condition E1): actions that load a page
+    /// or capture/run against a page snapshot — `navigate`, `extract`,
+    /// `screenshot`, `evaluate`. A successful page-consuming action
+    /// consumes one page of budget; denied or failed attempts consume
+    /// none. All other actions (list/click/fill/type/select/hover/
+    /// scroll/press_key/wait_for/assert/checkpoint/fill_credential)
+    /// operate on the already-loaded page and do not consume pages.
+    pub fn is_page_consuming(&self) -> bool {
+        matches!(
+            self,
+            SessionAction::Navigate { .. }
+                | SessionAction::Extract { .. }
+                | SessionAction::Screenshot { .. }
+                | SessionAction::Evaluate { .. }
+        )
+    }
+
     /// The Batch-2 credential consequential class (`credential:use`).
     pub fn is_credential_class(&self) -> bool {
         matches!(self, SessionAction::FillCredential { .. })

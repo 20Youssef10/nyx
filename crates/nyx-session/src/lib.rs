@@ -1060,12 +1060,23 @@ where
         let mut results = Vec::with_capacity(req.actions.len());
         let mut pages_delta: i64 = 0;
         for action in &req.actions {
+            // E1: the page budget is checked against the stored count
+            // plus what this batch has already consumed, so a batch
+            // cannot overshoot the cap between store touches.
+            let pages_used_before = rec.pages_used + pages_delta;
             let result = self
-                .execute_one(principal, &session_id, &rec, action, now)
+                .execute_one(
+                    principal,
+                    &session_id,
+                    &rec,
+                    action,
+                    now,
+                    pages_used_before,
+                )
                 .await;
             match result {
                 Ok(r) => {
-                    if r.action == "navigate" {
+                    if action.is_page_consuming() && r.status == "ok" {
                         pages_delta += 1;
                     }
                     let failed = r.status != "ok";
@@ -1262,6 +1273,7 @@ where
         rec: &nyx_store::SessionRecord,
         action: &SessionAction,
         now: i64,
+        pages_used_before: i64,
     ) -> Result<ActionResult, SessionError> {
         let kind = action.kind();
         let started = Instant::now();
@@ -1296,6 +1308,35 @@ where
                     .await;
             }
         };
+
+        // E1 (Batch 2 entry condition): enforce `budget.pages` BEFORE
+        // dispatch. A page-consuming action at/over the cap is denied
+        // typed + audited and never reaches the driver; non-consuming
+        // actions are unaffected. `pages_used_before` includes this
+        // batch's already-consumed pages (see `act`).
+        if action.is_page_consuming() {
+            if let Some(pages_cap) = rec.budget.pages {
+                if pages_used_before >= i64::from(pages_cap) {
+                    self.denied_counter.fetch_add(1, Ordering::Relaxed);
+                    return self
+                        .deny(
+                            actor,
+                            session_id,
+                            kind,
+                            &payload,
+                            &args_hash,
+                            "budget_exceeded",
+                            "per-session page budget exhausted (pages cap reached; page-consuming action denied before dispatch)",
+                            origin,
+                            now,
+                            rec,
+                            started,
+                            None,
+                        )
+                        .await;
+                }
+            }
+        }
 
         // consequential class: evaluate
         if action.is_consequential_evaluate() {
@@ -1522,10 +1563,10 @@ where
         started: Instant,
         _unused: Option<()>,
     ) -> Result<ActionResult, SessionError> {
-        let status = if code == "configuration_required" {
-            503
-        } else {
-            403
+        let status = match code {
+            "configuration_required" => 503,
+            "budget_exceeded" => 429,
+            _ => 403,
         };
         let mut detail = ErrorDetail::new(code, message, status);
         detail.op = Some("session.act".to_string());

@@ -33,6 +33,10 @@ struct FakeDriver {
     url: String,
     content: String,
     evaluated: AtomicU64,
+    navigated: AtomicU64,
+    extracted: AtomicU64,
+    screenshotted: AtomicU64,
+    fills: std::sync::Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -125,6 +129,10 @@ impl SessionDriverFactory for FakeFactory {
             url: String::new(),
             content: self.content.clone(),
             evaluated: AtomicU64::new(0),
+            navigated: AtomicU64::new(0),
+            extracted: AtomicU64::new(0),
+            screenshotted: AtomicU64::new(0),
+            fills: std::sync::Mutex::new(Vec::new()),
         });
         self.drivers.lock().unwrap().push(d.clone());
         // Hand out a clone-shaped driver: wrap the shared counters via a
@@ -151,14 +159,14 @@ struct SharedDriver(Arc<FakeDriver>);
 #[async_trait]
 impl SessionDriver for SharedDriver {
     async fn navigate(&mut self, url: &str) -> Result<String, nyx_render::RenderError> {
-        // mutate through interior: tests only read `evaluated`
-        let _ = url;
+        self.0.navigated.fetch_add(1, Ordering::SeqCst);
         Ok(url.to_string())
     }
     async fn current_url(&self) -> Option<String> {
         None
     }
     async fn page_content(&mut self) -> Result<String, nyx_render::RenderError> {
+        self.0.extracted.fetch_add(1, Ordering::SeqCst);
         Ok(self.0.content.clone())
     }
     async fn dom_dump(&mut self) -> Result<nyx_iface::ElementDump, nyx_render::RenderError> {
@@ -177,7 +185,8 @@ impl SessionDriver for SharedDriver {
     ) -> Result<(), nyx_render::RenderError> {
         Ok(())
     }
-    async fn fill(&mut self, _t: &Target, _v: &str) -> Result<(), nyx_render::RenderError> {
+    async fn fill(&mut self, _t: &Target, v: &str) -> Result<(), nyx_render::RenderError> {
+        self.0.fills.lock().unwrap().push(v.to_string());
         Ok(())
     }
     async fn select(
@@ -208,6 +217,7 @@ impl SessionDriver for SharedDriver {
         _f: bool,
         _fmt: &str,
     ) -> Result<Vec<u8>, nyx_render::RenderError> {
+        self.0.screenshotted.fetch_add(1, Ordering::SeqCst);
         Ok(vec![0x89, 0x50, 0x4e, 0x47])
     }
     async fn evaluate(
@@ -664,13 +674,16 @@ async fn snapshot_attribution_session_created_carries_ids() {
 
 #[tokio::test]
 async fn ttl_and_caps_enforced() {
+    // Extended in Batch 2 (entry condition E1; QA smallest-fix
+    // "rename-or-extend"): beyond the recorded-fields assertions this
+    // now proves act-time enforcement of `budget.pages` — the first
+    // page-consuming action succeeds, the next is denied typed
+    // (`budget_exceeded`) with the driver counter frozen and a deny
+    // audit row, non-consuming actions still run, and the stored
+    // `pages_used` reflects exactly the one consumed page. A second
+    // session proves intra-batch accounting (cap reached mid-batch).
     let h = harness("<html><body>x</body></html>").await;
     let agent = make_agent(&h.auth, "capped", &["session"]).await;
-    // tiny caps via custom config would need a second service; use the
-    // default concurrent cap path with a burst well above it is slow —
-    // instead assert the create path records TTL clamps + minute cap
-    // expiry semantics through a hard_ttl_s=1 session acted upon after
-    // wall-clock expiry is not deterministic here, so assert page cap:
     let info = h
         .service
         .create_session(
@@ -694,5 +707,137 @@ async fn ttl_and_caps_enforced() {
     assert_eq!(rec.budget.pages, Some(1));
     assert_eq!(rec.budget.minutes, Some(10));
     assert!(rec.idle_ttl_s > 0 && rec.hard_ttl_s >= rec.idle_ttl_s);
+
+    let nav = |url: &str| SessionAction::Navigate {
+        url: url.to_string(),
+        timeout_ms: None,
+    };
+    // First page-consuming action consumes the single page.
+    let r = h
+        .service
+        .act(
+            &agent,
+            &act_req(&info.id, vec![nav("https://example.test/")]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r[0].status, "ok", "{r:?}");
+    assert_eq!(
+        h.factory_drivers.lock().unwrap()[0]
+            .navigated
+            .load(Ordering::SeqCst),
+        1
+    );
+    // Cap reached: the next navigate is denied BEFORE dispatch.
+    let r = h
+        .service
+        .act(
+            &agent,
+            &act_req(&info.id, vec![nav("https://example.test/next")]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r[0].status, "budget_exceeded", "{r:?}");
+    assert_eq!(
+        h.factory_drivers.lock().unwrap()[0]
+            .navigated
+            .load(Ordering::SeqCst),
+        1,
+        "over-budget navigate must never reach the driver"
+    );
+    // Extract is page-consuming too: denied, page content never read.
+    let r = h
+        .service
+        .act(
+            &agent,
+            &act_req(
+                &info.id,
+                vec![SessionAction::Extract {
+                    schema: None,
+                    strategy: "auto".into(),
+                    into_dataset: None,
+                }],
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r[0].status, "budget_exceeded", "{r:?}");
+    assert_eq!(
+        h.factory_drivers.lock().unwrap()[0]
+            .extracted
+            .load(Ordering::SeqCst),
+        0
+    );
+    // Non-consuming actions are unaffected by the exhausted cap.
+    let r = h
+        .service
+        .act(
+            &agent,
+            &act_req(
+                &info.id,
+                vec![SessionAction::List {
+                    interactive_only: true,
+                }],
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r[0].status, "ok", "{r:?}");
+    // Stored usage reflects exactly the one consumed page.
+    let rec = h
+        .store
+        .get_session_scoped(&info.id, Some(&agent.id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.pages_used, 1);
+    // Denials are audited (deny rows naming budget_exceeded).
+    let audit = h.store.list_audit(500).await.unwrap();
+    assert!(
+        audit.iter().any(|a| a.action == "session.act.navigate"
+            && a.decision == "deny"
+            && a.detail_json.contains("budget_exceeded")),
+        "budget denial must be audited: {:?}",
+        audit.iter().map(|a| a.action.clone()).collect::<Vec<_>>()
+    );
+
+    // Intra-batch: [navigate, navigate] under cap=1 consumes once and
+    // denies the second action within the same batch.
+    let info2 = h
+        .service
+        .create_session(
+            &agent,
+            &CreateSessionRequest {
+                budget: Some(nyx_iface::SessionBudget {
+                    pages: Some(1),
+                    minutes: Some(10),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let r = h
+        .service
+        .act(
+            &agent,
+            &act_req(
+                &info2.id,
+                vec![
+                    nav("https://example.test/a"),
+                    nav("https://example.test/b"),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r[0].status, "ok", "{r:?}");
+    assert_eq!(r[1].status, "budget_exceeded", "{r:?}");
+    assert_eq!(
+        h.factory_drivers.lock().unwrap()[1]
+            .navigated
+            .load(Ordering::SeqCst),
+        1
+    );
     let _ = std::fs::remove_dir_all(&h.db_dir);
 }
