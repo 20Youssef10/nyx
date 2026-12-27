@@ -949,7 +949,7 @@ pub struct ActionLogRecord {
 /// v7 (Phase 3 Batch 1): browser sessions, attenuated per-session
 /// grants, the durable ActionLog, and the snapshot-attribution index
 /// (R9: session-created snapshots always carry session + principal).
-const SCHEMA_V7: [&str; 9] = [
+const SCHEMA_V7: [&str; 6] = [
     "CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
         principal_id TEXT NOT NULL,
