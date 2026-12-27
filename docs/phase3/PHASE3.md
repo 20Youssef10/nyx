@@ -999,6 +999,188 @@ smallest new-dep surface atop already-verified in-tree primitives,
 safe Rust under the workspace `unsafe_code = forbid` lint, params
 ratchet upward on re-seal and are never silently weakened.
 
+**Item 2 — `nyx-vault` + store schema v8 (`a129088`, fmt `9008084`).**
+New crate `nyx-vault`: versioned header `{magic, version, kdf
+params (Argon2id m/t/p + salt), AEAD id, wrapped master key}`
+stored as the `vault_meta` singleton; per-secret and per-profile
+HKDF-SHA256 subkeys with context+AAD binding; sealed blobs are
+`nonce ‖ ciphertext+tag` and are the only bytes the store ever
+holds. Owner-only lifecycle (`initialise`/`unlock`/`lock`/
+`rotate_passphrase` re-wrap with ratcheted params, `set_secret`
+with mandatory origin binding, describe-only list, delete);
+agent principals can neither manage nor unlock (typed
+`PermissionDenied`; locked leases `VaultError::Locked`). Session
+surface is the narrow `CredentialProvider` lease trait plus
+`ProfileProvider` — no passphrase/KDF types cross into
+`nyx-session` (dep-direction gate green). Store v8 (both
+backends): `vault_meta`, `vault_secrets`, `profiles`,
+`profile_principals`. Tests (`crates/nyx-vault/tests/vault.rs`):
+`seal_unseal_roundtrip_and_describe_only`,
+`wrong_passphrase_and_tamper_are_indistinguishable` (same variant
+and message for wrong passphrase, tampered record, and tampered
+header), `locked_vault_denies_typed`,
+`kdf_params_upgrade_on_rotate` (old passphrase dead, new params
+in header, records intact), `agent_principals_cannot_manage_vault`,
+`profile_state_sealed_roundtrip` (incl. cross-profile transplant
+rejection via AAD).
+
+**Item 3 — profiles (`259655d`; adapter ensure-page in
+`f638b40`).** Profile entity + ACL in store v8; mount is the
+`profile:mount` consequential class: scope + ACL check,
+fail-closed `session.profile.mount` audit before any driver
+builds, attenuated per-session grant (constrained to the profile
+id), per-action re-check (live principal + grant + ACL) in
+`execute_one`. Credentialed profile + `session:cdp` together is a
+hard deny (`credentialed_profile_cdp_denied` audit detail, no
+driver launched). Persistence is storage-state export/import
+(`BrowserRuntime::export_storage_state` / `import_cookies` /
+`import_local_storage` below the trait; CDP `Storage.getCookies`/
+`setCookies` for all cookies incl. HttpOnly, JS localStorage for
+the current origin), sealed under the per-profile subkey at
+save-on-close and checkpoint, imported at mount/recovery behind
+gated navigations to each recorded origin. Each session launch is
+a dedicated browser process (process-per-profile by
+construction). Tests:
+`profile_mount_roundtrip_isolation_and_cdp_hard_deny` (hermetic
+roundtrip, cross-principal denial launches nothing, CDP hard
+deny audited) and the pinned-Chromium leg below.
+
+**Item 4 — credential use (`f638b40`).** `fill_credential` (and
+`fill` with a credential value) is live behind `credential:use`:
+live grant re-check → origin-bound one-time lease from the
+vault → fail-closed `session.action.credential_fill` audit
+(alias/key/origin/lease id/sealed fingerprint only) → trusted-
+input fill; the value never enters results, logs, or page JS.
+Locked/unconfigured/mismatch/unknown/tamper deny typed
+(`configuration_required` / `credential_origin_mismatch` /
+`credential_not_found` / `credential_unavailable`), audited
+fail-closed, counted. The Batch 1 redactor is extended to
+credential payloads (stray value keys stripped defensively;
+payloads are reference-only by construction). Surfaces:
+REST owner-only vault lifecycle (`POST/GET/DELETE
+/v1/vault/secrets[/{alias}/{key}]`, `POST /v1/vault/rotate`,
+`POST/GET /v1/profiles`, `POST /v1/profiles/{id}/grant`; values
+in request bodies only, describe-only responses, management
+audited without values) and CLI `nyx vault init|set|list|delete|
+rotate` + `nyx profile create|ls|grant` (passphrase/value from
+env or TTY, never argv). `nyx serve` and CLI session hosts
+attach the vault providers (env unlock at startup; locked hosts
+deny typed). MCP gained **no** vault tools: credential actions
+remain reference-only and ride the pre-existing elicitation gate
+(`consequential_scope` covers `credential:use`/`profile:mount`
+since Batch 1). Crash-replay: `crash_session` supervisor hook +
+`recover_session` — respawn, re-import profile, replay
+declared-safe journal actions through `act` (grants/budgets
+re-checked); `fill`/`type`/`evaluate`/`fill_credential` are
+recorded gaps, never auto-replayed. Tests:
+`credential_fill_materialises_only_into_driver_and_sentinel_sweep_clean`,
+`credential_fill_without_grant_denied_and_audited_not_reaching_driver`,
+`credential_fill_locked_vault_denies_configuration_required`,
+`crash_replay_skips_credential_and_evaluate_with_gaps` (harness
+kill, recovered driver receives no fill, exactly one journal
+credential row), and
+`profile_storage_roundtrip_and_credential_fill_contract`
+(pinned Chromium through the proxy).
+
+**Item 5 — QA fixes (`7cf223e` + Item 4 tests).** Sentinel-fill
+recording-export test: `sentinel_fill_recording_export_has_gap_and_no_value`
+(literal sentinel fill reaches the driver, export YAML carries
+no trace, fill is a recorded gap). PG/SQLite fresh-schema
+assert: `fresh_schema_version_is_current`
+(`crates/nyx-store/tests/contract.rs`) — exact `[1..=8]` on a
+fresh SQLite DB incl. v8 tables; current-version (v8 present
+and maximal) on the Postgres leg. Store-contract dispatch at
+`54ba36e`: run [52073469620](https://github.com/20Youssef10/nyx/actions/runs/52073469620)
+— **success** (Postgres + SeaweedFS job).
+
+**Sentinel sweep (evidence).** Sentinel values
+(`SENTINEL-SECRET-99` hermetic, `SENTINEL-CRED-CONTRACT-5`
+Chromium, `SENTINEL-FILL-77` literal fill) asserted absent from:
+ActionLog payloads/args_hash/result rows — pass; persistent
+audit rows (action/target/detail) — pass; element dumps
+(hermetic fake dump and Chromium dump JSON searched) — pass;
+recording→script export YAML — pass (fills/credentials/
+evaluates emitted as gaps); DB rows (sealed secret bytes and
+sealed profile state searched byte-wise) — pass; error strings
+(origin-mismatch message asserted clean) — pass. The only
+materialisation points are the trusted-input fill itself and,
+in the Chromium contract leg only, an owner-granted `evaluate`
+readback held in memory (never persisted: ActionLog result rows
+carry ids/status only).
+
+**Claim boundary (Batch 2, as implemented).** Claimed:
+cookie+localStorage persistence across sessions on the pinned
+Chromium build, via sealed storage-state snapshot
+(`Capabilities.profiles` true on managed launches; false on CDP
+attach/unlaunched). Export scope stated plainly: all cookies
+plus the localStorage of the page's current origin at export
+time. IndexedDB status verbatim: **IndexedDB restore is
+unimplemented in Batch 2 — the profile record carries an
+`experimental_indexeddb` label (default false) only; no
+IndexedDB export/import exists, nothing is claimed in the
+capability surface or docs, and the flag is never flipped by
+default** (Phase 1 Spike S3 records were re-read at entry;
+no CI fixture probe of IndexedDB restore was added, so per the
+S3 boundary it stays unimplemented and unclaimed).
+
+**R10 touch log: none.** No Batch 2 commit touches webhook code
+(`nyx-jobs` webhooks / store webhook rows are unchanged in
+`c1a3a8b..HEAD`); webhook secrets remain plaintext at rest
+under the accepted R10 tradeoff and were **not** migrated into
+the vault.
+
+**Run log (append-only; real IDs).** `52052520599` @`9298f21`
+lint fail (2 rustfmt hunks), test/MSRV/gen pass →
+`40dc3b8` rustfmt; `52060054269` @`40dc3b8` **success** (all) →
+`52060707308` @`a129088` fail (stale lock `--locked` + vault/store
+rustfmt) → `52061846961` @`7cf223e` fail (`Eq` over `f64` expiry
++ Item 3/4 rustfmt) → `52062343415` @`e1d690d` fail (E0034 ×3
+storage-state ambiguity) → `52062677526` @`faea444` fail (E0004
+MCP `SessionError` match) → `52063152107` @`ea48687` fail (E0308
+×2 server) → `52063709665` @`7bdbd6a` fail (gen clean-tree only;
+artefact harvested at `3f2eb50`: Cargo.lock +
+OpenAPI/SDK models) → `52064183253` @`3f2eb50`
+test/MSRV/gen success, lint fail (2× `doc_lazy_continuation`) →
+`52071153639` @`1cdeb70` lint fail (4× deprecated
+`Array::from_slice`, `is_multiple_of`) → `52071688977` @`c56ddc8`
+cancelled by successor push (lint had failed on `nyx-render`:
+`manual_async_fn` + 3× noop `Browser` clone) → `52072087537`
+@`0e210a1` lint fail (1 unused test binding), gen success →
+`52072748002` @`54ba36e` **success (lint/test/MSRV/gen)** →
+store-contract `52073469620` @`54ba36e` **success**.
+
+**Push counts (reported per discipline, not silently).**
+Batch 2 pushes to origin: 1 = Step 0 + E1/E2 (`1cee068`…`9298f21`);
+2 = rustfmt (`40dc3b8`); 3 = Item 1 + Item 2 (`57d1077`,
+`a129088`); 4 = Items 3–5 (`9008084`…`7cf223e`); 5 = `Eq`/fmt
+(`e1d690d`); 6 = UFCS (`faea444`); 7 = MCP arm (`ea48687`);
+8 = server/CLI fixes (`7bdbd6a`); 9 = harvest (`3f2eb50`);
+10 = lint roots (`1cdeb70`); 11 = vault clippy (`c56ddc8`);
+12 = render clippy (`0e210a1`); 13 = test clippy (`54ba36e`);
+14 = this docs close-out. Items 3–5 as a group took pushes
+4–13 (10 pushes): the >4-push guideline was exceeded with a
+named root cause per push above (compile frontier advancing
+crate by crate under the no-local-build rule; no oscillation).
+Items 1–2 took pushes 3–4. No push was made without reading the
+preceding run's diagnostics.
+
+**Residuals carried.** (a) IndexedDB unimplemented/unclaimed
+(label only, above). (b) Storage-state export captures
+current-origin localStorage only (cookies are context-wide).
+(c) Mount-import navigations are not charged to `budget.pages`.
+(d) Crash-replay v0 replays the full safe journal in order (not
+checkpoint-windowed); profile snapshots are taken at checkpoint
+and close-save; no exactly-once claim for live-site effects.
+(e) Passphrase rotation re-wraps the same master key (records
+untouched, old passphrase dead immediately); fresh-master
+re-seal rotation is not implemented. (f) REST vault unlock is
+env-based per request/host startup (`NYX_VAULT_PASSPHRASE`,
+owner-local processes only); stdio-MCP session attach is
+unchanged from Batch 1. (g) FR-21 CDP proxy-bypass residual and
+R1/R5/R7/R9/R10/R11 carry unchanged. Security/QA delta reviews
+for Batch 2 are briefed separately by the chief (record slots
+under `docs/phase3/reviews/`); this batch pre-writes no verdict.
+
 ### Batch 3 status
 
 _Not started._
