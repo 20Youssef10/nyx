@@ -22,7 +22,7 @@ use nyx_iface::{
 use nyx_session::{
     ChromiumDriverFactory, PrincipalAuditSink, SessionConfig, SessionService,
 };
-use nyx_store::{AnyStore, AuthStore, SqliteStore, StateStore};
+use nyx_store::{AnyStore, SqliteStore, StateStore};
 
 const T0: i64 = 1_788_000_000;
 
@@ -59,7 +59,7 @@ fn serve_site() -> String {
                 };
                 let status = if body == "not found" { 404 } else { 200 };
                 let response = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status} OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );

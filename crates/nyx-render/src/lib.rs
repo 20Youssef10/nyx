@@ -1442,6 +1442,7 @@ fn isolated_launch_token() -> String {
 /// including a pre-set `NYX_IN_NS=1` — means "not entered": nsenter
 /// must still run. Unit-tested below.
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 fn in_ns_guard_satisfied(env_value: Option<&str>, token: &str) -> bool {
     env_value == Some(token)
 }
