@@ -5943,22 +5943,20 @@ impl SqliteStore {
         let _guard = self.write_lock.lock().await;
         let pool = self.pool.clone();
         let (pid, sealed) = (profile_id.to_string(), sealed_state.to_vec());
-        let version = self
-            .retry_busy(|| async {
-                sqlx::query(
-                    "UPDATE profiles SET sealed_state = ?1, \
-                     snapshot_version = snapshot_version + 1, updated_at = ?2 \
-                     WHERE id = ?3",
-                )
-                .bind(&sealed)
-                .bind(now)
-                .bind(&pid)
-                .execute(&pool)
-                .await?;
-                Ok::<(), sqlx::Error>(())
-            })
+        self.retry_busy(|| async {
+            sqlx::query(
+                "UPDATE profiles SET sealed_state = ?1, \
+                 snapshot_version = snapshot_version + 1, updated_at = ?2 \
+                 WHERE id = ?3",
+            )
+            .bind(&sealed)
+            .bind(now)
+            .bind(&pid)
+            .execute(&pool)
             .await?;
-        let _ = version;
+            Ok::<(), sqlx::Error>(())
+        })
+        .await?;
         let row = sqlx::query_scalar("SELECT snapshot_version FROM profiles WHERE id = ?1")
             .bind(profile_id)
             .fetch_optional(&self.pool)

@@ -980,10 +980,10 @@ pub struct LocalStorageEntry {
     pub value: String,
 }
 
-/// Sealed profile snapshot payload (Batch 2 claim boundary: cookie
-/// + localStorage restore only; IndexedDB is experimental-only and
-/// is **not** part of this shape). Export captures all cookies plus
-/// the localStorage of the page's current origin.
+/// Sealed profile snapshot payload (Batch 2 claim boundary:
+/// cookie plus localStorage restore only; IndexedDB is
+/// experimental-only and is **not** part of this shape). Export
+/// captures all cookies plus the localStorage of the current origin.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct StorageState {
