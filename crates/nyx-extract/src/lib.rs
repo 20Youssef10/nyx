@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 /// Plugin-slot registry + trait types (FR-43a internal slot only;
 /// re-exported so ladder callers need not depend on the slot crate
 /// directly).
-pub use nyx_plugin_api::{SlotOutcome, StrategySlot, StrategySlotRegistry};
+pub use nyx_plugin_api::{ExtractSpec, SlotOutcome, StrategySlot, StrategySlotRegistry};
 
 /// Extraction pipeline version. Golden artefacts are reproducible iff
 /// (snapshot bytes, options incl. recipe/plugin hashes, pipeline version,
@@ -1017,11 +1017,11 @@ fn candidate_value_text(node: NodeRef<Node>, tag: &str) -> String {
     }
 }
 
-fn first_following_element(
-    parent: NodeRef<Node>,
-    after: NodeRef<Node>,
+fn first_following_element<'a>(
+    parent: NodeRef<'a, Node>,
+    after: NodeRef<'a, Node>,
     want_tag: &str,
-) -> Option<NodeRef<Node>> {
+) -> Option<NodeRef<'a, Node>> {
     let mut seen = false;
     for child in parent.children() {
         if !seen {
@@ -1898,14 +1898,14 @@ struct LearnedHit {
 }
 
 fn valid_css_ident(text: &str) -> bool {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => (first.is_alphabetic() || first == '_' || first == '-'),
-        None => return false,
-    }
-    &&text
-        .chars()
-        .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    let first_ok = matches!(
+        text.chars().next(),
+        Some(c) if c.is_alphabetic() || c == '_' || c == '-'
+    );
+    first_ok
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
 }
 
 fn selector_candidates_for(node: NodeRef<Node>) -> Vec<String> {
@@ -2290,7 +2290,7 @@ fn extract_with_slot(
     fields: &[(String, serde_json::Value)],
     required: &HashSet<String>,
 ) -> Result<Record, String> {
-    let spec = nyx_iface::ExtractSpec {
+    let spec = ExtractSpec {
         schema: schema.clone(),
         strategy: strategy.to_string(),
     };

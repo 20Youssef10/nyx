@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nyx_iface::ExtractSpec;
+pub use nyx_iface::ExtractSpec;
 
 /// Outcome of one strategy-slot attempt. `None`-equivalent exhaustion of
 /// the ladder is represented by the caller, never by invented fields:
