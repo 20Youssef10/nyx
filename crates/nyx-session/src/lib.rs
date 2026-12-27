@@ -342,7 +342,8 @@ impl SessionDriver for nyx_render::ChromiumCdpRuntime {
         self.page_url().await
     }
     async fn page_content(&mut self) -> Result<String, nyx_render::RenderError> {
-        self.page_content().await
+        // UFCS to the inherent impl (same-name trait method would recurse).
+        nyx_render::ChromiumCdpRuntime::page_content(self).await
     }
     async fn dom_dump(&mut self) -> Result<nyx_iface::ElementDump, nyx_render::RenderError> {
         use nyx_render::BrowserRuntime as _;

@@ -4448,6 +4448,7 @@ impl SqliteStore {
     /// Append one ActionLog row; `seq` is allocated atomically from the
     /// current max so concurrent writers cannot collide (gaps are
     /// acceptable, duplicates are not).
+    #[allow(clippy::too_many_arguments)]
     pub async fn append_action_log(
         &self,
         session_id: &str,
