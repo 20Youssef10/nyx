@@ -680,6 +680,57 @@ async fn usage_reservation_caps() {
         .unwrap());
 }
 
+/// Item 5 (Phase 3 Batch 2 QA): a FRESH database (never migrated)
+/// must reach the current schema version on both backends — v7
+/// (Batch 1 sessions) and v8 (Batch 2 vault/profiles) included.
+/// SQLite temp DBs are fresh by construction (exact version list);
+/// the Postgres leg asserts the current version is present and
+/// maximal on its (possibly shared) fresh-per-run database.
+#[tokio::test]
+async fn fresh_schema_version_is_current() {
+    let h = harness("freshver").await;
+    match &*h.store {
+        AnyStore::Sqlite(s) => {
+            let versions: Vec<i64> =
+                sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
+                    .fetch_all(s.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(
+                versions,
+                vec![1, 2, 3, 4, 5, 6, 7, 8],
+                "fresh SQLite DB must apply v1..=v8 in order"
+            );
+            for table in ["vault_meta", "vault_secrets", "profiles", "profile_principals"] {
+                let name: Option<String> = sqlx::query_scalar(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                )
+                .bind(table)
+                .fetch_optional(s.pool())
+                .await
+                .unwrap();
+                assert_eq!(name.as_deref(), Some(table), "v8 table {table} missing");
+            }
+        }
+        AnyStore::Postgres(p) => {
+            let versions: Vec<i64> =
+                sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
+                    .fetch_all(p.pool())
+                    .await
+                    .unwrap();
+            assert!(
+                versions.contains(&8),
+                "fresh Postgres DB must have applied v8: {versions:?}"
+            );
+            assert_eq!(
+                versions.iter().max(),
+                Some(&8),
+                "v8 must be the current schema version: {versions:?}"
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn sqlite_db_file_is_0600() {
