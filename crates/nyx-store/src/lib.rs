@@ -608,6 +608,33 @@ fn action_log_row(r: &sqlx::sqlite::SqliteRow) -> ActionLogRecord {
     }
 }
 
+fn vault_secret_row(r: &sqlx::sqlite::SqliteRow) -> VaultSecretRecord {
+    VaultSecretRecord {
+        alias: r.get("alias"),
+        key_name: r.get("key_name"),
+        owner_principal_id: r.get("owner_principal_id"),
+        origins: serde_json::from_str(&r.get::<String, _>("origins_json")).unwrap_or_default(),
+        sealed: r.get("sealed"),
+        fingerprint: r.get("fingerprint"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    }
+}
+
+fn profile_row(r: &sqlx::sqlite::SqliteRow) -> ProfileRecord {
+    ProfileRecord {
+        id: r.get("id"),
+        name: r.get("name"),
+        owner_principal_id: r.get("owner_principal_id"),
+        credentialed: r.get::<i64, _>("credentialed") != 0,
+        experimental_indexeddb: r.get::<i64, _>("experimental_indexeddb") != 0,
+        sealed_state: r.try_get("sealed_state").ok().flatten(),
+        snapshot_version: r.get("snapshot_version"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    }
+}
+
 fn row_to_principal(row: &sqlx::sqlite::SqliteRow) -> PrincipalRecord {
     let scopes: Vec<String> =
         serde_json::from_str(&row.get::<String, _>("scopes_json")).unwrap_or_default();
@@ -993,6 +1020,101 @@ const SCHEMA_V7: [&str; 6] = [
     "CREATE INDEX IF NOT EXISTS idx_action_log_session ON action_log(session_id, seq)",
     // Snapshot attribution indexes are created conditionally in
     // init_schema (synthetic partial DBs may lack the table yet).
+];
+
+/// One sealed vault secret row (schema v8, Phase 3 Batch 2): the
+/// secret value exists only inside `sealed` (AEAD ciphertext under a
+/// vault subkey — see `nyx-vault`); a database dump therefore never
+/// yields plaintext. `fingerprint` is the SHA-256 of the sealed
+/// bytes (safe to log; never a hash of the plaintext).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultSecretRecord {
+    /// Credential alias (reference name, never a secret).
+    pub alias: String,
+    /// Key name within the alias record.
+    pub key_name: String,
+    /// Owning principal id (the vault owner; `owner` in practice).
+    pub owner_principal_id: String,
+    /// Exact origins (`scheme://host[:port]`) the secret is bound to.
+    pub origins: Vec<String>,
+    /// Sealed bytes: nonce ‖ XChaCha20-Poly1305 ciphertext+tag.
+    pub sealed: Vec<u8>,
+    /// SHA-256 (hex) of `sealed` — the loggable fingerprint.
+    pub fingerprint: String,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Unix seconds.
+    pub updated_at: i64,
+}
+
+/// One browser-profile row (schema v8): profile state (cookies +
+/// localStorage) lives only inside `sealed_state` (sealed under a
+/// per-profile vault subkey) — cookies can carry session tokens, so
+/// profile state is treated as secret at rest, same as credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileRecord {
+    /// Profile identifier (`prof_…`).
+    pub id: String,
+    /// Unique profile name (session create names profiles by this).
+    pub name: String,
+    /// Owning principal id.
+    pub owner_principal_id: String,
+    /// Credentialed profiles get process isolation and are never
+    /// mounted over external CDP endpoints (hard deny).
+    pub credentialed: bool,
+    /// Experimental-only label; off by default and never claimed
+    /// (IndexedDB restore is unimplemented in Batch 2 — see
+    /// `docs/phase3/PHASE3.md` Batch 2 claim boundary).
+    pub experimental_indexeddb: bool,
+    /// Sealed storage-state blob, when a snapshot exists.
+    pub sealed_state: Option<Vec<u8>>,
+    /// Monotone snapshot version (bumped on every save).
+    pub snapshot_version: i64,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Unix seconds.
+    pub updated_at: i64,
+}
+
+/// v8 (Phase 3 Batch 2): passphrase-sealed vault (`vault_meta` header
+/// singleton + sealed secret rows) and persistent profiles with a
+/// principal ACL join. Sealed bytes only — no plaintext secret or
+/// profile state ever lands in a row.
+const SCHEMA_V8: [&str; 6] = [
+    "CREATE TABLE IF NOT EXISTS vault_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        header_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS vault_secrets (
+        alias TEXT NOT NULL,
+        key_name TEXT NOT NULL,
+        owner_principal_id TEXT NOT NULL,
+        origins_json TEXT NOT NULL DEFAULT '[]',
+        sealed BLOB NOT NULL,
+        fingerprint TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (alias, key_name)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_vault_secrets_owner ON vault_secrets(owner_principal_id)",
+    "CREATE TABLE IF NOT EXISTS profiles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        owner_principal_id TEXT NOT NULL,
+        credentialed INTEGER NOT NULL DEFAULT 0,
+        experimental_indexeddb INTEGER NOT NULL DEFAULT 0,
+        sealed_state BLOB,
+        snapshot_version INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS profile_principals (
+        profile_id TEXT NOT NULL REFERENCES profiles(id),
+        principal_id TEXT NOT NULL,
+        PRIMARY KEY (profile_id, principal_id)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_profile_principals_principal ON profile_principals(principal_id)",
 ];
 
 /// Snapshot-row parameters for [`Store::complete_page`]: the blob
@@ -1477,6 +1599,18 @@ impl SqliteStore {
                 }
                 sqlx::query(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(7, ?1)",
+                )
+                .bind(now_unix())
+                .execute(&pool)
+                .await?;
+            }
+            if !applied.contains(&8) {
+                // v8 (Phase 3 Batch 2): vault header/secrets + profiles.
+                for stmt in SCHEMA_V8 {
+                    sqlx::query(stmt).execute(&pool).await?;
+                }
+                sqlx::query(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(8, ?1)",
                 )
                 .bind(now_unix())
                 .execute(&pool)
@@ -5089,6 +5223,54 @@ pub trait SessionStore: Send + Sync {
     ) -> Result<String, StoreError>;
 }
 
+/// Vault/profile storage surface (schema v8, Phase 3 Batch 2).
+/// Everything here is sealed bytes + metadata at the store layer:
+/// plaintext secrets and plaintext profile state never enter a row
+/// (the `nyx-vault` crate owns sealing; this trait owns persistence).
+#[async_trait::async_trait]
+pub trait VaultStore: Send + Sync {
+    /// The vault header JSON (singleton row), when initialised.
+    async fn get_vault_header(&self) -> Result<Option<String>, StoreError>;
+    /// Insert or replace the vault header (initialise / rotate).
+    async fn put_vault_header(&self, header_json: &str, now: i64) -> Result<(), StoreError>;
+    /// Insert or replace one sealed secret.
+    async fn put_vault_secret(&self, rec: &VaultSecretRecord) -> Result<(), StoreError>;
+    /// Fetch one sealed secret by reference.
+    async fn get_vault_secret(
+        &self,
+        alias: &str,
+        key_name: &str,
+    ) -> Result<Option<VaultSecretRecord>, StoreError>;
+    /// List sealed secrets (metadata + sealed bytes; callers describe,
+    /// never expose values — there are none here to expose).
+    async fn list_vault_secrets(&self) -> Result<Vec<VaultSecretRecord>, StoreError>;
+    /// Delete one sealed secret; false when it did not exist.
+    async fn delete_vault_secret(&self, alias: &str, key_name: &str) -> Result<bool, StoreError>;
+    /// Insert a profile row.
+    async fn create_profile(&self, rec: &ProfileRecord) -> Result<(), StoreError>;
+    /// Fetch a profile by id or unique name (session create names
+    /// profiles; `None` = unknown — callers deny without an oracle).
+    async fn get_profile(&self, id_or_name: &str) -> Result<Option<ProfileRecord>, StoreError>;
+    /// List profiles (describe surface).
+    async fn list_profiles(&self) -> Result<Vec<ProfileRecord>, StoreError>;
+    /// Replace a profile's sealed state, bumping `snapshot_version`;
+    /// returns the new version (0 when the profile does not exist).
+    async fn put_profile_state(
+        &self,
+        profile_id: &str,
+        sealed_state: &[u8],
+        now: i64,
+    ) -> Result<i64, StoreError>;
+    /// Grant a principal ACL access to mount a profile (idempotent).
+    async fn grant_profile_principal(
+        &self,
+        profile_id: &str,
+        principal_id: &str,
+    ) -> Result<(), StoreError>;
+    /// Principal ids ACL-granted on a profile.
+    async fn profile_principals(&self, profile_id: &str) -> Result<Vec<String>, StoreError>;
+}
+
 /// Identity storage surface (principals/keys/audit/usage).
 #[async_trait::async_trait]
 pub trait AuthStore: Send + Sync {
@@ -5579,6 +5761,310 @@ impl StateStore for SqliteStore {
     }
     async fn list_snapshot_relpaths(&self) -> Result<Vec<String>, StoreError> {
         SqliteStore::list_snapshot_relpaths(self).await
+    }
+}
+
+impl SqliteStore {
+    /// Vault header singleton read.
+    pub async fn get_vault_header(&self) -> Result<Option<String>, StoreError> {
+        let row = sqlx::query("SELECT header_json FROM vault_meta WHERE id = 1")
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.get::<String, _>("header_json")))
+    }
+
+    /// Vault header insert-or-replace (initialise / passphrase rotate).
+    pub async fn put_vault_header(&self, header_json: &str, now: i64) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let header = header_json.to_string();
+        self.retry_busy(|| async {
+            sqlx::query(
+                "INSERT INTO vault_meta(id, header_json, updated_at) VALUES(1, ?1, ?2) \
+                 ON CONFLICT(id) DO UPDATE SET header_json = excluded.header_json, \
+                 updated_at = excluded.updated_at",
+            )
+            .bind(&header)
+            .bind(now)
+            .execute(&pool)
+            .await?;
+            Ok::<(), sqlx::Error>(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Sealed-secret insert-or-replace by (alias, key_name).
+    pub async fn put_vault_secret(&self, rec: &VaultSecretRecord) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let rec = rec.clone();
+        self.retry_busy(|| async {
+            let origins_json =
+                serde_json::to_string(&rec.origins).unwrap_or_else(|_| "[]".into());
+            sqlx::query(
+                "INSERT INTO vault_secrets(alias, key_name, owner_principal_id, \
+                 origins_json, sealed, fingerprint, created_at, updated_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                 ON CONFLICT(alias, key_name) DO UPDATE SET \
+                 owner_principal_id = excluded.owner_principal_id, \
+                 origins_json = excluded.origins_json, \
+                 sealed = excluded.sealed, fingerprint = excluded.fingerprint, \
+                 updated_at = excluded.updated_at",
+            )
+            .bind(&rec.alias)
+            .bind(&rec.key_name)
+            .bind(&rec.owner_principal_id)
+            .bind(&origins_json)
+            .bind(&rec.sealed)
+            .bind(&rec.fingerprint)
+            .bind(rec.created_at)
+            .bind(rec.updated_at)
+            .execute(&pool)
+            .await?;
+            Ok::<(), sqlx::Error>(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Sealed-secret fetch by reference.
+    pub async fn get_vault_secret(
+        &self,
+        alias: &str,
+        key_name: &str,
+    ) -> Result<Option<VaultSecretRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT alias, key_name, owner_principal_id, origins_json, sealed, \
+             fingerprint, created_at, updated_at FROM vault_secrets \
+             WHERE alias = ?1 AND key_name = ?2",
+        )
+        .bind(alias)
+        .bind(key_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| vault_secret_row(&r)))
+    }
+
+    /// All sealed secrets, alias/key order.
+    pub async fn list_vault_secrets(&self) -> Result<Vec<VaultSecretRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT alias, key_name, owner_principal_id, origins_json, sealed, \
+             fingerprint, created_at, updated_at FROM vault_secrets \
+             ORDER BY alias ASC, key_name ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(vault_secret_row).collect())
+    }
+
+    /// Delete one sealed secret.
+    pub async fn delete_vault_secret(
+        &self,
+        alias: &str,
+        key_name: &str,
+    ) -> Result<bool, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (alias, key_name) = (alias.to_string(), key_name.to_string());
+        let hit = self
+            .retry_busy(|| async {
+                let res = sqlx::query(
+                    "DELETE FROM vault_secrets WHERE alias = ?1 AND key_name = ?2",
+                )
+                .bind(&alias)
+                .bind(&key_name)
+                .execute(&pool)
+                .await?;
+                Ok::<u64, sqlx::Error>(res.rows_affected())
+            })
+            .await?;
+        Ok(hit > 0)
+    }
+
+    /// Profile insert.
+    pub async fn create_profile(&self, rec: &ProfileRecord) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let rec = rec.clone();
+        self.retry_busy(|| async {
+            sqlx::query(
+                "INSERT INTO profiles(id, name, owner_principal_id, credentialed, \
+                 experimental_indexeddb, sealed_state, snapshot_version, created_at, updated_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )
+            .bind(&rec.id)
+            .bind(&rec.name)
+            .bind(&rec.owner_principal_id)
+            .bind(i64::from(rec.credentialed))
+            .bind(i64::from(rec.experimental_indexeddb))
+            .bind(&rec.sealed_state)
+            .bind(rec.snapshot_version)
+            .bind(rec.created_at)
+            .bind(rec.updated_at)
+            .execute(&pool)
+            .await?;
+            Ok::<(), sqlx::Error>(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Profile fetch by id or unique name.
+    pub async fn get_profile(
+        &self,
+        id_or_name: &str,
+    ) -> Result<Option<ProfileRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, name, owner_principal_id, credentialed, \
+             experimental_indexeddb, sealed_state, snapshot_version, created_at, \
+             updated_at FROM profiles WHERE id = ?1 OR name = ?1 LIMIT 1",
+        )
+        .bind(id_or_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| profile_row(&r)))
+    }
+
+    /// All profiles, name order.
+    pub async fn list_profiles(&self) -> Result<Vec<ProfileRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, name, owner_principal_id, credentialed, \
+             experimental_indexeddb, sealed_state, snapshot_version, created_at, \
+             updated_at FROM profiles ORDER BY name ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(profile_row).collect())
+    }
+
+    /// Replace sealed profile state; bumps `snapshot_version`.
+    pub async fn put_profile_state(
+        &self,
+        profile_id: &str,
+        sealed_state: &[u8],
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (pid, sealed) = (profile_id.to_string(), sealed_state.to_vec());
+        let version = self
+            .retry_busy(|| async {
+                sqlx::query(
+                    "UPDATE profiles SET sealed_state = ?1, \
+                     snapshot_version = snapshot_version + 1, updated_at = ?2 \
+                     WHERE id = ?3",
+                )
+                .bind(&sealed)
+                .bind(now)
+                .bind(&pid)
+                .execute(&pool)
+                .await?;
+                Ok::<(), sqlx::Error>(())
+            })
+            .await?;
+        let _ = version;
+        let row = sqlx::query_scalar("SELECT snapshot_version FROM profiles WHERE id = ?1")
+            .bind(profile_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.unwrap_or(0))
+    }
+
+    /// Idempotent profile ACL grant.
+    pub async fn grant_profile_principal(
+        &self,
+        profile_id: &str,
+        principal_id: &str,
+    ) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (pid, principal) = (profile_id.to_string(), principal_id.to_string());
+        self.retry_busy(|| async {
+            sqlx::query(
+                "INSERT OR IGNORE INTO profile_principals(profile_id, principal_id) \
+                 VALUES(?1, ?2)",
+            )
+            .bind(&pid)
+            .bind(&principal)
+            .execute(&pool)
+            .await?;
+            Ok::<(), sqlx::Error>(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Profile ACL principal ids.
+    pub async fn profile_principals(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT principal_id FROM profile_principals WHERE profile_id = ?1 \
+             ORDER BY principal_id ASC",
+        )
+        .bind(profile_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+}
+
+#[async_trait::async_trait]
+impl VaultStore for SqliteStore {
+    async fn get_vault_header(&self) -> Result<Option<String>, StoreError> {
+        SqliteStore::get_vault_header(self).await
+    }
+    async fn put_vault_header(&self, header_json: &str, now: i64) -> Result<(), StoreError> {
+        SqliteStore::put_vault_header(self, header_json, now).await
+    }
+    async fn put_vault_secret(&self, rec: &VaultSecretRecord) -> Result<(), StoreError> {
+        SqliteStore::put_vault_secret(self, rec).await
+    }
+    async fn get_vault_secret(
+        &self,
+        alias: &str,
+        key_name: &str,
+    ) -> Result<Option<VaultSecretRecord>, StoreError> {
+        SqliteStore::get_vault_secret(self, alias, key_name).await
+    }
+    async fn list_vault_secrets(&self) -> Result<Vec<VaultSecretRecord>, StoreError> {
+        SqliteStore::list_vault_secrets(self).await
+    }
+    async fn delete_vault_secret(
+        &self,
+        alias: &str,
+        key_name: &str,
+    ) -> Result<bool, StoreError> {
+        SqliteStore::delete_vault_secret(self, alias, key_name).await
+    }
+    async fn create_profile(&self, rec: &ProfileRecord) -> Result<(), StoreError> {
+        SqliteStore::create_profile(self, rec).await
+    }
+    async fn get_profile(&self, id_or_name: &str) -> Result<Option<ProfileRecord>, StoreError> {
+        SqliteStore::get_profile(self, id_or_name).await
+    }
+    async fn list_profiles(&self) -> Result<Vec<ProfileRecord>, StoreError> {
+        SqliteStore::list_profiles(self).await
+    }
+    async fn put_profile_state(
+        &self,
+        profile_id: &str,
+        sealed_state: &[u8],
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        SqliteStore::put_profile_state(self, profile_id, sealed_state, now).await
+    }
+    async fn grant_profile_principal(
+        &self,
+        profile_id: &str,
+        principal_id: &str,
+    ) -> Result<(), StoreError> {
+        SqliteStore::grant_profile_principal(self, profile_id, principal_id).await
+    }
+    async fn profile_principals(&self, profile_id: &str) -> Result<Vec<String>, StoreError> {
+        SqliteStore::profile_principals(self, profile_id).await
     }
 }
 
@@ -6764,6 +7250,107 @@ impl SessionStore for AnyStore {
                 )
                 .await
             }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl VaultStore for AnyStore {
+    async fn get_vault_header(&self) -> Result<Option<String>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => VaultStore::get_vault_header(s).await,
+            AnyStore::Postgres(p) => VaultStore::get_vault_header(p).await,
+        }
+    }
+    async fn put_vault_header(&self, header_json: &str, now: i64) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => VaultStore::put_vault_header(s, header_json, now).await,
+            AnyStore::Postgres(p) => VaultStore::put_vault_header(p, header_json, now).await,
+        }
+    }
+    async fn put_vault_secret(&self, rec: &VaultSecretRecord) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => VaultStore::put_vault_secret(s, rec).await,
+            AnyStore::Postgres(p) => VaultStore::put_vault_secret(p, rec).await,
+        }
+    }
+    async fn get_vault_secret(
+        &self,
+        alias: &str,
+        key_name: &str,
+    ) -> Result<Option<VaultSecretRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => VaultStore::get_vault_secret(s, alias, key_name).await,
+            AnyStore::Postgres(p) => VaultStore::get_vault_secret(p, alias, key_name).await,
+        }
+    }
+    async fn list_vault_secrets(&self) -> Result<Vec<VaultSecretRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => VaultStore::list_vault_secrets(s).await,
+            AnyStore::Postgres(p) => VaultStore::list_vault_secrets(p).await,
+        }
+    }
+    async fn delete_vault_secret(
+        &self,
+        alias: &str,
+        key_name: &str,
+    ) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => VaultStore::delete_vault_secret(s, alias, key_name).await,
+            AnyStore::Postgres(p) => VaultStore::delete_vault_secret(p, alias, key_name).await,
+        }
+    }
+    async fn create_profile(&self, rec: &ProfileRecord) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => VaultStore::create_profile(s, rec).await,
+            AnyStore::Postgres(p) => VaultStore::create_profile(p, rec).await,
+        }
+    }
+    async fn get_profile(&self, id_or_name: &str) -> Result<Option<ProfileRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => VaultStore::get_profile(s, id_or_name).await,
+            AnyStore::Postgres(p) => VaultStore::get_profile(p, id_or_name).await,
+        }
+    }
+    async fn list_profiles(&self) -> Result<Vec<ProfileRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => VaultStore::list_profiles(s).await,
+            AnyStore::Postgres(p) => VaultStore::list_profiles(p).await,
+        }
+    }
+    async fn put_profile_state(
+        &self,
+        profile_id: &str,
+        sealed_state: &[u8],
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                VaultStore::put_profile_state(s, profile_id, sealed_state, now).await
+            }
+            AnyStore::Postgres(p) => {
+                VaultStore::put_profile_state(p, profile_id, sealed_state, now).await
+            }
+        }
+    }
+    async fn grant_profile_principal(
+        &self,
+        profile_id: &str,
+        principal_id: &str,
+    ) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                VaultStore::grant_profile_principal(s, profile_id, principal_id).await
+            }
+            AnyStore::Postgres(p) => {
+                VaultStore::grant_profile_principal(p, profile_id, principal_id).await
+            }
+        }
+    }
+    async fn profile_principals(&self, profile_id: &str) -> Result<Vec<String>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => VaultStore::profile_principals(s, profile_id).await,
+            AnyStore::Postgres(p) => VaultStore::profile_principals(p, profile_id).await,
         }
     }
 }

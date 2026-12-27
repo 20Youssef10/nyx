@@ -1,0 +1,29 @@
+[package]
+name = "nyx-vault"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Nyx passphrase-sealed credentials vault v0 + sealed profile state (Phase 3 Batch 2)"
+
+[dependencies]
+nyx-iface = { path = "../nyx-iface" }
+nyx-store = { path = "../nyx-store" }
+argon2.workspace = true
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+zeroize.workspace = true
+sha2.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+sqlx.workspace = true
+
+[lints]
+workspace = true

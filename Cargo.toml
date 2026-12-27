@@ -16,6 +16,7 @@ members = [
     "crates/nyx-auth",
     "crates/nyx-monitors",
     "crates/nyx-session",
+    "crates/nyx-vault",
     "crates/nyx-plugin-api",
     "crates/nyx-mcp",
     "crates/nyx-server",
@@ -47,6 +48,12 @@ tokio-stream = "0.1"
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 argon2 = { version = "0.6", features = ["getrandom"] }
+# Phase 3 Batch 2 vault crypto (verified against crates.io 27 Dec 2026;
+# record in docs/phase3/PHASE3.md Batch 2 status): RustCrypto AEAD/KDF,
+# Apache-2.0 OR MIT, rust-version 1.85 <= MSRV 1.94. Exact pins (pre-1.0).
+chacha20poly1305 = "=0.11.0"
+hkdf = "=0.13.0"
+zeroize = "=1.9.0"
 # Pinned exact per Batch 0 probe: 0.14.3 needs rust 1.95 > workspace 1.94 floor.
 object_store = { version = "=0.14.2", default-features = false, features = ["aws"] }
 rand = "0.10"

@@ -23,9 +23,10 @@ use crate::{
     ActionLogRecord, AuditRecord, BudgetRecord, CompletePage, CompletePageResult,
     DatasetItemRecord, DatasetRecord, DatasetVersionRecord, DeliveryRecord, DiffRecord,
     FrontierClaim, FrontierCounts, FrontierOutcome, JobClaim, JobEventRecord, JobRecord,
-    MonitorRecord, PageBaseline, PrincipalRecord, PurgeOutcome, RecipeRecord, ScheduleRecord,
-    SessionBudgetRecord, SessionGrantRecord, SessionRecord, SnapshotRecord, StateStore, StoreError,
-    StoreHealth, UsageRecord, WebhookRecord, DEFAULT_MAX_RETRIES,
+    MonitorRecord, PageBaseline, PrincipalRecord, ProfileRecord, PurgeOutcome, RecipeRecord,
+    ScheduleRecord, SessionBudgetRecord, SessionGrantRecord, SessionRecord, SnapshotRecord,
+    StateStore, StoreError, StoreHealth, UsageRecord, VaultSecretRecord, WebhookRecord,
+    DEFAULT_MAX_RETRIES,
 };
 
 /// Default Postgres pool size for `connect` (single-node server mode).
@@ -390,6 +391,43 @@ const PG_SCHEMA_V7: [&str; 9] = [
     "CREATE INDEX IF NOT EXISTS idx_snapshots_created ON snapshots(created_at DESC)",
 ];
 
+const PG_SCHEMA_V8: [&str; 6] = [
+    "CREATE TABLE IF NOT EXISTS vault_meta (
+        id BIGINT PRIMARY KEY CHECK (id = 1),
+        header_json TEXT NOT NULL,
+        updated_at BIGINT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS vault_secrets (
+        alias TEXT NOT NULL,
+        key_name TEXT NOT NULL,
+        owner_principal_id TEXT NOT NULL,
+        origins_json TEXT NOT NULL DEFAULT '[]',
+        sealed BYTEA NOT NULL,
+        fingerprint TEXT NOT NULL,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        PRIMARY KEY (alias, key_name)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_vault_secrets_owner ON vault_secrets(owner_principal_id)",
+    "CREATE TABLE IF NOT EXISTS profiles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        owner_principal_id TEXT NOT NULL,
+        credentialed BIGINT NOT NULL DEFAULT 0,
+        experimental_indexeddb BIGINT NOT NULL DEFAULT 0,
+        sealed_state BYTEA,
+        snapshot_version BIGINT NOT NULL DEFAULT 0,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS profile_principals (
+        profile_id TEXT NOT NULL REFERENCES profiles(id),
+        principal_id TEXT NOT NULL,
+        PRIMARY KEY (profile_id, principal_id)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_profile_principals_principal ON profile_principals(principal_id)",
+];
+
 const PG_V7_ALTERS: [&str; 2] = [
     "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS session_id TEXT",
     "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS principal_id TEXT",
@@ -679,6 +717,13 @@ impl PgStore {
                 sqlx::query(stmt).execute(pool).await?;
             }
             mark(7).await?;
+        }
+        if !applied.contains(&8) {
+            // v8 (Phase 3 Batch 2): vault header/secrets + profiles.
+            for stmt in PG_SCHEMA_V8 {
+                sqlx::query(stmt).execute(pool).await?;
+            }
+            mark(8).await?;
         }
         Ok(())
     }
@@ -2962,5 +3007,217 @@ impl BlobStore for PgStore {
 
     async fn exists(&self, snapshot_id: &str) -> Result<bool, StoreError> {
         self.blobs.exists(snapshot_id).await
+    }
+}
+
+fn pg_vault_secret_row(r: &PgRow) -> VaultSecretRecord {
+    VaultSecretRecord {
+        alias: r.get("alias"),
+        key_name: r.get("key_name"),
+        owner_principal_id: r.get("owner_principal_id"),
+        origins: serde_json::from_str(&r.get::<String, _>("origins_json")).unwrap_or_default(),
+        sealed: r.get("sealed"),
+        fingerprint: r.get("fingerprint"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    }
+}
+
+fn pg_profile_row(r: &PgRow) -> ProfileRecord {
+    ProfileRecord {
+        id: r.get("id"),
+        name: r.get("name"),
+        owner_principal_id: r.get("owner_principal_id"),
+        credentialed: r.get::<i64, _>("credentialed") != 0,
+        experimental_indexeddb: r.get::<i64, _>("experimental_indexeddb") != 0,
+        sealed_state: r.try_get("sealed_state").ok().flatten(),
+        snapshot_version: r.get("snapshot_version"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::VaultStore for PgStore {
+    async fn get_vault_header(&self) -> Result<Option<String>, StoreError> {
+        let row = sqlx::query("SELECT header_json FROM vault_meta WHERE id = 1")
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.get::<String, _>("header_json")))
+    }
+
+    async fn put_vault_header(&self, header_json: &str, now: i64) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO vault_meta(id, header_json, updated_at) VALUES(1, $1, $2) \
+             ON CONFLICT(id) DO UPDATE SET header_json = EXCLUDED.header_json, \
+             updated_at = EXCLUDED.updated_at",
+        )
+        .bind(header_json)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn put_vault_secret(&self, rec: &VaultSecretRecord) -> Result<(), StoreError> {
+        let origins_json = serde_json::to_string(&rec.origins).unwrap_or_else(|_| "[]".into());
+        sqlx::query(
+            "INSERT INTO vault_secrets(alias, key_name, owner_principal_id, \
+             origins_json, sealed, fingerprint, created_at, updated_at) \
+             VALUES($1, $2, $3, $4, $5, $6, $7, $8) \
+             ON CONFLICT(alias, key_name) DO UPDATE SET \
+             owner_principal_id = EXCLUDED.owner_principal_id, \
+             origins_json = EXCLUDED.origins_json, \
+             sealed = EXCLUDED.sealed, fingerprint = EXCLUDED.fingerprint, \
+             updated_at = EXCLUDED.updated_at",
+        )
+        .bind(&rec.alias)
+        .bind(&rec.key_name)
+        .bind(&rec.owner_principal_id)
+        .bind(&origins_json)
+        .bind(&rec.sealed)
+        .bind(&rec.fingerprint)
+        .bind(rec.created_at)
+        .bind(rec.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_vault_secret(
+        &self,
+        alias: &str,
+        key_name: &str,
+    ) -> Result<Option<VaultSecretRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT alias, key_name, owner_principal_id, origins_json, sealed, \
+             fingerprint, created_at, updated_at FROM vault_secrets \
+             WHERE alias = $1 AND key_name = $2",
+        )
+        .bind(alias)
+        .bind(key_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| pg_vault_secret_row(&r)))
+    }
+
+    async fn list_vault_secrets(&self) -> Result<Vec<VaultSecretRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT alias, key_name, owner_principal_id, origins_json, sealed, \
+             fingerprint, created_at, updated_at FROM vault_secrets \
+             ORDER BY alias ASC, key_name ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(pg_vault_secret_row).collect())
+    }
+
+    async fn delete_vault_secret(
+        &self,
+        alias: &str,
+        key_name: &str,
+    ) -> Result<bool, StoreError> {
+        let res = sqlx::query(
+            "DELETE FROM vault_secrets WHERE alias = $1 AND key_name = $2",
+        )
+        .bind(alias)
+        .bind(key_name)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn create_profile(&self, rec: &ProfileRecord) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO profiles(id, name, owner_principal_id, credentialed, \
+             experimental_indexeddb, sealed_state, snapshot_version, created_at, updated_at) \
+             VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(&rec.id)
+        .bind(&rec.name)
+        .bind(&rec.owner_principal_id)
+        .bind(i64::from(rec.credentialed))
+        .bind(i64::from(rec.experimental_indexeddb))
+        .bind(&rec.sealed_state)
+        .bind(rec.snapshot_version)
+        .bind(rec.created_at)
+        .bind(rec.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_profile(&self, id_or_name: &str) -> Result<Option<ProfileRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, name, owner_principal_id, credentialed, \
+             experimental_indexeddb, sealed_state, snapshot_version, created_at, \
+             updated_at FROM profiles WHERE id = $1 OR name = $1 LIMIT 1",
+        )
+        .bind(id_or_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| pg_profile_row(&r)))
+    }
+
+    async fn list_profiles(&self) -> Result<Vec<ProfileRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, name, owner_principal_id, credentialed, \
+             experimental_indexeddb, sealed_state, snapshot_version, created_at, \
+             updated_at FROM profiles ORDER BY name ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(pg_profile_row).collect())
+    }
+
+    async fn put_profile_state(
+        &self,
+        profile_id: &str,
+        sealed_state: &[u8],
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        sqlx::query(
+            "UPDATE profiles SET sealed_state = $1, \
+             snapshot_version = snapshot_version + 1, updated_at = $2 \
+             WHERE id = $3",
+        )
+        .bind(sealed_state)
+        .bind(now)
+        .bind(profile_id)
+        .execute(&self.pool)
+        .await?;
+        let version: Option<i64> =
+            sqlx::query_scalar("SELECT snapshot_version FROM profiles WHERE id = $1")
+                .bind(profile_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(version.unwrap_or(0))
+    }
+
+    async fn grant_profile_principal(
+        &self,
+        profile_id: &str,
+        principal_id: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO profile_principals(profile_id, principal_id) VALUES($1, $2) \
+             ON CONFLICT(profile_id, principal_id) DO NOTHING",
+        )
+        .bind(profile_id)
+        .bind(principal_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn profile_principals(&self, profile_id: &str) -> Result<Vec<String>, StoreError> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT principal_id FROM profile_principals WHERE profile_id = $1 \
+             ORDER BY principal_id ASC",
+        )
+        .bind(profile_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 }

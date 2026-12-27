@@ -60,7 +60,13 @@ ALLOWED: dict[str, set[str]] = {
         "nyx-render",
         "nyx-extract",
         "nyx-fetch",
+        # Batch 2: narrow lease/profile surface only (no KDF/passphrase
+        # types cross this edge — architecture §3).
+        "nyx-vault",
     },
+    # Phase 3 Batch 2: vault isolates the new crypto deps + unlock
+    # lifecycle; persistence via the store trait only.
+    "nyx-vault": {"nyx-store", "nyx-iface"},
     "nyx-monitors": {
         "nyx-store",
         "nyx-extract",
@@ -81,6 +87,9 @@ ALLOWED: dict[str, set[str]] = {
         "nyx-monitors",
         "nyx-mcp",
         "nyx-session",
+        # Batch 2: vault lifecycle routes (owner-only; secrets never
+        # traverse MCP — REST/CLI only).
+        "nyx-vault",
     },
     # Batch 4: MCP is a surface over the same platform services as REST.
     "nyx-mcp": {
@@ -110,6 +119,9 @@ ALLOWED: dict[str, set[str]] = {
         "nyx-store",
         "nyx-render",
         "nyx-session",
+        # Batch 2: `nyx vault …` lifecycle commands + session hosts
+        # attach the vault lease surface.
+        "nyx-vault",
     },
     # nyx-bench is a top-of-tree test surface (bench-v0-plan §1.1): it may
     # link engine crates directly for embedded replay measurement.
