@@ -64,7 +64,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(text.len() / 2);
@@ -249,12 +249,15 @@ fn derive_kek(
 }
 
 fn seal_with_key(key: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, VaultError> {
-    let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key));
+    let key = chacha20poly1305::Key::try_from(key)
+        .map_err(|_| VaultError::InvalidRequest("bad key length".to_string()))?;
+    let cipher = XChaCha20Poly1305::new(&key);
     let nonce_bytes = random_bytes(24);
-    let nonce = XNonce::from_slice(&nonce_bytes);
+    let nonce = XNonce::try_from(nonce_bytes.as_slice())
+        .map_err(|_| VaultError::InvalidRequest("nonce generation failed".to_string()))?;
     let ct = cipher
         .encrypt(
-            nonce,
+            &nonce,
             Payload {
                 msg: plaintext,
                 aad,
@@ -270,10 +273,12 @@ fn unseal_with_key(key: &[u8], aad: &[u8], blob: &[u8]) -> Result<Vec<u8>, Vault
     if blob.len() <= 24 {
         return Err(VaultError::SealedOpenFailed);
     }
-    let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key));
+    let key = chacha20poly1305::Key::try_from(key).map_err(|_| VaultError::SealedOpenFailed)?;
+    let cipher = XChaCha20Poly1305::new(&key);
     let (nonce, ct) = blob.split_at(24);
+    let nonce = XNonce::try_from(nonce).map_err(|_| VaultError::SealedOpenFailed)?;
     cipher
-        .decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad })
+        .decrypt(&nonce, Payload { msg: ct, aad })
         .map_err(|_| VaultError::SealedOpenFailed)
 }
 
