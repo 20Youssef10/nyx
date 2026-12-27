@@ -572,6 +572,75 @@ async fn gate_b_audit_failure_on_evaluate_fails_closed() {
 }
 
 #[tokio::test]
+async fn gate_b_audit_failure_on_denied_evaluate_surfaces_audit_unavailable() {
+    // E2 (Batch 2 entry condition): a *denied* consequential action
+    // must not lose its trail silently. When the deny-row append
+    // fails, the caller sees typed `AuditUnavailable`, the denial is
+    // counted, and the driver is never reached — enforcement holds
+    // whether or not the row landed.
+    let h = harness("<html><body>x</body></html>").await;
+    let agent = make_agent(&h.auth, "denied-eval", &["session"]).await;
+    let info = h
+        .service
+        .create_session(&agent, &CreateSessionRequest::default())
+        .await
+        .unwrap();
+    // Agent lacks session:evaluate (denial path), and the next audit
+    // append — the deny row — is armed to fail.
+    h.flaky.fail_next.store(true, Ordering::SeqCst);
+    let res = h
+        .service
+        .act(
+            &agent,
+            &act_req(
+                &info.id,
+                vec![SessionAction::Evaluate {
+                    script: "6*6".to_string(),
+                }],
+            ),
+        )
+        .await;
+    match res {
+        Err(SessionError::AuditUnavailable(_)) => {}
+        other => panic!("expected AuditUnavailable from the fail-closed deny row, got {other:?}"),
+    }
+    assert_eq!(
+        h.factory_drivers.lock().unwrap()[0]
+            .evaluated
+            .load(Ordering::SeqCst),
+        0,
+        "denied evaluate must never reach the driver"
+    );
+    assert!(
+        h.service.denied_count() >= 1,
+        "fail-closed denial must be counted"
+    );
+    // The ordinary path still works once the sink recovers: the same
+    // evaluate is denied typed (not executed), now with its audit row.
+    let results = h
+        .service
+        .act(
+            &agent,
+            &act_req(
+                &info.id,
+                vec![SessionAction::Evaluate {
+                    script: "6*6".to_string(),
+                }],
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(results[0].status, "authz_scope_missing", "{results:?}");
+    assert_eq!(
+        h.factory_drivers.lock().unwrap()[0]
+            .evaluated
+            .load(Ordering::SeqCst),
+        0
+    );
+    let _ = std::fs::remove_dir_all(&h.db_dir);
+}
+
+#[tokio::test]
 async fn multi_principal_isolation_cross_principal_not_found() {
     let h = harness("<html><body>x</body></html>").await;
     let a = make_agent(&h.auth, "owner-a", &["session"]).await;

@@ -1276,6 +1276,10 @@ where
         pages_used_before: i64,
     ) -> Result<ActionResult, SessionError> {
         let kind = action.kind();
+        // E2 (Batch 2 entry condition): consequential-class actions
+        // (evaluate / credential / profile) fail closed on their
+        // *denial* audit rows too — see `deny`.
+        let consequential = action.is_consequential_evaluate() || action.is_credential_class();
         let started = Instant::now();
         let payload = Self::redacted_payload(action);
         let args_hash = sha256_hex(&payload.to_string());
@@ -1303,7 +1307,7 @@ where
                         now,
                         rec,
                         started,
-                        None,
+                        consequential,
                     )
                     .await;
             }
@@ -1331,7 +1335,7 @@ where
                             now,
                             rec,
                             started,
-                            None,
+                            consequential,
                         )
                         .await;
                 }
@@ -1362,7 +1366,7 @@ where
                 now,
                 rec,
                 started,
-                None,
+                true,
             )
             .await;
         }
@@ -1488,7 +1492,7 @@ where
                     now,
                     rec,
                     started,
-                    None,
+                    true,
                 )
                 .await;
         };
@@ -1546,7 +1550,21 @@ where
         Ok(result)
     }
 
-    /// Denied-action path: audit (visible) + ActionLog row, typed result.
+    /// Denied-action path: audit + ActionLog row, typed result.
+    ///
+    /// E2 (Batch 2 entry condition, security Gate B §1b): for
+    /// **consequential-class** denials (`evaluate`, credential,
+    /// profile-mount mediated classes) the denial audit row is
+    /// fail-closed like the allow row — if the append fails, the
+    /// caller sees typed `AuditUnavailable` (and the denial counter
+    /// increments) while the action remains denied: enforcement never
+    /// depends on the row, and a consequential denial can never
+    /// execute-and-lose-its-trail. Ordinary-class denials keep the
+    /// R4 visible-not-closed posture (failure counted/logged inside
+    /// `PrincipalService::audit`). No deadlock/recursion risk was
+    /// found: the audit sink is a store append only and never calls
+    /// back into this service, and `deny` is never invoked while the
+    /// live-session lock is held.
     #[allow(clippy::too_many_arguments)]
     async fn deny(
         &self,
@@ -1561,7 +1579,7 @@ where
         now: i64,
         rec: &nyx_store::SessionRecord,
         started: Instant,
-        _unused: Option<()>,
+        consequential: bool,
     ) -> Result<ActionResult, SessionError> {
         let status = match code {
             "configuration_required" => 503,
@@ -1588,7 +1606,7 @@ where
                 "source_trust": "untrusted_web_content",
             }),
             now,
-            false,
+            consequential,
         )
         .await?;
         self.append_log_best_effort(
