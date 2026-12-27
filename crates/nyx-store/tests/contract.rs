@@ -526,7 +526,7 @@ async fn seq_counters_monotonic() {
     let seqs: Vec<i64> = rows.iter().map(|r| r.seq).collect();
     assert_eq!(
         seqs,
-        vec![1, 2, 3, 4, 5, 6],
+        vec![1, 2, 3, 4, 5, 6, 7],
         "per-job event seqs strictly monotonic"
     );
 
