@@ -393,7 +393,7 @@ impl SessionDriver for nyx_render::ChromiumCdpRuntime {
         spec: &nyx_iface::ScrollSpec,
     ) -> Result<(), nyx_render::RenderError> {
         use nyx_render::BrowserRuntime as _;
-        self.scroll(spec).await
+        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::scroll(self, spec).await
     }
     async fn press_key(
         &mut self,
@@ -401,7 +401,7 @@ impl SessionDriver for nyx_render::ChromiumCdpRuntime {
         modifiers: &[String],
     ) -> Result<(), nyx_render::RenderError> {
         use nyx_render::BrowserRuntime as _;
-        self.press_key(key, modifiers).await
+        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::press_key(self, key, modifiers).await
     }
     async fn wait_for(
         &mut self,
@@ -425,7 +425,7 @@ impl SessionDriver for nyx_render::ChromiumCdpRuntime {
         timeout: std::time::Duration,
     ) -> Result<serde_json::Value, nyx_render::RenderError> {
         use nyx_render::BrowserRuntime as _;
-        self.evaluate(script, timeout).await
+        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::evaluate(self, script, timeout).await
     }
     async fn close_driver(&mut self) -> Result<(), nyx_render::RenderError> {
         self.close().await
