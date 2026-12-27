@@ -98,6 +98,11 @@ pub fn scrape_render_error_code(error: &ScrapeRenderError) -> &'static str {
         }
         ScrapeRenderError::Render(nyx_render::RenderError::NavigationFailed(_)) => "http_error",
         ScrapeRenderError::Render(nyx_render::RenderError::BrowserGone(_)) => "browser_gone",
+        ScrapeRenderError::Render(nyx_render::RenderError::ElementNotFound(_)) => {
+            "element_not_found"
+        }
+        ScrapeRenderError::Render(nyx_render::RenderError::StaleRef(_)) => "element_not_found",
+        ScrapeRenderError::Render(nyx_render::RenderError::EvaluateDenied(_)) => "evaluate_denied",
     }
 }
 
@@ -2404,7 +2409,13 @@ fn session_cli_error(e: nyx_session::SessionError) -> PlatformCliError {
             }
             _ => nyx_auth::AuthError::Revoked,
         }),
-        nyx_session::SessionError::Store(s) => PlatformCliError::Store(*s),
+        nyx_session::SessionError::Store(s) => {
+            PlatformCliError::Store(match s {
+                nyx_store::StoreError::Busy => nyx_store::StoreError::Busy,
+                nyx_store::StoreError::LeaseLost => nyx_store::StoreError::LeaseLost,
+                other => nyx_store::StoreError::Blob(other.to_string()),
+            })
+        }
         _ => PlatformCliError::Message(e.detail().message.clone()),
     }
 }

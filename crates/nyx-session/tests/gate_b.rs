@@ -20,7 +20,7 @@ use nyx_iface::{
 use nyx_session::{
     AuditSink, SessionConfig, SessionDriver, SessionDriverFactory, SessionError, SessionService,
 };
-use nyx_store::{AnyStore, AuthStore, SqliteStore, StateStore};
+use nyx_store::{AnyStore, AuthStore, SessionStore, SqliteStore, StateStore};
 
 const T0: i64 = 1_788_000_000;
 
