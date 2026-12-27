@@ -1164,6 +1164,22 @@ crate by crate under the no-local-build rule; no oscillation).
 Items 1–2 took pushes 3–4. No push was made without reading the
 preceding run's diagnostics.
 
+> **Correction note (27 December 2026, Batch 3 Step 0 — appended, not
+> rewritten).** The QA Batch 2 delta review
+> ([`reviews/qa-batch2-delta.md`](reviews/qa-batch2-delta.md)) verified
+> the Batch 2 run log's mechanism (named root cause per push, run IDs
+> traced on GitHub) but contradicted its arithmetic: `c1a3a8b..a70c3f6`
+> contains **20 commits**, and the Items 3–5 group took **approximately
+> 15 pushes**, not the 14 total / 10 for Items 3–5 stated above. The
+> corrected figures govern; the per-push root-cause chain above is
+> retained unchanged. The security Batch 2 delta review
+> ([`reviews/security-batch2-delta.md`](reviews/security-batch2-delta.md))
+> signs off Batch 2 (**YES**) and clears Batch 3 entry with the two
+> conditions recorded at the head of the Batch 3 status below (KDF
+> header floors; `recover_session` ACL/grant re-check). QA likewise
+> clears the Batch 3 technical gate with the push-count correction as
+> its one bookkeeping fix, discharged by this note.
+
 **Residuals carried.** (a) IndexedDB unimplemented/unclaimed
 (label only, above). (b) Storage-state export captures
 current-origin localStorage only (cookies are context-wide).
@@ -1183,7 +1199,36 @@ under `docs/phase3/reviews/`); this batch pre-writes no verdict.
 
 ### Batch 3 status
 
-_Not started._
+_Entered 27 December 2026. Entry is clear on the Batch 2 reviews
+above ([security YES](reviews/security-batch2-delta.md),
+[QA technical gate](reviews/qa-batch2-delta.md)), subject to the two
+entry conditions below landing **before** any ladder work._
+
+**Entry conditions (security Batch 2 delta §1/§4/§8 preview).**
+**C1 — KDF header floors:** vault header KDF parameters are validated
+on read in `nyx-vault` — Argon2id memory/time/parallelism at or below
+the adopted 64 MiB / t=3 / p=2 profile is the floor (a header below
+any floor dimension is a downgrade and rejected typed), parameters
+above a sane ceiling are rejected as a denial-of-service shape, and
+the `algo` field is pinned to `argon2id` (unknown algorithm rejected
+typed). **C2 — recovery re-check:** `recover_session` re-imports
+profile state only after re-validating the live principal, the
+profile ACL grant, and the attenuated session `profile:mount` grant —
+the same checks as the mount and per-action (`execute_one`) paths.
+A grant revoked while the session was down denies recovery with no
+storage-state import and an audit row. A recipe surface must also
+never widen without the §8 allowlist gates (security §8): recipe
+strategies stay inside the deterministic allowlist, no executable /
+script / plugin content in recipe storage, on write and on read.
+
+**F-1 boundary (chief arbitration appendix, restated).** No public
+recipe import surface ships in Batch 3: there is no §8 amendment and
+no further arbitration adopting FR-20 import into v1. Internal
+serialised recipes (store rows, pinned artefacts consumed inside one
+installation) and file **export** are in scope; a user-facing import
+API (CLI `recipe import`, REST `POST /v1/recipes/import`) is **not**
+built in this batch — the store-load path for internally produced
+artefacts is the boundary.
 
 ### Batch 4 status
 
