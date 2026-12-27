@@ -1432,6 +1432,27 @@ impl SqliteStore {
             if !applied.contains(&7) {
                 // v7 (Phase 3 Batch 1): sessions, per-session grants,
                 // durable ActionLog, snapshot session attribution (R9).
+                // Attribution columns FIRST (guarded ALTERs): SCHEMA_V7
+                // indexes reference them, and a fresh DB creates
+                // `snapshots` in v2 without the columns.
+                let snap_cols_early: Vec<String> =
+                    sqlx::query_scalar("SELECT name FROM pragma_table_info('snapshots')")
+                        .fetch_all(&pool)
+                        .await?;
+                for (col, ddl) in [
+                    (
+                        "session_id",
+                        "ALTER TABLE snapshots ADD COLUMN session_id TEXT",
+                    ),
+                    (
+                        "principal_id",
+                        "ALTER TABLE snapshots ADD COLUMN principal_id TEXT",
+                    ),
+                ] {
+                    if !snap_cols_early.iter().any(|c| c == col) {
+                        sqlx::query(ddl).execute(&pool).await?;
+                    }
+                }
                 for stmt in SCHEMA_V7 {
                     sqlx::query(stmt).execute(&pool).await?;
                 }
