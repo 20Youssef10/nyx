@@ -466,23 +466,28 @@ impl SessionDriver for nyx_render::ChromiumCdpRuntime {
     async fn export_storage_state(
         &mut self,
     ) -> Result<nyx_iface::StorageState, nyx_render::RenderError> {
-        use nyx_render::BrowserRuntime as _;
-        self.export_storage_state().await
+        // UFCS: SessionDriver and BrowserRuntime both carry this name.
+        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::export_storage_state(self)
+            .await
     }
     async fn import_cookies(
         &mut self,
         cookies: &[nyx_iface::CookieRecord],
     ) -> Result<(), nyx_render::RenderError> {
-        use nyx_render::BrowserRuntime as _;
-        self.import_cookies(cookies).await
+        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::import_cookies(
+            self, cookies,
+        )
+        .await
     }
     async fn import_local_storage(
         &mut self,
         origin: &str,
         entries: &[nyx_iface::LocalStorageEntry],
     ) -> Result<(), nyx_render::RenderError> {
-        use nyx_render::BrowserRuntime as _;
-        self.import_local_storage(origin, entries).await
+        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::import_local_storage(
+            self, origin, entries,
+        )
+        .await
     }
 }
 
