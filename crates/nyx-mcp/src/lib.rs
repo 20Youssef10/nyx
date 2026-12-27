@@ -742,46 +742,23 @@ fn gate_target_summary(tool: &str, request: &CallToolRequestParams) -> Option<St
         "webhook_register" => text("url").map(|u| format!("webhook {u}")),
         "dataset_export" | "dataset_reprocess" => text("dataset").map(|d| format!("dataset '{d}'")),
         "session_act" => {
-            let actions = params
-                .arguments
-                .as_ref()
-                .and_then(|a| a.get("actions"))
-                .and_then(|a| a.as_array());
-            let has_evaluate = actions.map(|arr| {
-                arr.iter().any(|a| a.get("type").and_then(|t| t.as_str()) == Some("evaluate"))
-            }).unwrap_or(false);
-            let has_credential = actions.map(|arr| {
-                arr.iter().any(|a| {
-                    a.get("type").and_then(|t| t.as_str()) == Some("fill_credential")
-                        || a.get("value")
-                            .and_then(|v| v.get("kind"))
-                            .and_then(|k| k.as_str())
-                            == Some("credential")
+            let kinds: Vec<String> = args
+                .get("actions")
+                .and_then(|a| a.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| a.get("type").and_then(|t| t.as_str()).map(str::to_string))
+                        .collect()
                 })
-            }).unwrap_or(false);
-            if has_evaluate {
-                Some(scopes::SESSION_EVALUATE)
-            } else if has_credential {
-                Some(scopes::CREDENTIAL_USE)
-            } else {
-                None
-            }
+                .unwrap_or_default();
+            let sid = text("session_id").unwrap_or_else(|| "unknown".to_string());
+            Some(format!("session {sid} actions [{}]", kinds.join(", ")))
         }
         "session_create" => {
-            let has_cdp = params
-                .arguments
-                .as_ref()
-                .and_then(|a| a.get("cdp_endpoint"))
-                .is_some_and(|v| !v.is_null());
-            let has_profile = params
-                .arguments
-                .as_ref()
-                .and_then(|a| a.get("profile"))
-                .is_some_and(|v| !v.is_null());
-            if has_cdp {
-                Some(scopes::SESSION_CDP)
-            } else if has_profile {
-                Some(scopes::PROFILE_MOUNT)
+            if args.get("cdp_endpoint").is_some_and(|v| !v.is_null()) {
+                Some("session attach to external CDP endpoint".to_string())
+            } else if args.get("profile").is_some_and(|v| !v.is_null()) {
+                Some("session with mounted profile".to_string())
             } else {
                 None
             }
