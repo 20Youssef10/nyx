@@ -490,6 +490,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** REST `POST /v1/sessions`. */
+        post: operations["sessions_create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{id}/actions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** REST `POST /v1/sessions/{id}/actions`. */
+        post: operations["sessions_act"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{id}/close": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** REST `POST /v1/sessions/{id}/close`. */
+        post: operations["sessions_close"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/webhooks": {
         parameters: {
             query?: never;
@@ -536,6 +587,26 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
+         * @description Condition for an `assert` action (failure hard-stops a script batch;
+         *     the session itself stays resumable).
+         */
+        AssertCondition: {
+            /** @enum {string} */
+            kind: "selector_visible";
+            /** @description Target element. */
+            target: components["schemas"]["Target"];
+        } | {
+            /** @enum {string} */
+            kind: "text_present";
+            /** @description Text that must be present. */
+            text: string;
+        } | {
+            /** @description URL substring. */
+            contains: string;
+            /** @enum {string} */
+            kind: "url_contains";
+        };
+        /**
          * @description Daily budget caps for a principal (`None` = unlimited for that kind;
          *     the owner principal is unlimited by default).
          */
@@ -556,6 +627,16 @@ export interface components {
          * @enum {string}
          */
         CacheMode: "use" | "revalidate" | "fresh";
+        /**
+         * @description Click dispatch mode.
+         * @enum {string}
+         */
+        ClickMode: "dom" | "coord";
+        /** @description `session.close` request. */
+        CloseSessionRequest: {
+            /** @description Persist profile mutations before closing. Default: `false`. */
+            save_profile?: boolean;
+        };
         /** @description Crawl specification (also the `spec` payload of crawl jobs). */
         CrawlSpec: {
             /** @description Snapshot cache behaviour. Default: `revalidate`. */
@@ -631,6 +712,45 @@ export interface components {
             op: string;
             /** @description Operation spec payload. */
             spec?: unknown;
+        };
+        /** @description `session.create` request. */
+        CreateSessionRequest: {
+            budget?: components["schemas"]["SessionBudget"] | null;
+            /**
+             * Format: int32
+             * @description Page budget for this session, when bounded (legacy alias of
+             *     `budget.pages`; kept for additive wire compatibility).
+             */
+            budget_pages?: number | null;
+            /**
+             * @description External CDP endpoint to attach to instead of launching
+             *     (owner allow-list + `session:cdp`, authenticated `wss://`
+             *     off-loopback; FR-21, architecture §1.7).
+             */
+            cdp_endpoint?: string | null;
+            /**
+             * @description Adapter/engine name; default `"chromium"`. Unknown engines are
+             *     refused `configuration_required` (503), never silently mapped.
+             */
+            engine?: string | null;
+            /**
+             * Format: int64
+             * @description Hard TTL override in seconds (clamped to principal ceilings).
+             */
+            hard_ttl_s?: number | null;
+            /**
+             * Format: int64
+             * @description Idle TTL override in seconds (clamped to principal ceilings).
+             */
+            idle_ttl_s?: number | null;
+            /**
+             * @description Named persistent profile, when resuming or creating one.
+             *     Mounting one requires the `profile:mount` grant (Batch 2 class;
+             *     denied fail-closed until the vault lands).
+             */
+            profile?: string | null;
+            /** @description Persist profile mutations on close. Default: `false`. */
+            save_profile_on_close?: boolean;
         };
         /**
          * @description `webhook.register` request (`webhook:register` scope required).
@@ -771,6 +891,28 @@ export interface components {
              *     "llm:<provider>" | "plugin:<id>"` (extraction-spec §3).
              */
             strategy?: string;
+        };
+        /**
+         * @description Value source for a `fill` action. Secrets never travel in results,
+         *     logs, or the ActionLog (redacted before hashing/storing).
+         */
+        FillValue: {
+            /** @enum {string} */
+            kind: "text";
+            /** @description Literal text. */
+            text: string;
+        } | {
+            /** @enum {string} */
+            kind: "env";
+            /** @description Environment variable name. */
+            var: string;
+        } | {
+            /** @description Credential alias. */
+            alias: string;
+            /** @description Key within the alias record. */
+            key: string;
+            /** @enum {string} */
+            kind: "credential";
         };
         /** @description One event on the job event stream (api-spec §3.3, §7). */
         JobEvent: {
@@ -1154,12 +1296,299 @@ export interface components {
             /** @description Usage accounting. */
             usage: components["schemas"]["Usage"];
         };
+        /** @description Scroll destination. */
+        ScrollSpec: {
+            /** @enum {string} */
+            kind: "top";
+        } | {
+            /** @enum {string} */
+            kind: "bottom";
+        } | {
+            /** @enum {string} */
+            kind: "target";
+            /** @description Target element. */
+            target: components["schemas"]["Target"];
+        } | {
+            /**
+             * Format: double
+             * @description CSS pixels.
+             */
+            dx: number;
+            /**
+             * Format: double
+             * @description CSS pixels.
+             */
+            dy: number;
+            /** @enum {string} */
+            kind: "amount";
+        };
+        /** @description Choice for a `select` action on a `<select>` element. */
+        SelectChoice: {
+            /** @enum {string} */
+            kind: "value";
+            /** @description Option value. */
+            value: string;
+        } | {
+            /** @enum {string} */
+            kind: "label";
+            /** @description Option label. */
+            label: string;
+        } | {
+            /** @description Option index. */
+            index: number;
+            /** @enum {string} */
+            kind: "index";
+        };
+        /** @description `session.act` request: ordered actions, executed in order. */
+        SessionActRequest: {
+            /** @description Actions to run in order. */
+            actions: components["schemas"]["SessionAction"][];
+            /** @description Batch failure policy (`"stop"` default | `"continue"`). */
+            on_failure?: string | null;
+            /** @description Session identifier (REST carries it in the path; MCP/CLI here). */
+            session_id?: string | null;
+        };
+        /**
+         * @description One interactive session action.
+         *
+         *     Legacy wire shapes stay valid: `Click{selector}` / `Fill{selector,
+         *     text}` / `WaitFor{selector}` / `Extract{}` / `Screenshot{}` are
+         *     reinterpreted as the typed forms with `Target::Css` targets
+         *     (documented migration; the new fields are all defaulted/optional).
+         */
+        SessionAction: {
+            /**
+             * Format: int32
+             * @description Per-action timeout override in milliseconds.
+             */
+            timeout_ms?: number | null;
+            /** @enum {string} */
+            type: "navigate";
+            /** @description Target URL. */
+            url: string;
+        } | {
+            /** @description Dispatch mode. */
+            mode?: components["schemas"]["ClickMode"];
+            /** @description Legacy CSS selector (pre-Phase-3 payloads). */
+            selector?: string | null;
+            target?: components["schemas"]["Target"] | null;
+            /** @enum {string} */
+            type: "click";
+        } | {
+            /** @description Legacy CSS selector (pre-Phase-3 payloads). */
+            selector?: string | null;
+            target?: components["schemas"]["Target"] | null;
+            /** @description Legacy literal text. */
+            text?: string | null;
+            /** @enum {string} */
+            type: "fill";
+            value?: components["schemas"]["FillValue"] | null;
+        } | {
+            /**
+             * Format: int32
+             * @description Inter-key delay in milliseconds.
+             */
+            interval_ms?: number;
+            /** @description Target element. */
+            target: components["schemas"]["Target"];
+            /** @description Text to type. */
+            text: string;
+            /** @enum {string} */
+            type: "type";
+        } | {
+            /** @description Option to choose. */
+            choice: components["schemas"]["SelectChoice"];
+            /** @description Target element. */
+            target: components["schemas"]["Target"];
+            /** @enum {string} */
+            type: "select";
+        } | {
+            /** @description Target element. */
+            target: components["schemas"]["Target"];
+            /** @enum {string} */
+            type: "hover";
+        } | {
+            /**
+             * @description Target element in legacy `{to: "<selector>"}` payloads is not
+             *     produced by current surfaces; kept off the typed path.
+             */
+            _unused?: string | null;
+            /** @description Scroll destination. */
+            to: components["schemas"]["ScrollSpec"];
+            /** @enum {string} */
+            type: "scroll";
+        } | {
+            /** @description Key name. */
+            key: string;
+            /** @description Modifier names (`"alt"`, `"ctrl"`, `"meta"`, `"shift"`). */
+            modifiers?: string[];
+            /** @enum {string} */
+            type: "press_key";
+        } | {
+            /** @description Target element in legacy payloads (CSS selector). */
+            selector?: string | null;
+            spec?: components["schemas"]["WaitSpec"] | null;
+            /**
+             * Format: int32
+             * @description Timeout override in milliseconds.
+             */
+            timeout_ms?: number | null;
+            /** @enum {string} */
+            type: "wait_for";
+        } | {
+            /** @description Dataset to append the snapshot item into, when requested. */
+            into_dataset?: string | null;
+            /** @description Optional JSON Schema for structured extraction. */
+            schema?: unknown;
+            /** @description Ladder strategy (default `"auto"`). */
+            strategy?: string;
+            /** @enum {string} */
+            type: "extract";
+        } | {
+            /** @description Image format (`"png"` | `"jpeg"`). */
+            format?: string;
+            /** @description Full-page capture when true. */
+            full?: boolean;
+            target?: components["schemas"]["Target"] | null;
+            /** @enum {string} */
+            type: "screenshot";
+        } | {
+            /** @description Script source (hashed for audit/ActionLog, never stored). */
+            script: string;
+            /** @enum {string} */
+            type: "evaluate";
+        } | {
+            /** @description Credential alias. */
+            alias: string;
+            /** @description Key within the record. */
+            key: string;
+            /** @description Target element. */
+            target: components["schemas"]["Target"];
+            /** @enum {string} */
+            type: "fill_credential";
+        } | {
+            /** @description Condition that must hold. */
+            condition: components["schemas"]["AssertCondition"];
+            /** @enum {string} */
+            type: "assert";
+        } | {
+            /** @enum {string} */
+            type: "checkpoint";
+        } | {
+            /** @description Interactive-only filter (default true). */
+            interactive_only?: boolean;
+            /** @enum {string} */
+            type: "list";
+        };
+        /**
+         * @description Per-session budget caps (data-model §2.1). `None` fields are clamped
+         *     by the owning principal's ceilings at create-time.
+         */
+        SessionBudget: {
+            /**
+             * Format: int32
+             * @description Maximum active minutes in this session.
+             */
+            minutes?: number | null;
+            /**
+             * Format: int32
+             * @description Maximum navigations (pages) in this session.
+             */
+            pages?: number | null;
+        };
+        /** @description A live browser session. */
+        SessionInfo: {
+            /** @description Browser engine kind in use (e.g. `"chromium-cdp"`). */
+            browser_kind: string;
+            /** @description Creation timestamp (RFC 3339 UTC). */
+            created_at: string;
+            /** @description Adapter/engine name in use. */
+            engine?: string | null;
+            /** @description Idle-expiry timestamp (RFC 3339 UTC). */
+            expires_at?: string | null;
+            /** @description Session identifier. */
+            id: string;
+            /** @description Owning principal id. */
+            principal_id?: string | null;
+            /** @description Mounted profile id, when any. */
+            profile_id?: string | null;
+            /**
+             * @description Page-derived content trust label (always `untrusted_web_content`
+             *     for session payloads carrying page data).
+             */
+            source_trust?: string;
+            state?: components["schemas"]["SessionState"] | null;
+        };
+        /**
+         * @description Session lifecycle state (architecture §1.6).
+         * @enum {string}
+         */
+        SessionState: "active" | "paused" | "crashed" | "failed" | "closing" | "closed";
+        /** @description Summary returned when a session closes. */
+        SessionSummary: {
+            /**
+             * Format: int32
+             * @description Actions executed during the session.
+             */
+            actions_run: number;
+            /** @description Session identifier. */
+            id: string;
+            /** @description Whether the profile was saved. */
+            save_profile: boolean;
+        };
         /** @description `crawl.start` request (architecture §6 illustrative op). */
         StartCrawl: {
             /** @description Optional cron expression; only `nyx serve` fires schedules. */
             schedule?: string | null;
             /** @description The crawl specification. */
             spec: components["schemas"]["CrawlSpec"];
+        };
+        /**
+         * @description How an element target is specified (resolution priority in
+         *     architecture §1.3: ref → css/xpath → text → aria → coord).
+         */
+        Target: {
+            /** @enum {string} */
+            kind: "css";
+            /** @description CSS selector string. */
+            selector: string;
+        } | {
+            /** @description XPath expression. */
+            expr: string;
+            /** @enum {string} */
+            kind: "xpath";
+        } | {
+            /** @enum {string} */
+            kind: "ref";
+            /** @description Dump-local ref id. */
+            ref_id: string;
+        } | {
+            /** @description Exact-match flag. */
+            exact?: boolean;
+            /** @enum {string} */
+            kind: "text";
+            /** @description Text to match. */
+            text: string;
+        } | {
+            /** @enum {string} */
+            kind: "aria";
+            /** @description Accessible name substring. */
+            name: string;
+            /** @description ARIA role (e.g. `"button"`). */
+            role: string;
+        } | {
+            /** @enum {string} */
+            kind: "coord";
+            /**
+             * Format: double
+             * @description Viewport x.
+             */
+            x: number;
+            /**
+             * Format: double
+             * @description Viewport y.
+             */
+            y: number;
         };
         /** @description Usage accounting carried by every response (api-spec §10, cost honesty). */
         Usage: {
@@ -1197,6 +1626,31 @@ export interface components {
              * @description Estimated tokens in the Markdown, when produced.
              */
             token_estimate: number;
+        };
+        /** @description What `wait_for` waits for. */
+        WaitSpec: {
+            /** @enum {string} */
+            kind: "selector";
+            /** @description Target element. */
+            target: components["schemas"]["Target"];
+        } | {
+            /** @enum {string} */
+            kind: "text";
+            /** @description Text to wait for. */
+            text: string;
+        } | {
+            /** @description URL substring. */
+            contains: string;
+            /** @enum {string} */
+            kind: "url";
+        } | {
+            /** @enum {string} */
+            kind: "sleep";
+            /**
+             * Format: int64
+             * @description Delay.
+             */
+            ms: number;
         };
         /**
          * @description A registered HTTPS webhook (api-spec §3.5). The registration secret is
@@ -2623,6 +3077,138 @@ export interface operations {
             };
             /** @description Error */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    sessions_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSessionRequest"];
+            };
+        };
+        responses: {
+            /** @description Session created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionInfo"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Sessions not configured on this host */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    sessions_act: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionActRequest"];
+            };
+        };
+        responses: {
+            /** @description Action results */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Sessions not configured on this host */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    sessions_close: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CloseSessionRequest"];
+            };
+        };
+        responses: {
+            /** @description Session summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionSummary"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Sessions not configured on this host */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

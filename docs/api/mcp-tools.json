@@ -603,7 +603,7 @@
     },
     {
       "name": "session_create",
-      "description": "Create a browser session (Phase 3; advertised, returns configuration_required until then).",
+      "description": "Create a browser session (real behind session-wiring Gate B; configuration_required on hosts without a browser factory).",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "CreateSessionRequest",
@@ -611,39 +611,127 @@
         "type": "object",
         "properties": {
           "profile": {
-            "description": "Named persistent profile, when resuming or creating one.",
+            "description": "Named persistent profile, when resuming or creating one.\nMounting one requires the `profile:mount` grant (Batch 2 class;\ndenied fail-closed until the vault lands).",
             "type": [
               "string",
               "null"
             ]
           },
           "budget_pages": {
-            "description": "Page budget for this session, when bounded.",
+            "description": "Page budget for this session, when bounded (legacy alias of\n`budget.pages`; kept for additive wire compatibility).",
             "type": [
               "integer",
               "null"
             ],
             "format": "uint32",
             "minimum": 0
+          },
+          "budget": {
+            "description": "Per-session budget caps (Phase 3).",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SessionBudget"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "engine": {
+            "description": "Adapter/engine name; default `\"chromium\"`. Unknown engines are\nrefused `configuration_required` (503), never silently mapped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cdp_endpoint": {
+            "description": "External CDP endpoint to attach to instead of launching\n(owner allow-list + `session:cdp`, authenticated `wss://`\noff-loopback; FR-21, architecture §1.7).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idle_ttl_s": {
+            "description": "Idle TTL override in seconds (clamped to principal ceilings).",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "hard_ttl_s": {
+            "description": "Hard TTL override in seconds (clamped to principal ceilings).",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "save_profile_on_close": {
+            "description": "Persist profile mutations on close. Default: `false`.",
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "$defs": {
+          "SessionBudget": {
+            "description": "Per-session budget caps (data-model §2.1). `None` fields are clamped\nby the owning principal's ceilings at create-time.",
+            "type": "object",
+            "properties": {
+              "pages": {
+                "description": "Maximum navigations (pages) in this session.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint32",
+                "minimum": 0
+              },
+              "minutes": {
+                "description": "Maximum active minutes in this session.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint32",
+                "minimum": 0
+              }
+            }
           }
         }
       }
     },
     {
       "name": "session_act",
-      "description": "Run ordered actions in a browser session (Phase 3; advertised, returns configuration_required until then).",
+      "description": "Run ordered actions in a browser session (real behind Gate B; evaluate is elicitation-gated; configuration_required without a factory).",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "SessionActRequest",
         "description": "`session.act` request: ordered actions, executed in order.",
         "type": "object",
         "properties": {
+          "session_id": {
+            "description": "Session identifier (REST carries it in the path; MCP/CLI here).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "actions": {
             "description": "Actions to run in order.",
             "type": "array",
             "items": {
               "$ref": "#/$defs/SessionAction"
             }
+          },
+          "on_failure": {
+            "description": "Batch failure policy (`\"stop\"` default | `\"continue\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -651,7 +739,7 @@
         ],
         "$defs": {
           "SessionAction": {
-            "description": "One interactive session action.",
+            "description": "One interactive session action.\n\nLegacy wire shapes stay valid: `Click{selector}` / `Fill{selector,\ntext}` / `WaitFor{selector}` / `Extract{}` / `Screenshot{}` are\nreinterpreted as the typed forms with `Target::Css` targets\n(documented migration; the new fields are all defaulted/optional).",
             "oneOf": [
               {
                 "description": "Navigate to `url`.",
@@ -664,6 +752,15 @@
                   "url": {
                     "description": "Target URL.",
                     "type": "string"
+                  },
+                  "timeout_ms": {
+                    "description": "Per-action timeout override in milliseconds.",
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint32",
+                    "minimum": 0
                   }
                 },
                 "required": [
@@ -672,48 +769,214 @@
                 ]
               },
               {
-                "description": "Click `selector`.",
+                "description": "Click a target element.",
                 "type": "object",
                 "properties": {
                   "type": {
                     "type": "string",
                     "const": "click"
                   },
+                  "target": {
+                    "description": "Target element (absent in legacy payloads → CSS target).",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Target"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "selector": {
-                    "description": "CSS selector.",
-                    "type": "string"
+                    "description": "Legacy CSS selector (pre-Phase-3 payloads).",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "mode": {
+                    "description": "Dispatch mode.",
+                    "$ref": "#/$defs/ClickMode",
+                    "default": "dom"
                   }
                 },
                 "required": [
-                  "type",
-                  "selector"
+                  "type"
                 ]
               },
               {
-                "description": "Fill `selector` with `text`.",
+                "description": "Fill a target element.",
                 "type": "object",
                 "properties": {
                   "type": {
                     "type": "string",
                     "const": "fill"
                   },
+                  "target": {
+                    "description": "Target element (absent in legacy payloads → CSS target).",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Target"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "selector": {
-                    "description": "CSS selector.",
-                    "type": "string"
+                    "description": "Legacy CSS selector (pre-Phase-3 payloads).",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "value": {
+                    "description": "Value to fill (legacy `text` maps to `FillValue::Text`).",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/FillValue"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "text": {
-                    "description": "Text to fill.",
+                    "description": "Legacy literal text.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "description": "Type text into a target with an optional human-rate interval\n(compatibility option; no stealth claim is made anywhere).",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "type"
+                  },
+                  "target": {
+                    "description": "Target element.",
+                    "$ref": "#/$defs/Target"
+                  },
+                  "text": {
+                    "description": "Text to type.",
                     "type": "string"
+                  },
+                  "interval_ms": {
+                    "description": "Inter-key delay in milliseconds.",
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 0
                   }
                 },
                 "required": [
                   "type",
-                  "selector",
+                  "target",
                   "text"
                 ]
               },
               {
-                "description": "Wait for `selector`.",
+                "description": "Choose an option in a `<select>`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "select"
+                  },
+                  "target": {
+                    "description": "Target element.",
+                    "$ref": "#/$defs/Target"
+                  },
+                  "choice": {
+                    "description": "Option to choose.",
+                    "$ref": "#/$defs/SelectChoice"
+                  }
+                },
+                "required": [
+                  "type",
+                  "target",
+                  "choice"
+                ]
+              },
+              {
+                "description": "Hover a target element.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "hover"
+                  },
+                  "target": {
+                    "description": "Target element.",
+                    "$ref": "#/$defs/Target"
+                  }
+                },
+                "required": [
+                  "type",
+                  "target"
+                ]
+              },
+              {
+                "description": "Scroll the page.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "scroll"
+                  },
+                  "to": {
+                    "description": "Scroll destination.",
+                    "$ref": "#/$defs/ScrollSpec"
+                  },
+                  "_unused": {
+                    "description": "Target element in legacy `{to: \"<selector>\"}` payloads is not\nproduced by current surfaces; kept off the typed path.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "to"
+                ]
+              },
+              {
+                "description": "Press a named key (e.g. `\"Enter\"`, `\"Escape\"`).",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "press_key"
+                  },
+                  "key": {
+                    "description": "Key name.",
+                    "type": "string"
+                  },
+                  "modifiers": {
+                    "description": "Modifier names (`\"alt\"`, `\"ctrl\"`, `\"meta\"`, `\"shift\"`).",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  }
+                },
+                "required": [
+                  "type",
+                  "key"
+                ]
+              },
+              {
+                "description": "Wait for a condition.",
                 "type": "object",
                 "properties": {
                   "type": {
@@ -721,22 +984,59 @@
                     "const": "wait_for"
                   },
                   "selector": {
-                    "description": "CSS selector.",
-                    "type": "string"
+                    "description": "Target element in legacy payloads (CSS selector).",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "spec": {
+                    "description": "Typed wait spec (Phase 3).",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/WaitSpec"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "timeout_ms": {
+                    "description": "Timeout override in milliseconds.",
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint32",
+                    "minimum": 0
                   }
                 },
                 "required": [
-                  "type",
-                  "selector"
+                  "type"
                 ]
               },
               {
-                "description": "Extract the current page (Markdown/extraction per session options).",
+                "description": "Extract the current page.",
                 "type": "object",
                 "properties": {
                   "type": {
                     "type": "string",
                     "const": "extract"
+                  },
+                  "schema": {
+                    "description": "Optional JSON Schema for structured extraction."
+                  },
+                  "strategy": {
+                    "description": "Ladder strategy (default `\"auto\"`).",
+                    "type": "string",
+                    "default": "auto"
+                  },
+                  "into_dataset": {
+                    "description": "Dataset to append the snapshot item into, when requested.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -744,12 +1044,33 @@
                 ]
               },
               {
-                "description": "Capture a screenshot blob.",
+                "description": "Capture a screenshot.",
                 "type": "object",
                 "properties": {
                   "type": {
                     "type": "string",
                     "const": "screenshot"
+                  },
+                  "full": {
+                    "description": "Full-page capture when true.",
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "format": {
+                    "description": "Image format (`\"png\"` | `\"jpeg\"`).",
+                    "type": "string",
+                    "default": "png"
+                  },
+                  "target": {
+                    "description": "Optional clip target.",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Target"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -757,7 +1078,7 @@
                 ]
               },
               {
-                "description": "Evaluate JavaScript (requires the `session:evaluate` grant scope).",
+                "description": "Evaluate JavaScript (requires the `session:evaluate` grant\nscope; consequential class — see architecture §2).",
                 "type": "object",
                 "properties": {
                   "type": {
@@ -765,13 +1086,572 @@
                     "const": "evaluate"
                   },
                   "script": {
-                    "description": "Script source.",
+                    "description": "Script source (hashed for audit/ActionLog, never stored).",
                     "type": "string"
                   }
                 },
                 "required": [
                   "type",
                   "script"
+                ]
+              },
+              {
+                "description": "Fill from a vault credential lease (Batch 2 class; denied\nfail-closed until the vault lands).",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "fill_credential"
+                  },
+                  "target": {
+                    "description": "Target element.",
+                    "$ref": "#/$defs/Target"
+                  },
+                  "alias": {
+                    "description": "Credential alias.",
+                    "type": "string"
+                  },
+                  "key": {
+                    "description": "Key within the record.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "target",
+                  "alias",
+                  "key"
+                ]
+              },
+              {
+                "description": "Assert a condition (hard stop on failure).",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "assert"
+                  },
+                  "condition": {
+                    "description": "Condition that must hold.",
+                    "$ref": "#/$defs/AssertCondition"
+                  }
+                },
+                "required": [
+                  "type",
+                  "condition"
+                ]
+              },
+              {
+                "description": "Recording checkpoint marker (replay boundary).",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "checkpoint"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "description": "Return the current interactive dump without acting.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "list"
+                  },
+                  "interactive_only": {
+                    "description": "Interactive-only filter (default true).",
+                    "type": "boolean",
+                    "default": true
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              }
+            ]
+          },
+          "Target": {
+            "description": "How an element target is specified (resolution priority in\narchitecture §1.3: ref → css/xpath → text → aria → coord).",
+            "oneOf": [
+              {
+                "description": "CSS selector.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "css"
+                  },
+                  "selector": {
+                    "description": "CSS selector string.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "selector"
+                ]
+              },
+              {
+                "description": "XPath expression.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "xpath"
+                  },
+                  "expr": {
+                    "description": "XPath expression.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "expr"
+                ]
+              },
+              {
+                "description": "Indexed element ref from the last dump for this session\n(e.g. `\"n12\"`); fingerprint-checked before use, never a\nbrowser handle (§1.4).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "ref"
+                  },
+                  "ref_id": {
+                    "description": "Dump-local ref id.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "ref_id"
+                ]
+              },
+              {
+                "description": "Visible-text match (exact when `exact`, else substring).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "text"
+                  },
+                  "text": {
+                    "description": "Text to match.",
+                    "type": "string"
+                  },
+                  "exact": {
+                    "description": "Exact-match flag.",
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ]
+              },
+              {
+                "description": "ARIA role + accessible name (subset match, first in dump order).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "aria"
+                  },
+                  "role": {
+                    "description": "ARIA role (e.g. `\"button\"`).",
+                    "type": "string"
+                  },
+                  "name": {
+                    "description": "Accessible name substring.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "role",
+                  "name"
+                ]
+              },
+              {
+                "description": "Viewport coordinates in CSS pixels (coord-mode clicks only).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "coord"
+                  },
+                  "x": {
+                    "description": "Viewport x.",
+                    "type": "number",
+                    "format": "double"
+                  },
+                  "y": {
+                    "description": "Viewport y.",
+                    "type": "number",
+                    "format": "double"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "x",
+                  "y"
+                ]
+              }
+            ]
+          },
+          "ClickMode": {
+            "description": "Click dispatch mode.",
+            "oneOf": [
+              {
+                "description": "Trusted-input click on the resolved element (default).",
+                "type": "string",
+                "const": "dom"
+              },
+              {
+                "description": "Trusted-input click at viewport coordinates.",
+                "type": "string",
+                "const": "coord"
+              }
+            ]
+          },
+          "FillValue": {
+            "description": "Value source for a `fill` action. Secrets never travel in results,\nlogs, or the ActionLog (redacted before hashing/storing).",
+            "oneOf": [
+              {
+                "description": "Literal text (non-secret fills; audit-redacted in logs).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "text"
+                  },
+                  "text": {
+                    "description": "Literal text.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ]
+              },
+              {
+                "description": "`${VAR}` environment substitution resolved by the session host\nat runtime; arbitrary names require the `env:use` grant.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "env"
+                  },
+                  "var": {
+                    "description": "Environment variable name.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "var"
+                ]
+              },
+              {
+                "description": "Vault credential reference (`alias`/`key` only — never a value).\nBatch 2 class: denied fail-closed until the vault lands.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "credential"
+                  },
+                  "alias": {
+                    "description": "Credential alias.",
+                    "type": "string"
+                  },
+                  "key": {
+                    "description": "Key within the alias record.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "alias",
+                  "key"
+                ]
+              }
+            ]
+          },
+          "SelectChoice": {
+            "description": "Choice for a `select` action on a `<select>` element.",
+            "oneOf": [
+              {
+                "description": "Match by option `value`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "value"
+                  },
+                  "value": {
+                    "description": "Option value.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "value"
+                ]
+              },
+              {
+                "description": "Match by visible label.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "label"
+                  },
+                  "label": {
+                    "description": "Option label.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "label"
+                ]
+              },
+              {
+                "description": "Match by (0-based) option index.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "index"
+                  },
+                  "index": {
+                    "description": "Option index.",
+                    "type": "integer",
+                    "format": "uint",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "kind",
+                  "index"
+                ]
+              }
+            ]
+          },
+          "ScrollSpec": {
+            "description": "Scroll destination.",
+            "oneOf": [
+              {
+                "description": "Scroll to the top of the page.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "top"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Scroll to the bottom of the page.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "bottom"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Scroll the target into view.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "target"
+                  },
+                  "target": {
+                    "description": "Target element.",
+                    "$ref": "#/$defs/Target"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "target"
+                ]
+              },
+              {
+                "description": "Scroll by a pixel amount (`dy` vertical, `dx` horizontal).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "amount"
+                  },
+                  "dx": {
+                    "description": "CSS pixels.",
+                    "type": "number",
+                    "format": "double"
+                  },
+                  "dy": {
+                    "description": "CSS pixels.",
+                    "type": "number",
+                    "format": "double"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "dx",
+                  "dy"
+                ]
+              }
+            ]
+          },
+          "WaitSpec": {
+            "description": "What `wait_for` waits for.",
+            "oneOf": [
+              {
+                "description": "Element matches the target.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "selector"
+                  },
+                  "target": {
+                    "description": "Target element.",
+                    "$ref": "#/$defs/Target"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "target"
+                ]
+              },
+              {
+                "description": "Page text contains the needle.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "text"
+                  },
+                  "text": {
+                    "description": "Text to wait for.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ]
+              },
+              {
+                "description": "URL contains the needle.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "url"
+                  },
+                  "contains": {
+                    "description": "URL substring.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "contains"
+                ]
+              },
+              {
+                "description": "Fixed delay in milliseconds.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "sleep"
+                  },
+                  "ms": {
+                    "description": "Delay.",
+                    "type": "integer",
+                    "format": "uint64",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "kind",
+                  "ms"
+                ]
+              }
+            ]
+          },
+          "AssertCondition": {
+            "description": "Condition for an `assert` action (failure hard-stops a script batch;\nthe session itself stays resumable).",
+            "oneOf": [
+              {
+                "description": "Target is visible.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "selector_visible"
+                  },
+                  "target": {
+                    "description": "Target element.",
+                    "$ref": "#/$defs/Target"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "target"
+                ]
+              },
+              {
+                "description": "Page text contains the needle.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "text_present"
+                  },
+                  "text": {
+                    "description": "Text that must be present.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ]
+              },
+              {
+                "description": "Committed URL contains the needle.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "url_contains"
+                  },
+                  "contains": {
+                    "description": "URL substring.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "contains"
                 ]
               }
             ]
@@ -781,19 +1661,26 @@
     },
     {
       "name": "session_close",
-      "description": "Close a browser session (Phase 3; advertised, returns configuration_required until then).",
+      "description": "Close a browser session (real; idempotent; configuration_required without a factory).",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "CloseSessionRequest",
-        "description": "`session.close` request.",
+        "title": "SessionCloseParams",
+        "description": "`session_close` parameters (session id travels in the body on MCP).",
         "type": "object",
         "properties": {
+          "session_id": {
+            "description": "Session identifier.",
+            "type": "string"
+          },
           "save_profile": {
-            "description": "Persist profile mutations before closing. Default: `false`.",
+            "description": "Persist profile mutations before closing (Batch 2 class).",
             "type": "boolean",
             "default": false
           }
-        }
+        },
+        "required": [
+          "session_id"
+        ]
       }
     },
     {

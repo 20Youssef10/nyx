@@ -1853,6 +1853,8 @@ dependencies = [
  "chromiumoxide",
  "futures-util",
  "nyx-fetch",
+ "nyx-iface",
+ "serde_json",
  "sha2",
  "tokio",
  "url",
@@ -1885,6 +1887,26 @@ dependencies = [
  "tokio-stream",
  "tower",
  "utoipa",
+]
+
+[[package]]
+name = "nyx-session"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "nyx-auth",
+ "nyx-extract",
+ "nyx-fetch",
+ "nyx-iface",
+ "nyx-render",
+ "nyx-store",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "url",
 ]
 
 [[package]]

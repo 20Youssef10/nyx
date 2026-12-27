@@ -1640,6 +1640,173 @@
         }
       }
     },
+    "/v1/sessions": {
+      "post": {
+        "tags": [],
+        "summary": "REST `POST /v1/sessions`.",
+        "operationId": "sessions_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Session created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionInfo"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Sessions not configured on this host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/actions": {
+      "post": {
+        "tags": [],
+        "summary": "REST `POST /v1/sessions/{id}/actions`.",
+        "operationId": "sessions_act",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Session identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionActRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Action results",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Sessions not configured on this host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/close": {
+      "post": {
+        "tags": [],
+        "summary": "REST `POST /v1/sessions/{id}/close`.",
+        "operationId": "sessions_close",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Session identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloseSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Session summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionSummary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Sessions not configured on this host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/webhooks": {
       "get": {
         "tags": [],
@@ -1785,6 +1952,71 @@
   },
   "components": {
     "schemas": {
+      "AssertCondition": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Target is visible.",
+            "required": [
+              "target",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "selector_visible"
+                ]
+              },
+              "target": {
+                "$ref": "#/components/schemas/Target",
+                "description": "Target element."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Page text contains the needle.",
+            "required": [
+              "text",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "text_present"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "description": "Text that must be present."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Committed URL contains the needle.",
+            "required": [
+              "contains",
+              "kind"
+            ],
+            "properties": {
+              "contains": {
+                "type": "string",
+                "description": "URL substring."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "url_contains"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Condition for an `assert` action (failure hard-stops a script batch;\nthe session itself stays resumable)."
+      },
       "Budget": {
         "type": "object",
         "description": "Daily budget caps for a principal (`None` = unlimited for that kind;\nthe owner principal is unlimited by default).",
@@ -1817,6 +2049,24 @@
           "revalidate",
           "fresh"
         ]
+      },
+      "ClickMode": {
+        "type": "string",
+        "description": "Click dispatch mode.",
+        "enum": [
+          "dom",
+          "coord"
+        ]
+      },
+      "CloseSessionRequest": {
+        "type": "object",
+        "description": "`session.close` request.",
+        "properties": {
+          "save_profile": {
+            "type": "boolean",
+            "description": "Persist profile mutations before closing. Default: `false`."
+          }
+        }
       },
       "CrawlSpec": {
         "type": "object",
@@ -1991,6 +2241,75 @@
           },
           "spec": {
             "description": "Operation spec payload."
+          }
+        }
+      },
+      "CreateSessionRequest": {
+        "type": "object",
+        "description": "`session.create` request.",
+        "properties": {
+          "budget": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SessionBudget",
+                "description": "Per-session budget caps (Phase 3)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "budget_pages": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Page budget for this session, when bounded (legacy alias of\n`budget.pages`; kept for additive wire compatibility).",
+            "minimum": 0
+          },
+          "cdp_endpoint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "External CDP endpoint to attach to instead of launching\n(owner allow-list + `session:cdp`, authenticated `wss://`\noff-loopback; FR-21, architecture §1.7)."
+          },
+          "engine": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Adapter/engine name; default `\"chromium\"`. Unknown engines are\nrefused `configuration_required` (503), never silently mapped."
+          },
+          "hard_ttl_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Hard TTL override in seconds (clamped to principal ceilings).",
+            "minimum": 0
+          },
+          "idle_ttl_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Idle TTL override in seconds (clamped to principal ceilings).",
+            "minimum": 0
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Named persistent profile, when resuming or creating one.\nMounting one requires the `profile:mount` grant (Batch 2 class;\ndenied fail-closed until the vault lands)."
+          },
+          "save_profile_on_close": {
+            "type": "boolean",
+            "description": "Persist profile mutations on close. Default: `false`."
           }
         }
       },
@@ -2292,6 +2611,76 @@
             "description": "`\"auto\" | \"css\" | \"xpath\" | \"jsonld\" | \"semantic\" | \"heuristic\" |\n\"llm:<provider>\" | \"plugin:<id>\"` (extraction-spec §3)."
           }
         }
+      },
+      "FillValue": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Literal text (non-secret fills; audit-redacted in logs).",
+            "required": [
+              "text",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "text"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "description": "Literal text."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "`${VAR}` environment substitution resolved by the session host\nat runtime; arbitrary names require the `env:use` grant.",
+            "required": [
+              "var",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "env"
+                ]
+              },
+              "var": {
+                "type": "string",
+                "description": "Environment variable name."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Vault credential reference (`alias`/`key` only — never a value).\nBatch 2 class: denied fail-closed until the vault lands.",
+            "required": [
+              "alias",
+              "key",
+              "kind"
+            ],
+            "properties": {
+              "alias": {
+                "type": "string",
+                "description": "Credential alias."
+              },
+              "key": {
+                "type": "string",
+                "description": "Key within the alias record."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "credential"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Value source for a `fill` action. Secrets never travel in results,\nlogs, or the ActionLog (redacted before hashing/storing)."
       },
       "JobEvent": {
         "oneOf": [
@@ -3183,6 +3572,772 @@
           }
         }
       },
+      "ScrollSpec": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Scroll to the top of the page.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "top"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Scroll to the bottom of the page.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "bottom"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Scroll the target into view.",
+            "required": [
+              "target",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "target"
+                ]
+              },
+              "target": {
+                "$ref": "#/components/schemas/Target",
+                "description": "Target element."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Scroll by a pixel amount (`dy` vertical, `dx` horizontal).",
+            "required": [
+              "dx",
+              "dy",
+              "kind"
+            ],
+            "properties": {
+              "dx": {
+                "type": "number",
+                "format": "double",
+                "description": "CSS pixels."
+              },
+              "dy": {
+                "type": "number",
+                "format": "double",
+                "description": "CSS pixels."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "amount"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Scroll destination."
+      },
+      "SelectChoice": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Match by option `value`.",
+            "required": [
+              "value",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "value"
+                ]
+              },
+              "value": {
+                "type": "string",
+                "description": "Option value."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Match by visible label.",
+            "required": [
+              "label",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "label"
+                ]
+              },
+              "label": {
+                "type": "string",
+                "description": "Option label."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Match by (0-based) option index.",
+            "required": [
+              "index",
+              "kind"
+            ],
+            "properties": {
+              "index": {
+                "type": "integer",
+                "description": "Option index.",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "index"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Choice for a `select` action on a `<select>` element."
+      },
+      "SessionActRequest": {
+        "type": "object",
+        "description": "`session.act` request: ordered actions, executed in order.",
+        "required": [
+          "actions"
+        ],
+        "properties": {
+          "actions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionAction"
+            },
+            "description": "Actions to run in order."
+          },
+          "on_failure": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Batch failure policy (`\"stop\"` default | `\"continue\"`)."
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Session identifier (REST carries it in the path; MCP/CLI here)."
+          }
+        }
+      },
+      "SessionAction": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Navigate to `url`.",
+            "required": [
+              "url",
+              "type"
+            ],
+            "properties": {
+              "timeout_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "description": "Per-action timeout override in milliseconds.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "navigate"
+                ]
+              },
+              "url": {
+                "type": "string",
+                "description": "Target URL."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Click a target element.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "mode": {
+                "$ref": "#/components/schemas/ClickMode",
+                "description": "Dispatch mode."
+              },
+              "selector": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Legacy CSS selector (pre-Phase-3 payloads)."
+              },
+              "target": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Target",
+                    "description": "Target element (absent in legacy payloads → CSS target)."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "click"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Fill a target element.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "selector": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Legacy CSS selector (pre-Phase-3 payloads)."
+              },
+              "target": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Target",
+                    "description": "Target element (absent in legacy payloads → CSS target)."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "text": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Legacy literal text."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "fill"
+                ]
+              },
+              "value": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/FillValue",
+                    "description": "Value to fill (legacy `text` maps to `FillValue::Text`)."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Type text into a target with an optional human-rate interval\n(compatibility option; no stealth claim is made anywhere).",
+            "required": [
+              "target",
+              "text",
+              "type"
+            ],
+            "properties": {
+              "interval_ms": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Inter-key delay in milliseconds.",
+                "minimum": 0
+              },
+              "target": {
+                "$ref": "#/components/schemas/Target",
+                "description": "Target element."
+              },
+              "text": {
+                "type": "string",
+                "description": "Text to type."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "type"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Choose an option in a `<select>`.",
+            "required": [
+              "target",
+              "choice",
+              "type"
+            ],
+            "properties": {
+              "choice": {
+                "$ref": "#/components/schemas/SelectChoice",
+                "description": "Option to choose."
+              },
+              "target": {
+                "$ref": "#/components/schemas/Target",
+                "description": "Target element."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "select"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Hover a target element.",
+            "required": [
+              "target",
+              "type"
+            ],
+            "properties": {
+              "target": {
+                "$ref": "#/components/schemas/Target",
+                "description": "Target element."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "hover"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Scroll the page.",
+            "required": [
+              "to",
+              "type"
+            ],
+            "properties": {
+              "_unused": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Target element in legacy `{to: \"<selector>\"}` payloads is not\nproduced by current surfaces; kept off the typed path."
+              },
+              "to": {
+                "$ref": "#/components/schemas/ScrollSpec",
+                "description": "Scroll destination."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "scroll"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Press a named key (e.g. `\"Enter\"`, `\"Escape\"`).",
+            "required": [
+              "key",
+              "type"
+            ],
+            "properties": {
+              "key": {
+                "type": "string",
+                "description": "Key name."
+              },
+              "modifiers": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Modifier names (`\"alt\"`, `\"ctrl\"`, `\"meta\"`, `\"shift\"`)."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "press_key"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Wait for a condition.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "selector": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Target element in legacy payloads (CSS selector)."
+              },
+              "spec": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/WaitSpec",
+                    "description": "Typed wait spec (Phase 3)."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "timeout_ms": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "description": "Timeout override in milliseconds.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "wait_for"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Extract the current page.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "into_dataset": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Dataset to append the snapshot item into, when requested."
+              },
+              "schema": {
+                "description": "Optional JSON Schema for structured extraction."
+              },
+              "strategy": {
+                "type": "string",
+                "description": "Ladder strategy (default `\"auto\"`)."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "extract"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Capture a screenshot.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "format": {
+                "type": "string",
+                "description": "Image format (`\"png\"` | `\"jpeg\"`)."
+              },
+              "full": {
+                "type": "boolean",
+                "description": "Full-page capture when true."
+              },
+              "target": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/Target",
+                    "description": "Optional clip target."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "screenshot"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Evaluate JavaScript (requires the `session:evaluate` grant\nscope; consequential class — see architecture §2).",
+            "required": [
+              "script",
+              "type"
+            ],
+            "properties": {
+              "script": {
+                "type": "string",
+                "description": "Script source (hashed for audit/ActionLog, never stored)."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "evaluate"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Fill from a vault credential lease (Batch 2 class; denied\nfail-closed until the vault lands).",
+            "required": [
+              "target",
+              "alias",
+              "key",
+              "type"
+            ],
+            "properties": {
+              "alias": {
+                "type": "string",
+                "description": "Credential alias."
+              },
+              "key": {
+                "type": "string",
+                "description": "Key within the record."
+              },
+              "target": {
+                "$ref": "#/components/schemas/Target",
+                "description": "Target element."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "fill_credential"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Assert a condition (hard stop on failure).",
+            "required": [
+              "condition",
+              "type"
+            ],
+            "properties": {
+              "condition": {
+                "$ref": "#/components/schemas/AssertCondition",
+                "description": "Condition that must hold."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "assert"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Recording checkpoint marker (replay boundary).",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "checkpoint"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Return the current interactive dump without acting.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "interactive_only": {
+                "type": "boolean",
+                "description": "Interactive-only filter (default true)."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "list"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "One interactive session action.\n\nLegacy wire shapes stay valid: `Click{selector}` / `Fill{selector,\ntext}` / `WaitFor{selector}` / `Extract{}` / `Screenshot{}` are\nreinterpreted as the typed forms with `Target::Css` targets\n(documented migration; the new fields are all defaulted/optional)."
+      },
+      "SessionBudget": {
+        "type": "object",
+        "description": "Per-session budget caps (data-model §2.1). `None` fields are clamped\nby the owning principal's ceilings at create-time.",
+        "properties": {
+          "minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Maximum active minutes in this session.",
+            "minimum": 0
+          },
+          "pages": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Maximum navigations (pages) in this session.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionInfo": {
+        "type": "object",
+        "description": "A live browser session.",
+        "required": [
+          "id",
+          "browser_kind",
+          "created_at"
+        ],
+        "properties": {
+          "browser_kind": {
+            "type": "string",
+            "description": "Browser engine kind in use (e.g. `\"chromium-cdp\"`)."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "Creation timestamp (RFC 3339 UTC)."
+          },
+          "engine": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Adapter/engine name in use."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Idle-expiry timestamp (RFC 3339 UTC)."
+          },
+          "id": {
+            "type": "string",
+            "description": "Session identifier."
+          },
+          "principal_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Owning principal id."
+          },
+          "profile_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Mounted profile id, when any."
+          },
+          "source_trust": {
+            "type": "string",
+            "description": "Page-derived content trust label (always `untrusted_web_content`\nfor session payloads carrying page data)."
+          },
+          "state": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SessionState",
+                "description": "Lifecycle state (Phase 3; defaults `active` for older payloads)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "SessionState": {
+        "type": "string",
+        "description": "Session lifecycle state (architecture §1.6).",
+        "enum": [
+          "active",
+          "paused",
+          "crashed",
+          "failed",
+          "closing",
+          "closed"
+        ]
+      },
+      "SessionSummary": {
+        "type": "object",
+        "description": "Summary returned when a session closes.",
+        "required": [
+          "id",
+          "actions_run",
+          "save_profile"
+        ],
+        "properties": {
+          "actions_run": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Actions executed during the session.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "Session identifier."
+          },
+          "save_profile": {
+            "type": "boolean",
+            "description": "Whether the profile was saved."
+          }
+        }
+      },
       "StartCrawl": {
         "type": "object",
         "description": "`crawl.start` request (architecture §6 illustrative op).",
@@ -3202,6 +4357,147 @@
             "description": "The crawl specification."
           }
         }
+      },
+      "Target": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "CSS selector.",
+            "required": [
+              "selector",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "css"
+                ]
+              },
+              "selector": {
+                "type": "string",
+                "description": "CSS selector string."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "XPath expression.",
+            "required": [
+              "expr",
+              "kind"
+            ],
+            "properties": {
+              "expr": {
+                "type": "string",
+                "description": "XPath expression."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "xpath"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Indexed element ref from the last dump for this session\n(e.g. `\"n12\"`); fingerprint-checked before use, never a\nbrowser handle (§1.4).",
+            "required": [
+              "ref_id",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "ref"
+                ]
+              },
+              "ref_id": {
+                "type": "string",
+                "description": "Dump-local ref id."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Visible-text match (exact when `exact`, else substring).",
+            "required": [
+              "text",
+              "kind"
+            ],
+            "properties": {
+              "exact": {
+                "type": "boolean",
+                "description": "Exact-match flag."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "text"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "description": "Text to match."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "ARIA role + accessible name (subset match, first in dump order).",
+            "required": [
+              "role",
+              "name",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "aria"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "Accessible name substring."
+              },
+              "role": {
+                "type": "string",
+                "description": "ARIA role (e.g. `\"button\"`)."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Viewport coordinates in CSS pixels (coord-mode clicks only).",
+            "required": [
+              "x",
+              "y",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "coord"
+                ]
+              },
+              "x": {
+                "type": "number",
+                "format": "double",
+                "description": "Viewport x."
+              },
+              "y": {
+                "type": "number",
+                "format": "double",
+                "description": "Viewport y."
+              }
+            }
+          }
+        ],
+        "description": "How an element target is specified (resolution priority in\narchitecture §1.3: ref → css/xpath → text → aria → coord)."
       },
       "Usage": {
         "type": "object",
@@ -3264,6 +4560,93 @@
             "minimum": 0
           }
         }
+      },
+      "WaitSpec": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Element matches the target.",
+            "required": [
+              "target",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "selector"
+                ]
+              },
+              "target": {
+                "$ref": "#/components/schemas/Target",
+                "description": "Target element."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Page text contains the needle.",
+            "required": [
+              "text",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "text"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "description": "Text to wait for."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "URL contains the needle.",
+            "required": [
+              "contains",
+              "kind"
+            ],
+            "properties": {
+              "contains": {
+                "type": "string",
+                "description": "URL substring."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "url"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Fixed delay in milliseconds.",
+            "required": [
+              "ms",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "sleep"
+                ]
+              },
+              "ms": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Delay.",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "What `wait_for` waits for."
       },
       "WebhookRegistration": {
         "type": "object",

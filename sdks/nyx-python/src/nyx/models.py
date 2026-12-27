@@ -8,6 +8,30 @@ from enum import Enum
 from typing import Any, TypeAlias
 
 
+class Kind(Enum):
+    selector_visible = 'selector_visible'
+
+
+class Kind1(Enum):
+    text_present = 'text_present'
+
+
+@dataclass
+class AssertCondition2:
+    kind: Kind1
+    text: str
+
+
+class Kind2(Enum):
+    url_contains = 'url_contains'
+
+
+@dataclass
+class AssertCondition3:
+    contains: str
+    kind: Kind2
+
+
 @dataclass
 class Budget:
     max_pages_per_day: int | None = None
@@ -18,6 +42,16 @@ class CacheMode(Enum):
     use = 'use'
     revalidate = 'revalidate'
     fresh = 'fresh'
+
+
+class ClickMode(Enum):
+    dom = 'dom'
+    coord = 'coord'
+
+
+@dataclass
+class CloseSessionRequest:
+    save_profile: bool | None = None
 
 
 @dataclass
@@ -96,6 +130,40 @@ class ExtractRequest:
 class ExtractSpec:
     schema: Any
     strategy: str | None = None
+
+
+class Kind3(Enum):
+    text = 'text'
+
+
+@dataclass
+class FillValue1:
+    kind: Kind3
+    text: str
+
+
+class Kind4(Enum):
+    env = 'env'
+
+
+@dataclass
+class FillValue2:
+    kind: Kind4
+    var: str
+
+
+class Kind5(Enum):
+    credential = 'credential'
+
+
+@dataclass
+class FillValue3:
+    alias: str
+    key: str
+    kind: Kind5
+
+
+FillValue: TypeAlias = FillValue1 | FillValue2 | FillValue3
 
 
 class Event(Enum):
@@ -329,6 +397,263 @@ class ScrapeRequest:
     wait_for: str | None = None
 
 
+class Kind6(Enum):
+    top = 'top'
+
+
+@dataclass
+class ScrollSpec1:
+    kind: Kind6
+
+
+class Kind7(Enum):
+    bottom = 'bottom'
+
+
+@dataclass
+class ScrollSpec2:
+    kind: Kind7
+
+
+class Kind8(Enum):
+    target = 'target'
+
+
+class Kind9(Enum):
+    amount = 'amount'
+
+
+@dataclass
+class ScrollSpec4:
+    dx: float
+    dy: float
+    kind: Kind9
+
+
+class Kind10(Enum):
+    value = 'value'
+
+
+@dataclass
+class SelectChoice1:
+    kind: Kind10
+    value: str
+
+
+class Kind11(Enum):
+    label = 'label'
+
+
+@dataclass
+class SelectChoice2:
+    kind: Kind11
+    label: str
+
+
+class Kind12(Enum):
+    index = 'index'
+
+
+@dataclass
+class SelectChoice3:
+    index: int
+    kind: Kind12
+
+
+SelectChoice: TypeAlias = SelectChoice1 | SelectChoice2 | SelectChoice3
+
+
+class Type4(Enum):
+    navigate = 'navigate'
+
+
+@dataclass
+class SessionAction1:
+    type: Type4
+    url: str
+    timeout_ms: int | None = None
+
+
+class Type5(Enum):
+    click = 'click'
+
+
+class Type6(Enum):
+    fill = 'fill'
+
+
+class Type7(Enum):
+    type = 'type'
+
+
+class Type8(Enum):
+    select = 'select'
+
+
+class Type9(Enum):
+    hover = 'hover'
+
+
+class Type10(Enum):
+    scroll = 'scroll'
+
+
+class Type11(Enum):
+    press_key = 'press_key'
+
+
+@dataclass
+class SessionAction8:
+    key: str
+    type: Type11
+    modifiers: list[str] | None = None
+
+
+class Type12(Enum):
+    wait_for = 'wait_for'
+
+
+class Type13(Enum):
+    extract = 'extract'
+
+
+@dataclass
+class SessionAction10:
+    type: Type13
+    into_dataset: str | None = None
+    schema: Any | None = None
+    strategy: str | None = None
+
+
+class Type14(Enum):
+    screenshot = 'screenshot'
+
+
+class Type15(Enum):
+    evaluate = 'evaluate'
+
+
+@dataclass
+class SessionAction12:
+    script: str
+    type: Type15
+
+
+class Type16(Enum):
+    fill_credential = 'fill_credential'
+
+
+class Type17(Enum):
+    assert_ = 'assert'
+
+
+class Type18(Enum):
+    checkpoint = 'checkpoint'
+
+
+@dataclass
+class SessionAction15:
+    type: Type18
+
+
+class Type19(Enum):
+    list = 'list'
+
+
+@dataclass
+class SessionAction16:
+    type: Type19
+    interactive_only: bool | None = None
+
+
+@dataclass
+class SessionBudget:
+    minutes: int | None = None
+    pages: int | None = None
+
+
+class SessionState(Enum):
+    active = 'active'
+    paused = 'paused'
+    crashed = 'crashed'
+    failed = 'failed'
+    closing = 'closing'
+    closed = 'closed'
+
+
+@dataclass
+class SessionSummary:
+    actions_run: int
+    id: str
+    save_profile: bool
+
+
+class Kind13(Enum):
+    css = 'css'
+
+
+@dataclass
+class Target1:
+    kind: Kind13
+    selector: str
+
+
+class Kind14(Enum):
+    xpath = 'xpath'
+
+
+@dataclass
+class Target2:
+    expr: str
+    kind: Kind14
+
+
+class Kind15(Enum):
+    ref = 'ref'
+
+
+@dataclass
+class Target3:
+    kind: Kind15
+    ref_id: str
+
+
+class Kind16(Enum):
+    text = 'text'
+
+
+@dataclass
+class Target4:
+    kind: Kind16
+    text: str
+    exact: bool | None = None
+
+
+class Kind17(Enum):
+    aria = 'aria'
+
+
+@dataclass
+class Target5:
+    kind: Kind17
+    name: str
+    role: str
+
+
+class Kind18(Enum):
+    coord = 'coord'
+
+
+@dataclass
+class Target6:
+    kind: Kind18
+    x: float
+    y: float
+
+
+Target: TypeAlias = Target1 | Target2 | Target3 | Target4 | Target5 | Target6
+
+
 @dataclass
 class Usage:
     bytes_in: int
@@ -341,6 +666,49 @@ class Usage:
     render_reason: str | None = None
 
 
+class Kind19(Enum):
+    selector = 'selector'
+
+
+@dataclass
+class WaitSpec1:
+    kind: Kind19
+    target: Target
+
+
+class Kind20(Enum):
+    text = 'text'
+
+
+@dataclass
+class WaitSpec2:
+    kind: Kind20
+    text: str
+
+
+class Kind21(Enum):
+    url = 'url'
+
+
+@dataclass
+class WaitSpec3:
+    contains: str
+    kind: Kind21
+
+
+class Kind22(Enum):
+    sleep = 'sleep'
+
+
+@dataclass
+class WaitSpec4:
+    kind: Kind22
+    ms: int
+
+
+WaitSpec: TypeAlias = WaitSpec1 | WaitSpec2 | WaitSpec3 | WaitSpec4
+
+
 @dataclass
 class WebhookRegistration:
     created_at: str
@@ -348,6 +716,15 @@ class WebhookRegistration:
     id: str
     url: str
     enabled: bool | None = None
+
+
+@dataclass
+class AssertCondition1:
+    kind: Kind
+    target: Target
+
+
+AssertCondition: TypeAlias = AssertCondition1 | AssertCondition2 | AssertCondition3
 
 
 @dataclass
@@ -376,6 +753,18 @@ class CreatePrincipalRequest:
     budget: Budget | None = None
     kind: PrincipalKind | None = None
     scopes: list[str] | None = None
+
+
+@dataclass
+class CreateSessionRequest:
+    budget: SessionBudget | None = None
+    budget_pages: int | None = None
+    cdp_endpoint: str | None = None
+    engine: str | None = None
+    hard_ttl_s: int | None = None
+    idle_ttl_s: int | None = None
+    profile: str | None = None
+    save_profile_on_close: bool | None = None
 
 
 @dataclass
@@ -429,6 +818,123 @@ class ScrapeResult:
 
 
 @dataclass
+class ScrollSpec3:
+    kind: Kind8
+    target: Target
+
+
+ScrollSpec: TypeAlias = ScrollSpec1 | ScrollSpec2 | ScrollSpec3 | ScrollSpec4
+
+
+@dataclass
+class SessionAction2:
+    type: Type5
+    mode: ClickMode | None = None
+    selector: str | None = None
+    target: Target | None = None
+
+
+@dataclass
+class SessionAction3:
+    type: Type6
+    selector: str | None = None
+    target: Target | None = None
+    text: str | None = None
+    value: FillValue | None = None
+
+
+@dataclass
+class SessionAction4:
+    target: Target
+    text: str
+    type: Type7
+    interval_ms: int | None = None
+
+
+@dataclass
+class SessionAction5:
+    choice: SelectChoice
+    target: Target
+    type: Type8
+
+
+@dataclass
+class SessionAction6:
+    target: Target
+    type: Type9
+
+
+@dataclass
+class SessionAction7:
+    to: ScrollSpec
+    type: Type10
+    field_unused: str | None = None
+
+
+@dataclass
+class SessionAction9:
+    type: Type12
+    selector: str | None = None
+    spec: WaitSpec | None = None
+    timeout_ms: int | None = None
+
+
+@dataclass
+class SessionAction11:
+    type: Type14
+    format: str | None = None
+    full: bool | None = None
+    target: Target | None = None
+
+
+@dataclass
+class SessionAction13:
+    alias: str
+    key: str
+    target: Target
+    type: Type16
+
+
+@dataclass
+class SessionAction14:
+    condition: AssertCondition
+    type: Type17
+
+
+SessionAction: TypeAlias = (
+    SessionAction1
+    | SessionAction2
+    | SessionAction3
+    | SessionAction4
+    | SessionAction5
+    | SessionAction6
+    | SessionAction7
+    | SessionAction8
+    | SessionAction9
+    | SessionAction10
+    | SessionAction11
+    | SessionAction12
+    | SessionAction13
+    | SessionAction14
+    | SessionAction15
+    | SessionAction16
+)
+
+
+@dataclass
+class SessionInfo:
+    browser_kind: str
+    created_at: str
+    id: str
+    engine: str | None = None
+    expires_at: str | None = None
+    principal_id: str | None = None
+    profile_id: str | None = None
+    source_trust: str | None = None
+    state: SessionState | None = None
+
+
+@dataclass
 class StartCrawl:
     spec: CrawlSpec
     schedule: str | None = None
@@ -445,3 +951,10 @@ class ExtractResult:
     records: list[ExtractResultData]
     usage: Usage
     source_trust: str | None = None
+
+
+@dataclass
+class SessionActRequest:
+    actions: list[SessionAction]
+    on_failure: str | None = None
+    session_id: str | None = None
