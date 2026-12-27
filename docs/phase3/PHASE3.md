@@ -63,6 +63,19 @@ Roadmap Phase 3 bullets, restated as the work list:
 not before. A phase ends when its criteria are met, not when a date passes
 (roadmap preamble). This plan does not declare exit: Batch 6 assembles the
 evidence table and arbitration checklist; the chief arbitrates.
+(Batch 1 run log: Rust CI iterations at `b09893a` (52030343050),
+`9af30a0` (52031621937), `629b67c` (52032156734), `dd2e9a7`
+(52032732985), `85d57e9` (52033269176), `1a548d8` (52033814946),
+`1c8b74c` (52034368971), `f0ff894` (52034926654), `c2e185d`
+(52035485862), `cc85844` (52036096877), `972ca10` (52036666593),
+`cb6fcc8` (52037338906), `9779c8b` (52037844879), `9bce3e1`
+(52038378090), `27d88e9` (52039121940), `f4ae3b8` (52039679779),
+`8b0a38d` (52040382503), `1f196aa` (52041208508), `f14e540`
+(52044042508), `2554e10` (52044835925), `7487fb9` (52045589374),
+`c898c01` (52046528681), `3fb9f6f` (52047565076), `1451a65`
+(52048425782), `91e6c69` (52048772845), `90db4e0` (**52049815694
+success**). Push counts per item group exceed six for Items 4–7 —
+reported here per the batch brief.)
 
 ## Scope ledger: which FRs are Phase 3
 
@@ -833,6 +846,100 @@ cdp attach are implemented with fail-closed audit (§2.2).
 Credential-fill and profile-mount classes **fail closed**
 (denied, audited, counted) until Batch 2 lands the vault/profile
 machinery — no silent pass, no fake success.
+
+**Batch 1 outcome (27 December 2026): session core landed behind
+the session-wiring Gate B; stubs wired only where gate evidence
+exists.** Commits: `054cd82` (Batch 0 reviews), `4c983f3` (Item 0
+dispositions + R12 ≥60-bar disclosure), `b09893a` (Items 1–3:
+`nyx-iface` typed schemas, store schema v7, `nyx-render` typed
+surface, new `nyx-session` crate), `9af30a0` (Items 4–7: Gate B +
+MCP/REST/CLI wiring, script YAML + recording export, `NYX_IN_NS`
+token, contract suites), then CI-fix commits `629b67c`…`90db4e0`
+(fifteen small fixes driven by CI: fmt/clippy, lockfile harvest
+via the gen artefact, schema-v7 conditional indexes for partial
+fixtures, a trait self-call recursion in the driver adapter), and
+`cc85844` (regenerated OpenAPI/MCP/SDK artefacts + harvested
+`Cargo.lock`). Rust CI green at `90db4e0`: run
+[52049815694](https://github.com/20Youssef10/nyx/actions/runs/52049815694)
+(lint incl. dep-direction, test, MSRV 1.94, gen — all success).
+Item-group push count: Items 1–3 two pushes; Items 4–7 exceeded
+the six-push reporting threshold (see run log) — recorded here
+per the batch brief rather than silently.
+
+**Wiring map (live vs honest 503).** Live where a session factory
+is attached: REST `POST /v1/sessions`,
+`POST /v1/sessions/{id}/actions`, `POST /v1/sessions/{id}/close`;
+MCP `session_create`/`session_act`/`session_close` (evaluate and
+cdp/profile batches elicitation-gated via the existing MRTR gate);
+CLI `session create` and `session run <script.yaml>` (embedded
+one-shot hosts). `nyx serve` attaches the default Chromium factory
+when a browser is discoverable; stdio `nyx mcp` hosts sessions
+engine-direct for its process lifetime through the same service.
+Hosts built without a factory (test harnesses, browser-less
+installs) return honest `configuration_required` (503) on every
+session route — never hidden, never fake-success.
+`answer`/`search` stubs untouched (Batch 4). CLI `session watch`
+stays v1.1. `mcp_surface.rs` stub assertions updated in the same
+change (session tools now assert the factory-less 503 honestly;
+the full CRUD against a real browser is the pinned-Chromium
+contract suite).
+
+**QA micro-fix record (Batch 0 §C): test extended, prose kept.**
+`stdio_principal_revoked_and_owner_via_agent_are_audited`
+(`crates/nyx-cli/tests/mcp_stdio_audit.rs`) now covers the revoked
+and owner-via-agent branches with store-row assertions. The TTY
+branch (`--as-owner` off-TTY) is environment-dependent in CI and
+remains covered by code inspection against the `tty_required`
+detail in `mcp_principal`; the PHASE3.md Batch 0 claim stands as
+written (success/failure rows audited on every branch).
+
+#### Session-wiring Gate B evidence record (R3)
+
+Implemented **before** wiring (Items 2–3 landed in `b09893a`
+ahead of the Item 5 handlers in `9af30a0`). Named contract tests
+(`crates/nyx-session/tests/gate_b.rs`, hermetic fake driver;
+browser legs in `session_contract.rs`):
+
+| Gate condition | Test |
+|---|---|
+| `evaluate` without grant → denied + audited, driver never reached | `gate_b_evaluate_without_grant_denied_and_audited` |
+| Page-content-injected `evaluate` → denied + audited (content is `untrusted_web_content`, never authority) | `gate_b_page_injected_evaluate_denied_and_audited` |
+| Grant revoked mid-session → next consequential action denied + audited; session survives ordinary actions | `gate_b_revoked_grant_mid_session_denied_and_audited` |
+| Audit-append failure on `evaluate` → fail-closed (`AuditUnavailable`, denial counted, driver never reached) | `gate_b_audit_failure_on_evaluate_fails_closed` |
+| Cross-principal act/close → not-found (no existence leak) | `multi_principal_isolation_cross_principal_not_found` |
+| Session-created snapshot carries session+principal; recall-visible to creator only (R9) | `snapshot_attribution_session_created_carries_ids` |
+| TTL/caps recorded and enforced at create (budget clamps) | `ttl_and_caps_enforced` |
+
+Consequential classes: `evaluate` and cdp attach fail closed on
+audit-append failure (§2.2 tightening of R4's fail-visible posture,
+as the security delta anticipated). Credential-fill and
+profile-mount classes deny + count + audit (`configuration_required`
+until Batch 2). Per-action grant re-checks re-read the live
+principal row and the session grant rows, so mid-session
+expiry/revocation is effective on the very next action.
+Pinned-Chromium legs (`session_contract.rs`):
+`session_core_actions_contract` (all twelve actions over the proxy
+path on fixture pages, dump shape, fingerprint-checked ref click,
+stale-ref typed failure with fresh dump, ActionLog completeness
+incl. denied actions, R9 visibility, idempotent close).
+
+**Security re-review pointer:** chief to brief a delta review of
+Gate B before Batch 2 (record slot:
+`docs/phase3/reviews/security-batch1-gateb.md` — to be created by
+that review; this batch does not pre-write its verdict).
+
+**Residuals carried:** (a) CDP-attached traffic does not traverse
+the Nyx filtering proxy (endpoint operator's policy; Nyx grant +
+robots pre-checks still run on navigations it initiates — the
+documented FR-21 residual); (b) select/text/aria resolution uses a
+page-side JS assist below the trait after fingerprint-checked
+resolution (no synthetic-click shortcut; trusted input remains the
+dispatch); (c) recording→script emits fills/evaluates/credentials
+as recorded gaps by design (redacted log); (d) `NYX_IN_NS` guard is
+now a per-launch token (Item 7) — `launch_isolated_linux` remains
+test-only with no production callers; (e) session ActionLog append
+failures are logged (R4 visibility) but ordinary actions already
+audited proceed — only consequential classes fail closed, per §2.2.
 
 ### Batch 2 status
 
