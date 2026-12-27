@@ -447,42 +447,40 @@ fn quote_flow_keys(s: &str) -> String {
             continue;
         }
         if matches!(c, '{' | ',' | '[') {
-            out.push(c);
-            i += 1;
-            // skip whitespace, then quote a bare key if present
-            let ws_start = i;
-            while i < bytes.len() && (bytes[i] as char).is_whitespace() {
-                i += 1;
-            }
-            out.push_str(&s[ws_start..i]);
-            if i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'}' && bytes[i] != b']' {
-                let key_start = i;
-                while i < bytes.len() {
-                    let kc = bytes[i] as char;
+            // At a value/key boundary: decide whether the upcoming
+            // token is a mapping key (bare word + optional ws + ':').
+            if c == '{' || c == ',' {
+                let mut j = i + 1;
+                while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                    j += 1;
+                }
+                let key_start = j;
+                while j < bytes.len() {
+                    let kc = bytes[j] as char;
                     if kc.is_ascii_alphanumeric() || matches!(kc, '_' | '-' | '.') {
-                        i += 1;
+                        j += 1;
                     } else {
                         break;
                     }
                 }
-                if i > key_start {
-                    let key = &s[key_start..i];
-                    // only quote when followed (after ws) by ':'
-                    let mut j = i;
-                    while j < bytes.len() && (bytes[j] as char).is_whitespace() {
-                        j += 1;
+                if j > key_start {
+                    let mut k = j;
+                    while k < bytes.len() && (bytes[k] as char).is_whitespace() {
+                        k += 1;
                     }
-                    if j < bytes.len() && bytes[j] == b':' {
+                    if k < bytes.len() && bytes[k] == b':' {
+                        out.push(c);
+                        out.push_str(&s[i + 1..key_start]);
                         out.push('"');
-                        out.push_str(key);
+                        out.push_str(&s[key_start..j]);
                         out.push('"');
-                        out.push_str(&s[i..j]);
-                    } else {
-                        out.push_str(key);
+                        i = j;
+                        continue;
                     }
-                    continue;
                 }
             }
+            out.push(c);
+            i += 1;
             continue;
         }
         out.push(c);
