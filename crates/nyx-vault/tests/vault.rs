@@ -440,9 +440,11 @@ async fn kdf_header_floors_reject_downgrade_inflation_and_unknown_algo() {
         t_cost: 1,
         p_lanes: 1,
     };
-    let rotate = svc.rotate_passphrase(&owner(), "new-passphrase", weak, T0);
+    let rotate = svc
+        .rotate_passphrase(&owner(), "new-passphrase", weak, T0)
+        .await;
     assert!(
-        matches!(rotate.await, Err(VaultError::InvalidRequest(_))),
+        matches!(rotate, Err(VaultError::InvalidRequest(_))),
         "rotate below the floor must refuse"
     );
     assert_eq!(
