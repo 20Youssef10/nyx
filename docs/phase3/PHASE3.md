@@ -943,7 +943,61 @@ audited proceed — only consequential classes fail closed, per §2.2.
 
 ### Batch 2 status
 
-_Not started._
+_Entered 27 December 2026 (entry conditions below; Items 1–5 in
+flight against `9298f21` + the rustfmt fix `40dc3b8`)._
+
+**Entry conditions (security Gate B §9, landed before any
+credential/profile surface widens).** E1 — `budget.pages` enforced
+at act time (`bc68539`): page-consuming actions (`navigate`,
+`extract`, `screenshot`, `evaluate`; `SessionAction::is_page_consuming`
+in `nyx-iface`) are checked before dispatch against the stored count
+plus the running batch delta; over-budget → typed `budget_exceeded`
+(429) denial, audited, driver never reached; non-consuming actions
+unaffected; a page is consumed by a *successful* page-consuming
+action. Test: `ttl_and_caps_enforced` extended from recorded-fields
+to real enforcement (cap reached → denial, driver counters frozen,
+deny audit row, stored `pages_used == 1`, intra-batch overshoot
+denied) — satisfying the QA delta's rename-or-extend smallest fix by
+extending. E2 — denied-action audit asymmetry closed fail-closed
+(`9298f21`, chief preference): consequential-class denials
+(`evaluate`/credential/profile classes) write their deny rows with
+`fail_closed=true`; an append failure surfaces typed
+`AuditUnavailable` (counted in `denied_count`) while the action
+remains denied — enforcement never depends on the row. No
+deadlock/recursion risk was found (the audit sink is a store append
+only and `deny` never runs under the live-session lock); the
+semantics are recorded in the `deny` doc comment and proven by
+`gate_b_audit_failure_on_denied_evaluate_surfaces_audit_unavailable`
+(driver counter stays 0 through both the fail-closed refusal and
+the subsequent typed denial). Ordinary-class denials keep the R4
+visible-not-closed posture, unchanged.
+
+**Item 1 — crypto selection (verified 27 December 2026 against the
+crates.io API, before any vault code).** Adopted: in-tree
+`argon2 =0.6.0` (workspace pin, `Cargo.lock`; MIT OR Apache-2.0,
+rust-version 1.85, RustCrypto password-hashes) for the passphrase
+KDF (Argon2id, parameters recorded in the vault header, upgradeable
+by re-wrap) + **`chacha20poly1305 =0.11.0`** (Apache-2.0 OR MIT,
+rust-version 1.85 ≤ MSRV 1.94, RustCrypto AEADs, published
+2026-06-28; deps `aead ^0.6`, `chacha20 ^0.10`, `cipher ^0.5`,
+`poly1305 ^0.9`) for XChaCha20-Poly1305 record sealing +
+**`hkdf =0.13.0`** (MIT OR Apache-2.0, rust-version 1.85, RustCrypto
+KDFs, published 2026-03-30; dep `hmac ^0.13`, pairs with the
+in-tree `sha2 0.11`) for per-record/per-profile subkeys +
+**`zeroize =1.9.0`** (Apache-2.0 OR MIT, rust-version 1.85,
+published 2026-06-12) for key/secret material hygiene. Sources:
+`https://crates.io/api/v1/crates/chacha20poly1305/0.11.0`,
+`…/hkdf/0.13.0`, `…/zeroize/1.9.0`, `…/argon2/0.6.0` (all fetched
+27 December 2026). Rejected: **`age` 0.13.0** (verified clean —
+MIT OR Apache-2.0, rust-version 1.87, published 2026-12-01 — but
+rejected on fit: a whole-file format with a scrypt stanza, not
+header-recorded Argon2id parameters, and a heavier per-record
+story than the sealed-blob design); **libsodium sealed boxes**
+(architecture §3.1 option C: FFI + native-lib linking cost on every
+platform cell; not verified because not adopted). Rationale:
+smallest new-dep surface atop already-verified in-tree primitives,
+safe Rust under the workspace `unsafe_code = forbid` lint, params
+ratchet upward on re-seal and are never silently weakened.
 
 ### Batch 3 status
 
