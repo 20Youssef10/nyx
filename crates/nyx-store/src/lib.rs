@@ -4032,8 +4032,8 @@ impl SqliteStore {
         snapshot_id: &str,
     ) -> Result<Option<SnapshotRecord>, StoreError> {
         let row = sqlx::query(
-            "SELECT snapshot_id, content_type, size_bytes, blob_relpath, created_at \
-             FROM snapshots WHERE snapshot_id = ?1",
+            "SELECT snapshot_id, content_type, size_bytes, blob_relpath, created_at, \
+             session_id, principal_id FROM snapshots WHERE snapshot_id = ?1",
         )
         .bind(snapshot_id)
         .fetch_optional(&self.pool)
@@ -4063,8 +4063,8 @@ impl SqliteStore {
             return self.list_recent_snapshots(limit).await;
         };
         let rows = sqlx::query(
-            "SELECT s.snapshot_id, s.content_type, s.size_bytes, s.blob_relpath, s.created_at \
-             FROM snapshots s \
+            "SELECT s.snapshot_id, s.content_type, s.size_bytes, s.blob_relpath, s.created_at, \
+             s.session_id, s.principal_id FROM snapshots s \
              WHERE EXISTS (SELECT 1 FROM pages p JOIN jobs j ON j.id = p.job_id \
                            WHERE p.snapshot_id = s.snapshot_id AND j.submitted_by = ?1) \
                 OR EXISTS (SELECT 1 FROM dataset_items i JOIN jobs j ON j.id = i.job_id \
@@ -4129,8 +4129,8 @@ impl SqliteStore {
         limit: usize,
     ) -> Result<Vec<SnapshotRecord>, StoreError> {
         let rows = sqlx::query(
-            "SELECT snapshot_id, content_type, size_bytes, blob_relpath, created_at \
-             FROM snapshots ORDER BY created_at DESC, snapshot_id DESC LIMIT ?1",
+            "SELECT snapshot_id, content_type, size_bytes, blob_relpath, created_at, \
+             session_id, principal_id FROM snapshots ORDER BY created_at DESC, snapshot_id DESC LIMIT ?1",
         )
         .bind(limit as i64)
         .fetch_all(&self.pool)
