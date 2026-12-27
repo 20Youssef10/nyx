@@ -1565,6 +1565,7 @@ where
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn append_log_best_effort(
         &self,
         session_id: &str,
