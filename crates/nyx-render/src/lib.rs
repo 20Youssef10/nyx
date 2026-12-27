@@ -2986,7 +2986,8 @@ impl BrowserRuntime for ChromiumCdpRuntime {
     ) -> impl std::future::Future<Output = Result<Vec<u8>, RenderError>> + Send {
         let format = format.to_string();
         async move {
-            use chromiumoxide::page::{CaptureScreenshotFormat, ScreenshotParams};
+            use chromiumoxide::cdp::browser_protocol::page::CaptureScreenshotFormat;
+            use chromiumoxide::page::ScreenshotParams;
             let page = self
                 .page
                 .as_ref()
@@ -3000,9 +3001,10 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                     )))
                 }
             };
-            let params = ScreenshotParams::default()
+            let params = ScreenshotParams::builder()
                 .format(fmt)
-                .full_page(full);
+                .full_page(full)
+                .build();
             page.screenshot(params)
                 .await
                 .map_err(|e| RenderError::NavigationFailed(format!("screenshot: {e}")))
@@ -3179,7 +3181,7 @@ impl ChromiumCdpRuntime {
     /// (document order, first match) then by CSS identity for the
     /// actual handle.
     async fn resolve_target_inner(
-        &self,
+        &mut self,
         t: &nyx_iface::Target,
     ) -> Result<chromiumoxide::Element, RenderError> {
         let page = self

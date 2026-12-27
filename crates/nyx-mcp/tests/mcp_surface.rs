@@ -388,9 +388,12 @@ async fn config_required_tools_advertise_honestly() {
     )
     .await;
     let client = pair(services, agent, ElicitBehaviour::Approve).await;
+    // Phase 3 Batch 1: session_* tools are real handlers behind Gate B;
+    // on hosts built without a session factory (this harness) they
+    // stay honest configuration_required 503s, same as answer/search.
     for (tool, args) in [
         ("session_create", json!({})),
-        ("session_close", json!({})),
+        ("session_close", json!({"session_id": "ses_none"})),
         (
             "answer",
             json!({"question": "what?", "url": "https://example.com/"}),

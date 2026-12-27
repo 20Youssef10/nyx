@@ -3013,7 +3013,78 @@ pub async fn serve_with_db(addr: &str, db_path: &StdPath) -> std::io::Result<()>
     let state = state_for(db_path, implicit_owner)
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-    serve_state(addr, state).await
+    serve_state(addr, attach_default_sessions(state)).await
+}
+
+/// Attach the production session service to `state` when a Chromium
+/// binary is discoverable (serve is the primary session pool owner,
+/// architecture §1.6); otherwise leave sessions unconfigured so the
+/// routes stay honest 503s. Discovery mirrors the CLI render path
+/// (`$NYX_CHROMIUM_PATH` → PATH → managed runtimes).
+pub fn attach_default_sessions(mut state: AppState) -> AppState {
+    let executable = std::env::var_os("NYX_CHROMIUM_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            for name in ["chromium", "google-chrome", "chromium-browser", "chrome"] {
+                if let Ok(path) = std::env::var("PATH") {
+                    for dir in path.split(':') {
+                        let candidate = Path::new(dir).join(name);
+                        if candidate.exists() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+            None
+        });
+    let Some(executable) = executable else {
+        return state;
+    };
+    let mut factory = nyx_session::ChromiumDriverFactory::new(
+        Some(executable),
+        std::env::var("NYX_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1"),
+    );
+    if let Ok(hosts) = std::env::var("NYX_SESSION_ALLOW_LOOPBACK") {
+        for host in hosts.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+            for scheme in ["http", "https"] {
+                factory.private_grants.push(nyx_render::RenderGrant {
+                    scheme: scheme.to_string(),
+                    host: host.to_string(),
+                    port: None,
+                    reason: format!(
+                        "serve session loopback grant principal {}",
+                        "serve-host"
+                    ),
+                });
+            }
+        }
+    }
+    let config = nyx_session::SessionConfig {
+        cdp_allowlist: std::env::var("NYX_SESSION_CDP_ALLOWLIST")
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        ..nyx_session::SessionConfig::default()
+    };
+    let audit_sink = std::sync::Arc::new(nyx_session::PrincipalAuditSink::new(Arc::clone(
+        &state.auth,
+    )));
+    let service: Arc<nyx_session::SessionService<AnyStore>> = Arc::new(
+        nyx_session::SessionService::new(
+            Arc::clone(&state.store),
+            Arc::clone(&state.auth),
+            audit_sink,
+            Arc::new(factory),
+            config,
+        ),
+    );
+    state.sessions = Some(service);
+    state
 }
 
 /// Bind `addr` and serve over an explicitly configured backend pair
@@ -3023,7 +3094,7 @@ pub async fn serve_with_backend(addr: &str, config: &BackendConfig) -> std::io::
     let state = state_for_backend(config, implicit_owner, FetchOptions::default())
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-    serve_state(addr, state).await
+    serve_state(addr, attach_default_sessions(state)).await
 }
 
 async fn serve_state(addr: &str, state: AppState) -> std::io::Result<()> {

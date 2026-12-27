@@ -16,6 +16,7 @@ url.workspace = true
 nyx-fetch = { path = "../nyx-fetch" }
 nyx-iface = { path = "../nyx-iface" }
 serde_json.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

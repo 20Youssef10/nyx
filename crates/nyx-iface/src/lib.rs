@@ -559,6 +559,27 @@ pub struct Page<T> {
 // sessions (sync lifecycle; full action language in browser-sessions-spec)
 // ---------------------------------------------------------------------------
 
+/// Typed navigate request for the session runtime (architecture §1.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct NavigateRequest {
+    /// Target URL.
+    pub url: String,
+    /// Per-navigation timeout override in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u32>,
+}
+
+/// Outcome of a typed navigation (final URL after redirects + epoch).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct NavigateOutcome {
+    /// Committed URL after redirects.
+    pub final_url: String,
+    /// Navigation epoch after this navigation (ref invalidation key).
+    pub navigation_epoch: u64,
+}
+
 /// Per-session budget caps (data-model §2.1). `None` fields are clamped
 /// by the owning principal's ceilings at create-time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
