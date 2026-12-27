@@ -525,10 +525,7 @@ async fn build_state(
 impl AppState {
     /// Attach the browser-session service (serve pool owner / stdio
     /// engine-direct hosts). Returns the mutated state for chaining.
-    pub fn with_sessions(
-        mut self,
-        sessions: Arc<dyn nyx_session::ErasedSessionService>,
-    ) -> Self {
+    pub fn with_sessions(mut self, sessions: Arc<dyn nyx_session::ErasedSessionService>) -> Self {
         self.sessions = Some(sessions);
         self
     }
@@ -555,9 +552,10 @@ fn err(op: &str, e: JobError) -> ApiErrorResponse {
 fn session_err(op: &str, e: nyx_session::SessionError) -> ApiErrorResponse {
     match &e {
         nyx_session::SessionError::ConfigurationRequired(_)
-        | nyx_session::SessionError::NotYetAvailable(_) => {
-            err(op, JobError::ConfigurationRequired(e.detail().message.clone()))
-        }
+        | nyx_session::SessionError::NotYetAvailable(_) => err(
+            op,
+            JobError::ConfigurationRequired(e.detail().message.clone()),
+        ),
         nyx_session::SessionError::ScopeMissing(scope) => err(
             op,
             JobError::Auth(nyx_auth::AuthError::ScopeMissing {
@@ -3070,15 +3068,14 @@ pub fn attach_default_sessions(mut state: AppState) -> AppState {
     let audit_sink = std::sync::Arc::new(nyx_session::PrincipalAuditSink::new(Arc::clone(
         &state.auth,
     )));
-    let service: Arc<nyx_session::SessionService<AnyStore>> = Arc::new(
-        nyx_session::SessionService::new(
+    let service: Arc<nyx_session::SessionService<AnyStore>> =
+        Arc::new(nyx_session::SessionService::new(
             Arc::clone(&state.store),
             Arc::clone(&state.auth),
             audit_sink,
             Arc::new(factory),
             config,
-        ),
-    );
+        ));
     state.sessions = Some(service);
     state
 }

@@ -436,40 +436,36 @@ fn session_err(op: &str, e: nyx_session::SessionError) -> CallToolResult {
         | nyx_session::SessionError::NotYetAvailable(m) => {
             JobError::ConfigurationRequired(m.clone())
         }
-        nyx_session::SessionError::ScopeMissing(scope) => JobError::Auth(
-            nyx_auth::AuthError::ScopeMissing {
+        nyx_session::SessionError::ScopeMissing(scope) => {
+            JobError::Auth(nyx_auth::AuthError::ScopeMissing {
                 scope: scope.clone(),
-            },
-        ),
+            })
+        }
         nyx_session::SessionError::AuditUnavailable(_) => {
             JobError::Store(nyx_store::StoreError::Busy)
         }
         nyx_session::SessionError::Auth(a) => JobError::Auth(match a {
-            nyx_auth::AuthError::ScopeMissing { scope } => {
-                nyx_auth::AuthError::ScopeMissing {
-                    scope: scope.clone(),
-                }
-            }
+            nyx_auth::AuthError::ScopeMissing { scope } => nyx_auth::AuthError::ScopeMissing {
+                scope: scope.clone(),
+            },
             nyx_auth::AuthError::Revoked => nyx_auth::AuthError::Revoked,
             _ => nyx_auth::AuthError::InvalidCredentials,
         }),
         nyx_session::SessionError::Store(_) => JobError::Store(nyx_store::StoreError::Busy),
         nyx_session::SessionError::InvalidRequest(m) => JobError::InvalidRequest(m.clone()),
-        nyx_session::SessionError::CapExceeded(_) => JobError::Auth(
-            nyx_auth::AuthError::BudgetExceeded {
+        nyx_session::SessionError::CapExceeded(_) => {
+            JobError::Auth(nyx_auth::AuthError::BudgetExceeded {
                 budget: "sessions",
                 limit: 0,
                 used: 0,
-            },
-        ),
+            })
+        }
         nyx_session::SessionError::NotFound
         | nyx_session::SessionError::Closed
         | nyx_session::SessionError::Expired(_) => {
             JobError::InvalidRequest(e.detail().message.clone())
         }
-        nyx_session::SessionError::Render(_) => {
-            JobError::Internal(e.detail().message.clone())
-        }
+        nyx_session::SessionError::Render(_) => JobError::Internal(e.detail().message.clone()),
     };
     err_result(op, je)
 }
@@ -650,18 +646,23 @@ fn consequential_scope(tool: &str, params: &CallToolRequestParams) -> Option<&'s
                 .as_ref()
                 .and_then(|a| a.get("actions"))
                 .and_then(|a| a.as_array());
-            let has_evaluate = actions.map(|arr| {
-                arr.iter().any(|a| a.get("type").and_then(|t| t.as_str()) == Some("evaluate"))
-            }).unwrap_or(false);
-            let has_credential = actions.map(|arr| {
-                arr.iter().any(|a| {
-                    a.get("type").and_then(|t| t.as_str()) == Some("fill_credential")
-                        || a.get("value")
-                            .and_then(|v| v.get("kind"))
-                            .and_then(|k| k.as_str())
-                            == Some("credential")
+            let has_evaluate = actions
+                .map(|arr| {
+                    arr.iter()
+                        .any(|a| a.get("type").and_then(|t| t.as_str()) == Some("evaluate"))
                 })
-            }).unwrap_or(false);
+                .unwrap_or(false);
+            let has_credential = actions
+                .map(|arr| {
+                    arr.iter().any(|a| {
+                        a.get("type").and_then(|t| t.as_str()) == Some("fill_credential")
+                            || a.get("value")
+                                .and_then(|v| v.get("kind"))
+                                .and_then(|k| k.as_str())
+                                == Some("credential")
+                    })
+                })
+                .unwrap_or(false);
             if has_evaluate {
                 Some(scopes::SESSION_EVALUATE)
             } else if has_credential {
@@ -1698,7 +1699,10 @@ impl NyxMcp {
         let close_req = nyx_iface::CloseSessionRequest {
             save_profile: req.save_profile,
         };
-        match sessions.close(&principal, &req.session_id, &close_req).await {
+        match sessions
+            .close(&principal, &req.session_id, &close_req)
+            .await
+        {
             Ok(summary) => Ok(ok_json(&summary)),
             Err(e) => Ok(session_err("session.close", e)),
         }

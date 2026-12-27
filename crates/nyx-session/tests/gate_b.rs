@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use nyx_auth::{AuthError, PrincipalService};
 use nyx_iface::{
     Budget, CreatePrincipalRequest, CreateSessionRequest, Principal, PrincipalKind,
-    SessionAction, SessionActRequest, Target,
+    SessionActRequest, SessionAction, Target,
 };
 use nyx_session::{
     AuditSink, SessionConfig, SessionDriver, SessionDriverFactory, SessionError, SessionService,
@@ -47,9 +47,7 @@ impl SessionDriver for FakeDriver {
     async fn page_content(&mut self) -> Result<String, nyx_render::RenderError> {
         Ok(self.content.clone())
     }
-    async fn dom_dump(
-        &mut self,
-    ) -> Result<nyx_iface::ElementDump, nyx_render::RenderError> {
+    async fn dom_dump(&mut self) -> Result<nyx_iface::ElementDump, nyx_render::RenderError> {
         Ok(nyx_iface::ElementDump {
             dump_version: 1,
             navigation_epoch: 1,
@@ -65,11 +63,7 @@ impl SessionDriver for FakeDriver {
     ) -> Result<(), nyx_render::RenderError> {
         Ok(())
     }
-    async fn fill(
-        &mut self,
-        _t: &Target,
-        _v: &str,
-    ) -> Result<(), nyx_render::RenderError> {
+    async fn fill(&mut self, _t: &Target, _v: &str) -> Result<(), nyx_render::RenderError> {
         Ok(())
     }
     async fn select(
@@ -82,17 +76,10 @@ impl SessionDriver for FakeDriver {
     async fn hover(&mut self, _t: &Target) -> Result<(), nyx_render::RenderError> {
         Ok(())
     }
-    async fn scroll(
-        &mut self,
-        _s: &nyx_iface::ScrollSpec,
-    ) -> Result<(), nyx_render::RenderError> {
+    async fn scroll(&mut self, _s: &nyx_iface::ScrollSpec) -> Result<(), nyx_render::RenderError> {
         Ok(())
     }
-    async fn press_key(
-        &mut self,
-        _k: &str,
-        _m: &[String],
-    ) -> Result<(), nyx_render::RenderError> {
+    async fn press_key(&mut self, _k: &str, _m: &[String]) -> Result<(), nyx_render::RenderError> {
         Ok(())
     }
     async fn wait_for(
@@ -183,19 +170,57 @@ impl SessionDriver for SharedDriver {
             dump_truncated: false,
         })
     }
-    async fn click(&mut self, _t: &Target, _m: nyx_iface::ClickMode) -> Result<(), nyx_render::RenderError> { Ok(()) }
-    async fn fill(&mut self, _t: &Target, _v: &str) -> Result<(), nyx_render::RenderError> { Ok(()) }
-    async fn select(&mut self, _t: &Target, _c: &nyx_iface::SelectChoice) -> Result<(), nyx_render::RenderError> { Ok(()) }
-    async fn hover(&mut self, _t: &Target) -> Result<(), nyx_render::RenderError> { Ok(()) }
-    async fn scroll(&mut self, _s: &nyx_iface::ScrollSpec) -> Result<(), nyx_render::RenderError> { Ok(()) }
-    async fn press_key(&mut self, _k: &str, _m: &[String]) -> Result<(), nyx_render::RenderError> { Ok(()) }
-    async fn wait_for(&mut self, _s: &nyx_iface::WaitSpec, _t: std::time::Duration) -> Result<(), nyx_render::RenderError> { Ok(()) }
-    async fn screenshot(&mut self, _f: bool, _fmt: &str) -> Result<Vec<u8>, nyx_render::RenderError> { Ok(vec![0x89, 0x50, 0x4e, 0x47]) }
-    async fn evaluate(&mut self, _s: &str, _t: std::time::Duration) -> Result<serde_json::Value, nyx_render::RenderError> {
+    async fn click(
+        &mut self,
+        _t: &Target,
+        _m: nyx_iface::ClickMode,
+    ) -> Result<(), nyx_render::RenderError> {
+        Ok(())
+    }
+    async fn fill(&mut self, _t: &Target, _v: &str) -> Result<(), nyx_render::RenderError> {
+        Ok(())
+    }
+    async fn select(
+        &mut self,
+        _t: &Target,
+        _c: &nyx_iface::SelectChoice,
+    ) -> Result<(), nyx_render::RenderError> {
+        Ok(())
+    }
+    async fn hover(&mut self, _t: &Target) -> Result<(), nyx_render::RenderError> {
+        Ok(())
+    }
+    async fn scroll(&mut self, _s: &nyx_iface::ScrollSpec) -> Result<(), nyx_render::RenderError> {
+        Ok(())
+    }
+    async fn press_key(&mut self, _k: &str, _m: &[String]) -> Result<(), nyx_render::RenderError> {
+        Ok(())
+    }
+    async fn wait_for(
+        &mut self,
+        _s: &nyx_iface::WaitSpec,
+        _t: std::time::Duration,
+    ) -> Result<(), nyx_render::RenderError> {
+        Ok(())
+    }
+    async fn screenshot(
+        &mut self,
+        _f: bool,
+        _fmt: &str,
+    ) -> Result<Vec<u8>, nyx_render::RenderError> {
+        Ok(vec![0x89, 0x50, 0x4e, 0x47])
+    }
+    async fn evaluate(
+        &mut self,
+        _s: &str,
+        _t: std::time::Duration,
+    ) -> Result<serde_json::Value, nyx_render::RenderError> {
         self.0.evaluated.fetch_add(1, Ordering::SeqCst);
         Ok(serde_json::json!("evaluated"))
     }
-    async fn close_driver(&mut self) -> Result<(), nyx_render::RenderError> { Ok(()) }
+    async fn close_driver(&mut self) -> Result<(), nyx_render::RenderError> {
+        Ok(())
+    }
 }
 
 /// Audit sink that can be armed to fail (Gate B test 4).
@@ -242,10 +267,7 @@ async fn harness(content: &str) -> Harness {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "nyx-gateb-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("nyx-gateb-{}-{nanos}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let store = Arc::new(AnyStore::Sqlite(
@@ -279,11 +301,7 @@ async fn harness(content: &str) -> Harness {
     }
 }
 
-async fn make_agent(
-    auth: &PrincipalService<AnyStore>,
-    name: &str,
-    scopes: &[&str],
-) -> Principal {
+async fn make_agent(auth: &PrincipalService<AnyStore>, name: &str, scopes: &[&str]) -> Principal {
     let owner = auth.bootstrap_owner(T0).await.unwrap();
     let created = auth
         .create_principal(
@@ -347,7 +365,9 @@ async fn gate_b_evaluate_without_grant_denied_and_audited() {
         .unwrap();
     assert_eq!(results[0].status, "authz_scope_missing", "{results:?}");
     assert_eq!(
-        h.factory_drivers.lock().unwrap()[0].evaluated.load(Ordering::SeqCst),
+        h.factory_drivers.lock().unwrap()[0]
+            .evaluated
+            .load(Ordering::SeqCst),
         0,
         "evaluate must never reach the driver without the grant"
     );
@@ -383,7 +403,14 @@ async fn gate_b_page_injected_evaluate_denied_and_audited() {
         .service
         .act(
             &agent,
-            &act_req(&info.id, vec![SessionAction::Extract { schema: None, strategy: "auto".into(), into_dataset: None }]),
+            &act_req(
+                &info.id,
+                vec![SessionAction::Extract {
+                    schema: None,
+                    strategy: "auto".into(),
+                    into_dataset: None,
+                }],
+            ),
         )
         .await
         .unwrap();
@@ -405,7 +432,9 @@ async fn gate_b_page_injected_evaluate_denied_and_audited() {
         .unwrap();
     assert_eq!(results[0].status, "authz_scope_missing", "{results:?}");
     assert_eq!(
-        h.factory_drivers.lock().unwrap()[0].evaluated.load(Ordering::SeqCst),
+        h.factory_drivers.lock().unwrap()[0]
+            .evaluated
+            .load(Ordering::SeqCst),
         0
     );
     let actions = audit_actions(&h.store).await;
@@ -438,7 +467,9 @@ async fn gate_b_revoked_grant_mid_session_denied_and_audited() {
         .unwrap();
     assert_eq!(ok[0].status, "ok", "{ok:?}");
     assert_eq!(
-        h.factory_drivers.lock().unwrap()[0].evaluated.load(Ordering::SeqCst),
+        h.factory_drivers.lock().unwrap()[0]
+            .evaluated
+            .load(Ordering::SeqCst),
         1
     );
     // revoke the session grant mid-session → next evaluate denied
@@ -461,7 +492,9 @@ async fn gate_b_revoked_grant_mid_session_denied_and_audited() {
         .unwrap();
     assert_eq!(denied[0].status, "authz_scope_missing", "{denied:?}");
     assert_eq!(
-        h.factory_drivers.lock().unwrap()[0].evaluated.load(Ordering::SeqCst),
+        h.factory_drivers.lock().unwrap()[0]
+            .evaluated
+            .load(Ordering::SeqCst),
         1,
         "revoked grant must stop execution immediately"
     );
@@ -479,7 +512,9 @@ async fn gate_b_revoked_grant_mid_session_denied_and_audited() {
             &agent,
             &act_req(
                 &info.id,
-                vec![SessionAction::List { interactive_only: true }],
+                vec![SessionAction::List {
+                    interactive_only: true,
+                }],
             ),
         )
         .await
@@ -516,7 +551,9 @@ async fn gate_b_audit_failure_on_evaluate_fails_closed() {
         other => panic!("expected fail-closed AuditUnavailable, got {other:?}"),
     }
     assert_eq!(
-        h.factory_drivers.lock().unwrap()[0].evaluated.load(Ordering::SeqCst),
+        h.factory_drivers.lock().unwrap()[0]
+            .evaluated
+            .load(Ordering::SeqCst),
         0,
         "fail-closed: evaluate must not execute when its audit row fails"
     );
@@ -539,7 +576,12 @@ async fn multi_principal_isolation_cross_principal_not_found() {
         .service
         .act(
             &b,
-            &act_req(&info.id, vec![SessionAction::List { interactive_only: true }]),
+            &act_req(
+                &info.id,
+                vec![SessionAction::List {
+                    interactive_only: true,
+                }],
+            ),
         )
         .await;
     assert!(
@@ -557,7 +599,12 @@ async fn multi_principal_isolation_cross_principal_not_found() {
         .service
         .act(
             &a,
-            &act_req(&info.id, vec![SessionAction::List { interactive_only: true }]),
+            &act_req(
+                &info.id,
+                vec![SessionAction::List {
+                    interactive_only: true,
+                }],
+            ),
         )
         .await
         .unwrap();
@@ -580,7 +627,11 @@ async fn snapshot_attribution_session_created_carries_ids() {
             &agent,
             &act_req(
                 &info.id,
-                vec![SessionAction::Extract { schema: None, strategy: "auto".into(), into_dataset: None }],
+                vec![SessionAction::Extract {
+                    schema: None,
+                    strategy: "auto".into(),
+                    into_dataset: None,
+                }],
             ),
         )
         .await

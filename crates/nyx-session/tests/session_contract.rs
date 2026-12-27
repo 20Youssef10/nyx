@@ -16,12 +16,10 @@ use std::sync::Arc;
 
 use nyx_auth::PrincipalService;
 use nyx_iface::{
-    Budget, CreatePrincipalRequest, CreateSessionRequest, PrincipalKind, SessionAction,
-    SessionActRequest, Target,
+    Budget, CreatePrincipalRequest, CreateSessionRequest, PrincipalKind, SessionActRequest,
+    SessionAction, Target,
 };
-use nyx_session::{
-    ChromiumDriverFactory, PrincipalAuditSink, SessionConfig, SessionService,
-};
+use nyx_session::{ChromiumDriverFactory, PrincipalAuditSink, SessionConfig, SessionService};
 use nyx_store::{AnyStore, SqliteStore, StateStore};
 
 const T0: i64 = 1_788_000_000;
@@ -76,13 +74,20 @@ fn temp_db(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("nyx-session-contract-{tag}-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "nyx-session-contract-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("test.db")
 }
 
-async fn make_agent(auth: &PrincipalService<AnyStore>, name: &str, scopes: &[&str]) -> nyx_iface::Principal {
+async fn make_agent(
+    auth: &PrincipalService<AnyStore>,
+    name: &str,
+    scopes: &[&str],
+) -> nyx_iface::Principal {
     let owner = auth.bootstrap_owner(T0).await.unwrap();
     let created = auth
         .create_principal(
@@ -130,11 +135,14 @@ fn require_browser_or_skip(test: &str) -> bool {
 async fn service_with_browser(
     tag: &str,
     extra_grants: &[String],
-) -> (Arc<SessionService<AnyStore>>, Arc<PrincipalService<AnyStore>>, Arc<AnyStore>, PathBuf) {
+) -> (
+    Arc<SessionService<AnyStore>>,
+    Arc<PrincipalService<AnyStore>>,
+    Arc<AnyStore>,
+    PathBuf,
+) {
     let db = temp_db(tag);
-    let store = Arc::new(AnyStore::Sqlite(
-        SqliteStore::connect(&db).await.unwrap(),
-    ));
+    let store = Arc::new(AnyStore::Sqlite(SqliteStore::connect(&db).await.unwrap()));
     store.init_schema().await.unwrap();
     let auth = Arc::new(PrincipalService::new(Arc::clone(&store)));
     let audit = Arc::new(PrincipalAuditSink::new(Arc::clone(&auth)));
@@ -184,7 +192,12 @@ async fn session_core_actions_contract() {
     let base = serve_site();
     let host = base.strip_prefix("http://").unwrap().to_string();
     let (service, auth, _store, db) = service_with_browser("core", &[host]).await;
-    let agent = make_agent(&auth, "core-agent", &["session", "net:private", "session:evaluate"]).await;
+    let agent = make_agent(
+        &auth,
+        "core-agent",
+        &["session", "net:private", "session:evaluate"],
+    )
+    .await;
 
     let info = service
         .create_session(&agent, &CreateSessionRequest::default())
@@ -193,15 +206,35 @@ async fn session_core_actions_contract() {
 
     // navigate (core)
     let r = service
-        .act(&agent, &act(&info.id, vec![SessionAction::Navigate { url: format!("{base}/"), timeout_ms: None }]))
+        .act(
+            &agent,
+            &act(
+                &info.id,
+                vec![SessionAction::Navigate {
+                    url: format!("{base}/"),
+                    timeout_ms: None,
+                }],
+            ),
+        )
         .await
         .unwrap();
     assert_eq!(r[0].status, "ok", "{r:?}");
-    assert!(r[0].final_url.as_deref().unwrap_or_default().contains("/"), "{r:?}");
+    assert!(
+        r[0].final_url.as_deref().unwrap_or_default().contains("/"),
+        "{r:?}"
+    );
 
     // list → dump shape (FR-23)
     let r = service
-        .act(&agent, &act(&info.id, vec![SessionAction::List { interactive_only: true }]))
+        .act(
+            &agent,
+            &act(
+                &info.id,
+                vec![SessionAction::List {
+                    interactive_only: true,
+                }],
+            ),
+        )
         .await
         .unwrap();
     let dump = r[0].dump.clone().expect("dump");
@@ -213,7 +246,10 @@ async fn session_core_actions_contract() {
         .find(|e| e.ref_id == "n1" || e.text.as_deref() == Some("count"))
         .map(|e| e.ref_id.clone());
     let refs: Vec<String> = dump.elements.iter().map(|e| e.ref_id.clone()).collect();
-    assert!(!refs.is_empty(), "dump must list interactive elements: {dump:?}");
+    assert!(
+        !refs.is_empty(),
+        "dump must list interactive elements: {dump:?}"
+    );
 
     // click the counter button by CSS (core), then assert text changed
     let r = service
@@ -223,7 +259,9 @@ async fn session_core_actions_contract() {
                 &info.id,
                 vec![
                     SessionAction::Click {
-                        target: Some(Target::Css { selector: "#counter-btn".into() }),
+                        target: Some(Target::Css {
+                            selector: "#counter-btn".into(),
+                        }),
                         selector: None,
                         mode: nyx_iface::ClickMode::Dom,
                     },
@@ -246,9 +284,13 @@ async fn session_core_actions_contract() {
                 &act(
                     &info.id,
                     vec![
-                        SessionAction::List { interactive_only: true },
+                        SessionAction::List {
+                            interactive_only: true,
+                        },
                         SessionAction::Click {
-                            target: Some(Target::Ref { ref_id: ref_id.clone() }),
+                            target: Some(Target::Ref {
+                                ref_id: ref_id.clone(),
+                            }),
                             selector: None,
                             mode: nyx_iface::ClickMode::Dom,
                         },
@@ -268,24 +310,38 @@ async fn session_core_actions_contract() {
                 &info.id,
                 vec![
                     SessionAction::Fill {
-                        target: Some(Target::Css { selector: "#name".into() }),
+                        target: Some(Target::Css {
+                            selector: "#name".into(),
+                        }),
                         selector: None,
                         value: Some(nyx_iface::FillValue::Text { text: "Ada".into() }),
                         text: None,
                     },
                     SessionAction::Select {
-                        target: Target::Css { selector: "#choice".into() },
+                        target: Target::Css {
+                            selector: "#choice".into(),
+                        },
                         choice: nyx_iface::SelectChoice::Value { value: "b".into() },
                     },
                     SessionAction::Hover {
-                        target: Target::Css { selector: "#counter-btn".into() },
+                        target: Target::Css {
+                            selector: "#counter-btn".into(),
+                        },
                     },
-                    SessionAction::Scroll { to: nyx_iface::ScrollSpec::Bottom, _unused: None },
-                    SessionAction::PressKey { key: "Tab".into(), modifiers: vec![] },
+                    SessionAction::Scroll {
+                        to: nyx_iface::ScrollSpec::Bottom,
+                        _unused: None,
+                    },
+                    SessionAction::PressKey {
+                        key: "Tab".into(),
+                        modifiers: vec![],
+                    },
                     SessionAction::WaitFor {
                         selector: None,
                         spec: Some(nyx_iface::WaitSpec::Selector {
-                            target: Target::Css { selector: "#name".into() },
+                            target: Target::Css {
+                                selector: "#name".into(),
+                            },
                         }),
                         timeout_ms: Some(3000),
                     },
@@ -304,14 +360,23 @@ async fn session_core_actions_contract() {
             &agent,
             &act(
                 &info.id,
-                vec![SessionAction::Extract { schema: None, strategy: "auto".into(), into_dataset: None }],
+                vec![SessionAction::Extract {
+                    schema: None,
+                    strategy: "auto".into(),
+                    into_dataset: None,
+                }],
             ),
         )
         .await
         .unwrap();
     assert_eq!(r[0].status, "ok", "{r:?}");
     let snapshot_id = r[0].snapshot_id.clone().expect("snapshot");
-    assert!(r[0].value.as_ref().unwrap().to_string().contains("Session Fixture"));
+    assert!(r[0]
+        .value
+        .as_ref()
+        .unwrap()
+        .to_string()
+        .contains("Session Fixture"));
 
     // screenshot (core)
     let r = service
@@ -319,7 +384,11 @@ async fn session_core_actions_contract() {
             &agent,
             &act(
                 &info.id,
-                vec![SessionAction::Screenshot { full: false, format: "png".into(), target: None }],
+                vec![SessionAction::Screenshot {
+                    full: false,
+                    format: "png".into(),
+                    target: None,
+                }],
             ),
         )
         .await
@@ -333,7 +402,9 @@ async fn session_core_actions_contract() {
             &agent,
             &act(
                 &info.id,
-                vec![SessionAction::Evaluate { script: "document.title".into() }],
+                vec![SessionAction::Evaluate {
+                    script: "document.title".into(),
+                }],
             ),
         )
         .await
@@ -344,7 +415,15 @@ async fn session_core_actions_contract() {
     // stale ref after navigation: refs from the pre-navigation dump
     // must fail typed (element_not_found), never silently retarget.
     let old_dump = service
-        .act(&agent, &act(&info.id, vec![SessionAction::List { interactive_only: true }]))
+        .act(
+            &agent,
+            &act(
+                &info.id,
+                vec![SessionAction::List {
+                    interactive_only: true,
+                }],
+            ),
+        )
         .await
         .unwrap();
     let stale_ref = old_dump[0]
@@ -355,7 +434,13 @@ async fn session_core_actions_contract() {
     let _ = service
         .act(
             &agent,
-            &act(&info.id, vec![SessionAction::Navigate { url: format!("{base}/next"), timeout_ms: None }]),
+            &act(
+                &info.id,
+                vec![SessionAction::Navigate {
+                    url: format!("{base}/next"),
+                    timeout_ms: None,
+                }],
+            ),
         )
         .await
         .unwrap();
@@ -374,23 +459,48 @@ async fn session_core_actions_contract() {
             )
             .await
             .unwrap();
-        assert_eq!(r[0].status, "element_not_found", "stale ref must fail typed: {r:?}");
-        assert!(r[0].dump.is_some(), "stale-ref failure carries a fresh dump");
+        assert_eq!(
+            r[0].status, "element_not_found",
+            "stale ref must fail typed: {r:?}"
+        );
+        assert!(
+            r[0].dump.is_some(),
+            "stale-ref failure carries a fresh dump"
+        );
     }
 
     // ActionLog completeness: every executed action logged (incl. the
     // denied/stale ones above).
     let log = service.action_log(&agent, &info.id).await.unwrap();
     let kinds: Vec<&str> = log.iter().map(|l| l.action.as_str()).collect();
-    for expected in ["navigate", "list", "click", "fill", "select", "hover", "scroll", "press_key", "wait_for", "extract", "screenshot", "evaluate"] {
-        assert!(kinds.contains(&expected), "ActionLog missing {expected}: {kinds:?}");
+    for expected in [
+        "navigate",
+        "list",
+        "click",
+        "fill",
+        "select",
+        "hover",
+        "scroll",
+        "press_key",
+        "wait_for",
+        "extract",
+        "screenshot",
+        "evaluate",
+    ] {
+        assert!(
+            kinds.contains(&expected),
+            "ActionLog missing {expected}: {kinds:?}"
+        );
     }
     // seqs are 1..=n consecutive
     for (i, row) in log.iter().enumerate() {
         assert_eq!(row.seq, i as i64 + 1);
     }
     // R9 attribution on the extract snapshot
-    assert!(_store.snapshot_visible_to(Some(&agent.id), &snapshot_id).await.unwrap());
+    assert!(_store
+        .snapshot_visible_to(Some(&agent.id), &snapshot_id)
+        .await
+        .unwrap());
 
     // close (idempotent)
     let summary = service

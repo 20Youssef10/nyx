@@ -1302,12 +1302,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok((info, results)) => {
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(
-                                &serde_json::json!({
-                                    "session": info,
-                                    "results": results,
-                                })
-                            )
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "session": info,
+                                "results": results,
+                            }))
                             .unwrap_or_else(|_| "{}".into())
                         );
                         Ok(())

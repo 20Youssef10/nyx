@@ -32,9 +32,9 @@ use std::time::Instant;
 use async_trait::async_trait;
 use nyx_auth::{require_scope, scopes, AuthError, PrincipalService};
 use nyx_iface::{
-    ActionResult, CloseSessionRequest, CreateSessionRequest, ErrorDetail, FillValue,
-    Principal, SessionAction, SessionActRequest, SessionBudget, SessionInfo, SessionState,
-    SessionSummary, Target,
+    ActionResult, CloseSessionRequest, CreateSessionRequest, ErrorDetail, FillValue, Principal,
+    SessionActRequest, SessionAction, SessionBudget, SessionInfo, SessionState, SessionSummary,
+    Target,
 };
 use nyx_store::{now_unix, SessionStore};
 use sha2::{Digest, Sha256};
@@ -137,9 +137,7 @@ impl SessionError {
             SessionError::Expired(_) => "session_expired",
             SessionError::ConfigurationRequired(_) => "configuration_required",
             SessionError::NotYetAvailable(_) => "configuration_required",
-            SessionError::Render(nyx_render::RenderError::BudgetExceeded(_)) => {
-                "budget_exceeded"
-            }
+            SessionError::Render(nyx_render::RenderError::BudgetExceeded(_)) => "budget_exceeded",
             SessionError::Render(nyx_render::RenderError::ElementNotFound(_)) => {
                 "element_not_found"
             }
@@ -147,15 +145,11 @@ impl SessionError {
             SessionError::Render(nyx_render::RenderError::RobotsDisallowed(_)) => {
                 "robots_disallowed"
             }
-            SessionError::Render(nyx_render::RenderError::NavigationTimeout(_)) => {
-                "action_timeout"
-            }
+            SessionError::Render(nyx_render::RenderError::NavigationTimeout(_)) => "action_timeout",
             SessionError::Render(nyx_render::RenderError::UnsupportedCapability(_)) => {
                 "configuration_required"
             }
-            SessionError::Render(nyx_render::RenderError::EvaluateDenied(_)) => {
-                "evaluate_denied"
-            }
+            SessionError::Render(nyx_render::RenderError::EvaluateDenied(_)) => "evaluate_denied",
             SessionError::Render(_) => "navigation_failed",
             SessionError::Auth(AuthError::ScopeMissing { .. }) => "authz_scope_missing",
             SessionError::Auth(_) => "authn_failed",
@@ -267,7 +261,9 @@ impl<S: nyx_store::AuthStore + ?Sized> AuditSink for PrincipalAuditSink<S> {
         detail_json: &str,
         now: i64,
     ) -> Result<i64, AuthError> {
-        self.inner.audit(principal_id, action, target, decision, detail_json, now).await
+        self.inner
+            .audit(principal_id, action, target, decision, detail_json, now)
+            .await
     }
 }
 
@@ -296,11 +292,7 @@ pub trait SessionDriver: Send {
         mode: nyx_iface::ClickMode,
     ) -> Result<(), nyx_render::RenderError>;
     /// Trusted-input fill with literal text (value already resolved).
-    async fn fill(
-        &mut self,
-        target: &Target,
-        value: &str,
-    ) -> Result<(), nyx_render::RenderError>;
+    async fn fill(&mut self, target: &Target, value: &str) -> Result<(), nyx_render::RenderError>;
     /// Choose an option in a `<select>`.
     async fn select(
         &mut self,
@@ -310,10 +302,8 @@ pub trait SessionDriver: Send {
     /// Hover.
     async fn hover(&mut self, target: &Target) -> Result<(), nyx_render::RenderError>;
     /// Scroll.
-    async fn scroll(
-        &mut self,
-        spec: &nyx_iface::ScrollSpec,
-    ) -> Result<(), nyx_render::RenderError>;
+    async fn scroll(&mut self, spec: &nyx_iface::ScrollSpec)
+        -> Result<(), nyx_render::RenderError>;
     /// Press a key chord.
     async fn press_key(
         &mut self,
@@ -345,8 +335,7 @@ pub trait SessionDriver: Send {
 #[async_trait]
 impl SessionDriver for nyx_render::ChromiumCdpRuntime {
     async fn navigate(&mut self, url: &str) -> Result<String, nyx_render::RenderError> {
-        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::navigate(self, url)
-            .await?;
+        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::navigate(self, url).await?;
         Ok(self.page_url().await.unwrap_or_else(|| url.to_string()))
     }
     async fn current_url(&self) -> Option<String> {
@@ -367,11 +356,7 @@ impl SessionDriver for nyx_render::ChromiumCdpRuntime {
         use nyx_render::BrowserRuntime as _;
         self.click_typed(target, mode).await
     }
-    async fn fill(
-        &mut self,
-        target: &Target,
-        value: &str,
-    ) -> Result<(), nyx_render::RenderError> {
+    async fn fill(&mut self, target: &Target, value: &str) -> Result<(), nyx_render::RenderError> {
         use nyx_render::BrowserRuntime as _;
         self.fill_typed(target, value).await
     }
@@ -397,7 +382,10 @@ impl SessionDriver for nyx_render::ChromiumCdpRuntime {
         key: &str,
         modifiers: &[String],
     ) -> Result<(), nyx_render::RenderError> {
-        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::press_key(self, key, modifiers).await
+        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::press_key(
+            self, key, modifiers,
+        )
+        .await
     }
     async fn wait_for(
         &mut self,
@@ -420,7 +408,10 @@ impl SessionDriver for nyx_render::ChromiumCdpRuntime {
         script: &str,
         timeout: std::time::Duration,
     ) -> Result<serde_json::Value, nyx_render::RenderError> {
-        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::evaluate(self, script, timeout).await
+        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::evaluate(
+            self, script, timeout,
+        )
+        .await
     }
     async fn close_driver(&mut self) -> Result<(), nyx_render::RenderError> {
         self.close().await
@@ -430,11 +421,7 @@ impl SessionDriver for nyx_render::ChromiumCdpRuntime {
 /// Exact-host loopback render grant helper for host personalities
 /// (serve/CLI) that configure fixture grants without depending on
 /// nyx-render directly (dependency-direction rule).
-pub fn loopback_grant(
-    scheme: &str,
-    host: &str,
-    principal_label: &str,
-) -> nyx_render::RenderGrant {
+pub fn loopback_grant(scheme: &str, host: &str, principal_label: &str) -> nyx_render::RenderGrant {
     nyx_render::RenderGrant {
         scheme: scheme.to_string(),
         host: host.to_string(),
@@ -530,11 +517,9 @@ impl SessionDriverFactory for ChromiumDriverFactory {
             policy: self.policy(principal),
             ..nyx_render::LaunchConfig::default()
         };
-        let runtime = nyx_render::ChromiumCdpRuntime::launch_config(
-            cfg,
-            nyx_render::discarding_audit(),
-        )
-        .await?;
+        let runtime =
+            nyx_render::ChromiumCdpRuntime::launch_config(cfg, nyx_render::discarding_audit())
+                .await?;
         Ok(Box::new(runtime))
     }
 
@@ -682,10 +667,7 @@ where
 
     /// Resolve the caller's live principal row (per-action re-read:
     /// revocation mid-session is effective immediately, Gate B).
-    async fn live_principal(
-        &self,
-        actor: &Principal,
-    ) -> Result<Principal, SessionError> {
+    async fn live_principal(&self, actor: &Principal) -> Result<Principal, SessionError> {
         let rec = self
             .auth_store()
             .get_principal(&actor.id)
@@ -785,7 +767,9 @@ where
         // Batch-2 class: profile mount fails closed until the vault lands.
         if req.profile.is_some() {
             self.denied_counter.fetch_add(1, Ordering::Relaxed);
-            return Err(SessionError::ScopeMissing(scopes::PROFILE_MOUNT.to_string()));
+            return Err(SessionError::ScopeMissing(
+                scopes::PROFILE_MOUNT.to_string(),
+            ));
         }
 
         // TTL ceilings: owner uncapped; others clamped to defaults.
@@ -794,12 +778,26 @@ where
             .idle_ttl_s
             .map(|v| v as i64)
             .unwrap_or(self.config.default_idle_ttl_s)
-            .clamp(1, if is_owner { i64::MAX / 4 } else { self.config.default_idle_ttl_s.max(1) });
+            .clamp(
+                1,
+                if is_owner {
+                    i64::MAX / 4
+                } else {
+                    self.config.default_idle_ttl_s.max(1)
+                },
+            );
         let hard_ttl = req
             .hard_ttl_s
             .map(|v| v as i64)
             .unwrap_or(self.config.default_hard_ttl_s)
-            .clamp(idle_ttl.max(1), if is_owner { i64::MAX / 4 } else { self.config.default_hard_ttl_s.max(1) });
+            .clamp(
+                idle_ttl.max(1),
+                if is_owner {
+                    i64::MAX / 4
+                } else {
+                    self.config.default_hard_ttl_s.max(1)
+                },
+            );
 
         // Per-session budget caps.
         let budget: SessionBudget = req.budget.unwrap_or(SessionBudget {
@@ -839,8 +837,11 @@ where
                 SessionError::InvalidRequest(format!("unparseable cdp_endpoint: {endpoint}"))
             })?;
             let host = parsed.host_str().unwrap_or_default();
-            let is_loopback =
-                host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false);
+            let is_loopback = host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false);
             if is_loopback {
                 if principal.kind != nyx_iface::PrincipalKind::Owner {
                     self.denied_counter.fetch_add(1, Ordering::Relaxed);
@@ -889,7 +890,10 @@ where
             actions_run: 0,
             current_url: None,
         };
-        self.store.create_session(&rec).await.map_err(SessionError::from)?;
+        self.store
+            .create_session(&rec)
+            .await
+            .map_err(SessionError::from)?;
 
         // Attenuation: session grants = requested ∩ held scopes.
         let wanted = [
@@ -1018,7 +1022,9 @@ where
             let elapsed_min = ((now - rec.created_at).max(0) / 60) as u64;
             if elapsed_min >= u64::from(minutes_cap) {
                 self.expire_session(&rec, "minute_cap").await;
-                return Err(SessionError::Expired("per-session minute cap exceeded".into()));
+                return Err(SessionError::Expired(
+                    "per-session minute cap exceeded".into(),
+                ));
             }
         }
         // live driver must exist in this process (no cross-process attach)
@@ -1032,7 +1038,10 @@ where
         if SessionState::from_str(&rec.state) == SessionState::Paused
             || now >= rec.last_active_at + rec.idle_ttl_s
         {
-            let _ = self.store.set_session_state(&session_id, "active", now).await;
+            let _ = self
+                .store
+                .set_session_state(&session_id, "active", now)
+                .await;
             self.audit_row(
                 &principal.id,
                 "session.resume",
@@ -1134,7 +1143,10 @@ where
                 let _ = live.driver.close_driver().await;
             }
             let _ = self.store.revoke_session_grant(session_id, None, now).await;
-            let _ = self.store.set_session_state(session_id, "closed", now).await;
+            let _ = self
+                .store
+                .set_session_state(session_id, "closed", now)
+                .await;
             self.audit_row(
                 &principal.id,
                 "session.close",
@@ -1199,13 +1211,21 @@ where
             Ok(r) => r,
             Err(e) => {
                 let _ = self
-                    .close_session(principal, &info.id, &nyx_iface::CloseSessionRequest::default())
+                    .close_session(
+                        principal,
+                        &info.id,
+                        &nyx_iface::CloseSessionRequest::default(),
+                    )
                     .await;
                 return Err(e);
             }
         };
         let _ = self
-            .close_session(principal, &info.id, &nyx_iface::CloseSessionRequest::default())
+            .close_session(
+                principal,
+                &info.id,
+                &nyx_iface::CloseSessionRequest::default(),
+            )
             .await;
         Ok((info, results))
     }
@@ -1245,34 +1265,44 @@ where
         let started = Instant::now();
         let payload = Self::redacted_payload(action);
         let args_hash = sha256_hex(&payload.to_string());
-        let origin = rec.current_url.as_deref().map(origin_of).unwrap_or_default();
+        let origin = rec
+            .current_url
+            .as_deref()
+            .map(origin_of)
+            .unwrap_or_default();
 
         // ---- per-action grant re-check (live principal + session grants) ----
         let live = match self.live_principal(actor).await {
             Ok(p) => p,
             Err(_) => {
                 // revoked/unknown principal mid-session: deny immediately
-                return self.deny(
-                    actor,
-                    session_id,
-                    kind,
-                    &payload,
-                    &args_hash,
-                    "authz_scope_missing",
-                    "principal revoked or unknown (per-action re-check)",
-                    origin,
-                    now,
-                    rec,
-                    started,
-                    None,
-                )
-                .await;
+                return self
+                    .deny(
+                        actor,
+                        session_id,
+                        kind,
+                        &payload,
+                        &args_hash,
+                        "authz_scope_missing",
+                        "principal revoked or unknown (per-action re-check)",
+                        origin,
+                        now,
+                        rec,
+                        started,
+                        None,
+                    )
+                    .await;
             }
         };
 
         // consequential class: evaluate
         if action.is_consequential_evaluate() {
-            return self.execute_evaluate(actor, &live, session_id, rec, action, &payload, &args_hash, origin, now, started).await;
+            return self
+                .execute_evaluate(
+                    actor, &live, session_id, rec, action, &payload, &args_hash, origin, now,
+                    started,
+                )
+                .await;
         }
         // Batch-2 class: credential use — fail closed (deny+counter+audited)
         if action.is_credential_class() {
@@ -1311,7 +1341,11 @@ where
                 let mut r = ActionResult::failed(kind, e.detail());
                 r.elapsed_ms = Some(started.elapsed().as_millis() as u64);
                 // failure hints: attach a fresh dump for agent re-planning
-                if matches!(e, SessionError::Render(nyx_render::RenderError::ElementNotFound(_)) | SessionError::Render(nyx_render::RenderError::StaleRef(_))) {
+                if matches!(
+                    e,
+                    SessionError::Render(nyx_render::RenderError::ElementNotFound(_))
+                        | SessionError::Render(nyx_render::RenderError::StaleRef(_))
+                ) {
                     if let Ok(dump) = self.dump_for(session_id).await {
                         r.dump = Some(dump);
                     }
@@ -1324,7 +1358,11 @@ where
         // audit (ordinary: visible-not-closed) + ActionLog (best effort
         // counted via store error → action result still returned; the
         // audit row is the Gate B traveller test)
-        let decision = if result.status == "ok" { "allow" } else { "deny" };
+        let decision = if result.status == "ok" {
+            "allow"
+        } else {
+            "deny"
+        };
         self.audit_row(
             &actor.id,
             &format!("session.act.{kind}"),
@@ -1358,10 +1396,7 @@ where
         Ok(result)
     }
 
-    async fn dump_for(
-        &self,
-        session_id: &str,
-    ) -> Result<nyx_iface::ElementDump, SessionError> {
+    async fn dump_for(&self, session_id: &str) -> Result<nyx_iface::ElementDump, SessionError> {
         let mut live = self.live.lock().await;
         let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
         let dump = entry.driver.dom_dump().await.map_err(SessionError::from)?;
@@ -1397,21 +1432,22 @@ where
             .await?;
         let Some(basis) = basis else {
             // denied + audited (Gate B contract test 1/2)
-            return self.deny(
-                actor,
-                session_id,
-                kind,
-                payload,
-                args_hash,
-                "authz_scope_missing",
-                "session:evaluate grant required (page content never authorises evaluate)",
-                origin,
-                now,
-                rec,
-                started,
-                None,
-            )
-            .await;
+            return self
+                .deny(
+                    actor,
+                    session_id,
+                    kind,
+                    payload,
+                    args_hash,
+                    "authz_scope_missing",
+                    "session:evaluate grant required (page content never authorises evaluate)",
+                    origin,
+                    now,
+                    rec,
+                    started,
+                    None,
+                )
+                .await;
         };
         // fail-closed audit BEFORE execution (contract test 4)
         self.audit_row(
@@ -1484,7 +1520,11 @@ where
         started: Instant,
         _unused: Option<()>,
     ) -> Result<ActionResult, SessionError> {
-        let status = if code == "configuration_required" { 503 } else { 403 };
+        let status = if code == "configuration_required" {
+            503
+        } else {
+            403
+        };
         let mut detail = ErrorDetail::new(code, message, status);
         detail.op = Some("session.act".to_string());
         let mut result = ActionResult::failed(kind, detail);
@@ -1580,7 +1620,11 @@ where
                 let final_url = {
                     let mut live = self.live.lock().await;
                     let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
-                    entry.driver.navigate(url).await.map_err(SessionError::from)?
+                    entry
+                        .driver
+                        .navigate(url)
+                        .await
+                        .map_err(SessionError::from)?
                 };
                 let mut r = ActionResult::ok(kind);
                 r.final_url = Some(final_url);
@@ -1594,18 +1638,32 @@ where
                 }
                 Ok(r)
             }
-            SessionAction::Click { target, selector, mode } => {
-                let target = legacy_target(target, selector)
-                    .ok_or_else(|| SessionError::InvalidRequest("click requires a target".into()))?;
+            SessionAction::Click {
+                target,
+                selector,
+                mode,
+            } => {
+                let target = legacy_target(target, selector).ok_or_else(|| {
+                    SessionError::InvalidRequest("click requires a target".into())
+                })?;
                 let mode = *mode;
                 {
                     let mut live = self.live.lock().await;
                     let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
-                    entry.driver.click(&target, mode).await.map_err(SessionError::from)?;
+                    entry
+                        .driver
+                        .click(&target, mode)
+                        .await
+                        .map_err(SessionError::from)?;
                 }
                 Ok(ActionResult::ok(kind))
             }
-            SessionAction::Fill { target, selector, value, text } => {
+            SessionAction::Fill {
+                target,
+                selector,
+                value,
+                text,
+            } => {
                 let target = legacy_target(target, selector)
                     .ok_or_else(|| SessionError::InvalidRequest("fill requires a target".into()))?;
                 let resolved = match (value, text) {
@@ -1633,15 +1691,27 @@ where
                 {
                     let mut live = self.live.lock().await;
                     let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
-                    entry.driver.fill(&target, &resolved).await.map_err(SessionError::from)?;
+                    entry
+                        .driver
+                        .fill(&target, &resolved)
+                        .await
+                        .map_err(SessionError::from)?;
                 }
                 Ok(ActionResult::ok(kind))
             }
-            SessionAction::Type { target, text, interval_ms: _ } => {
+            SessionAction::Type {
+                target,
+                text,
+                interval_ms: _,
+            } => {
                 {
                     let mut live = self.live.lock().await;
                     let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
-                    entry.driver.fill(target, text).await.map_err(SessionError::from)?;
+                    entry
+                        .driver
+                        .fill(target, text)
+                        .await
+                        .map_err(SessionError::from)?;
                 }
                 Ok(ActionResult::ok(kind))
             }
@@ -1649,7 +1719,11 @@ where
                 {
                     let mut live = self.live.lock().await;
                     let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
-                    entry.driver.select(target, choice).await.map_err(SessionError::from)?;
+                    entry
+                        .driver
+                        .select(target, choice)
+                        .await
+                        .map_err(SessionError::from)?;
                 }
                 Ok(ActionResult::ok(kind))
             }
@@ -1657,7 +1731,11 @@ where
                 {
                     let mut live = self.live.lock().await;
                     let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
-                    entry.driver.hover(target).await.map_err(SessionError::from)?;
+                    entry
+                        .driver
+                        .hover(target)
+                        .await
+                        .map_err(SessionError::from)?;
                 }
                 Ok(ActionResult::ok(kind))
             }
@@ -1673,11 +1751,19 @@ where
                 {
                     let mut live = self.live.lock().await;
                     let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
-                    entry.driver.press_key(key, modifiers).await.map_err(SessionError::from)?;
+                    entry
+                        .driver
+                        .press_key(key, modifiers)
+                        .await
+                        .map_err(SessionError::from)?;
                 }
                 Ok(ActionResult::ok(kind))
             }
-            SessionAction::WaitFor { selector, spec, timeout_ms } => {
+            SessionAction::WaitFor {
+                selector,
+                spec,
+                timeout_ms,
+            } => {
                 let spec = match spec {
                     Some(s) => s.clone(),
                     None => nyx_iface::WaitSpec::Selector {
@@ -1686,19 +1772,32 @@ where
                         },
                     },
                 };
-                let timeout = std::time::Duration::from_millis(u64::from(timeout_ms.unwrap_or(5_000)));
+                let timeout =
+                    std::time::Duration::from_millis(u64::from(timeout_ms.unwrap_or(5_000)));
                 {
                     let mut live = self.live.lock().await;
                     let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
-                    entry.driver.wait_for(&spec, timeout).await.map_err(SessionError::from)?;
+                    entry
+                        .driver
+                        .wait_for(&spec, timeout)
+                        .await
+                        .map_err(SessionError::from)?;
                 }
                 Ok(ActionResult::ok(kind))
             }
-            SessionAction::Extract { schema, strategy, into_dataset: _ } => {
+            SessionAction::Extract {
+                schema,
+                strategy,
+                into_dataset: _,
+            } => {
                 let html = {
                     let mut live = self.live.lock().await;
                     let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
-                    entry.driver.page_content().await.map_err(SessionError::from)?
+                    entry
+                        .driver
+                        .page_content()
+                        .await
+                        .map_err(SessionError::from)?
                 };
                 let snapshot_id = self
                     .store
@@ -1718,7 +1817,11 @@ where
                         &html,
                         None,
                         schema,
-                        if strategy.is_empty() { "auto" } else { strategy },
+                        if strategy.is_empty() {
+                            "auto"
+                        } else {
+                            strategy
+                        },
                     );
                     let records: Vec<serde_json::Value> = outcome
                         .records
@@ -1742,11 +1845,8 @@ where
                         "source_trust": "untrusted_web_content",
                     }));
                 } else {
-                    let extraction = nyx_extract::extract(
-                        &html,
-                        None,
-                        &nyx_extract::ExtractOptions::default(),
-                    );
+                    let extraction =
+                        nyx_extract::extract(&html, None, &nyx_extract::ExtractOptions::default());
                     r.value = Some(serde_json::json!({
                         "markdown": extraction.markdown,
                         "links": extraction.links,
@@ -1766,11 +1866,12 @@ where
                         .await
                         .map_err(SessionError::from)?
                 };
-                let ct = if format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg") {
-                    "image/jpeg"
-                } else {
-                    "image/png"
-                };
+                let ct =
+                    if format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg") {
+                        "image/jpeg"
+                    } else {
+                        "image/png"
+                    };
                 let snapshot_id = self
                     .store
                     .put_snapshot_attributed(&bytes, Some(ct), session_id, &actor.id, now_unix())
@@ -1799,9 +1900,9 @@ where
                 Ok(r)
             }
             SessionAction::Checkpoint { .. } => Ok(ActionResult::ok(kind)),
-            SessionAction::Evaluate { .. } | SessionAction::FillCredential { .. } => {
-                Err(SessionError::InvalidRequest("internal variant routing".into()))
-            }
+            SessionAction::Evaluate { .. } | SessionAction::FillCredential { .. } => Err(
+                SessionError::InvalidRequest("internal variant routing".into()),
+            ),
         }
     }
 
@@ -1812,7 +1913,9 @@ where
     ) -> Result<bool, SessionError> {
         match condition {
             nyx_iface::AssertCondition::SelectorVisible { target } => {
-                let spec = nyx_iface::WaitSpec::Selector { target: target.clone() };
+                let spec = nyx_iface::WaitSpec::Selector {
+                    target: target.clone(),
+                };
                 let timeout = std::time::Duration::from_millis(150);
                 let mut live = self.live.lock().await;
                 let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
@@ -1822,7 +1925,11 @@ where
                 let html = {
                     let mut live = self.live.lock().await;
                     let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
-                    entry.driver.page_content().await.map_err(SessionError::from)?
+                    entry
+                        .driver
+                        .page_content()
+                        .await
+                        .map_err(SessionError::from)?
                 };
                 Ok(html.contains(text.as_str()))
             }
@@ -1865,15 +1972,10 @@ where
     }
 }
 
-fn legacy_target(
-    target: &Option<Target>,
-    selector: &Option<String>,
-) -> Option<Target> {
-    target.clone().or_else(|| {
-        selector
-            .clone()
-            .map(|s| Target::Css { selector: s })
-    })
+fn legacy_target(target: &Option<Target>, selector: &Option<String>) -> Option<Target> {
+    target
+        .clone()
+        .or_else(|| selector.clone().map(|s| Target::Css { selector: s }))
 }
 
 /// Redact an action payload for the ActionLog/audit: fill text and
@@ -1884,7 +1986,10 @@ fn redact_value(v: &mut serde_json::Value, action: &SessionAction) {
         SessionAction::Fill { .. } => {
             if let Some(obj) = v.as_object_mut() {
                 if obj.contains_key("text") {
-                    obj.insert("text".to_string(), serde_json::Value::String("<redacted>".into()));
+                    obj.insert(
+                        "text".to_string(),
+                        serde_json::Value::String("<redacted>".into()),
+                    );
                 }
                 if let Some(value) = obj.get_mut("value") {
                     redact_fill_value(value);
@@ -1902,7 +2007,10 @@ fn redact_value(v: &mut serde_json::Value, action: &SessionAction) {
         SessionAction::Type { .. } => {
             if let Some(obj) = v.as_object_mut() {
                 if obj.contains_key("text") {
-                    obj.insert("text".to_string(), serde_json::Value::String("<redacted>".into()));
+                    obj.insert(
+                        "text".to_string(),
+                        serde_json::Value::String("<redacted>".into()),
+                    );
                 }
             }
         }
@@ -1914,10 +2022,16 @@ fn redact_fill_value(v: &mut serde_json::Value) {
     if let Some(obj) = v.as_object_mut() {
         match obj.get("kind").and_then(|k| k.as_str()) {
             Some("text") => {
-                obj.insert("text".to_string(), serde_json::Value::String("<redacted>".into()));
+                obj.insert(
+                    "text".to_string(),
+                    serde_json::Value::String("<redacted>".into()),
+                );
             }
             Some("env") => {
-                obj.insert("var".to_string(), serde_json::Value::String("<redacted>".into()));
+                obj.insert(
+                    "var".to_string(),
+                    serde_json::Value::String("<redacted>".into()),
+                );
             }
             _ => {}
         }

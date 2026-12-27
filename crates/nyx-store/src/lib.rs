@@ -601,10 +601,8 @@ fn action_log_row(r: &sqlx::sqlite::SqliteRow) -> ActionLogRecord {
         payload_json: r.get("payload_json"),
         args_hash: r.get("args_hash"),
         result_json: r.get("result_json"),
-        grant_scopes_used: serde_json::from_str(
-            &r.get::<String, _>("grant_scopes_json"),
-        )
-        .unwrap_or_default(),
+        grant_scopes_used: serde_json::from_str(&r.get::<String, _>("grant_scopes_json"))
+            .unwrap_or_default(),
         actor_principal_id: r.get("actor_principal_id"),
         created_at: r.get("created_at"),
     }
@@ -4086,8 +4084,8 @@ impl SqliteStore {
                 size_bytes: r.get("size_bytes"),
                 blob_relpath: r.get("blob_relpath"),
                 created_at: r.get("created_at"),
-            session_id: r.try_get("session_id").ok().flatten(),
-            principal_id: r.try_get("principal_id").ok().flatten(),
+                session_id: r.try_get("session_id").ok().flatten(),
+                principal_id: r.try_get("principal_id").ok().flatten(),
             })
             .collect())
     }
@@ -4145,8 +4143,8 @@ impl SqliteStore {
                 size_bytes: r.get("size_bytes"),
                 blob_relpath: r.get("blob_relpath"),
                 created_at: r.get("created_at"),
-            session_id: r.try_get("session_id").ok().flatten(),
-            principal_id: r.try_get("principal_id").ok().flatten(),
+                session_id: r.try_get("session_id").ok().flatten(),
+                principal_id: r.try_get("principal_id").ok().flatten(),
             })
             .collect())
     }
@@ -4352,10 +4350,7 @@ impl SqliteStore {
     }
 
     /// Issue (or replace) an attenuated per-session grant.
-    pub async fn issue_session_grant(
-        &self,
-        rec: &SessionGrantRecord,
-    ) -> Result<(), StoreError> {
+    pub async fn issue_session_grant(&self, rec: &SessionGrantRecord) -> Result<(), StoreError> {
         let _guard = self.write_lock.lock().await;
         let pool = self.pool.clone();
         let (sid, pid, scope, constraint) = (
@@ -4466,8 +4461,7 @@ impl SqliteStore {
     ) -> Result<i64, StoreError> {
         let _guard = self.write_lock.lock().await;
         let pool = self.pool.clone();
-        let scopes_json =
-            serde_json::to_string(grant_scopes_used).unwrap_or_else(|_| "[]".into());
+        let scopes_json = serde_json::to_string(grant_scopes_used).unwrap_or_else(|_| "[]".into());
         let (sid, action, payload, hash, result, actor) = (
             session_id.to_string(),
             action.to_string(),
@@ -5053,10 +5047,7 @@ pub trait SessionStore: Send + Sync {
         current_url: Option<&str>,
     ) -> Result<(), StoreError>;
     /// Issue (or replace) an attenuated per-session grant.
-    async fn issue_session_grant(
-        &self,
-        rec: &SessionGrantRecord,
-    ) -> Result<(), StoreError>;
+    async fn issue_session_grant(&self, rec: &SessionGrantRecord) -> Result<(), StoreError>;
     /// Live grants for a session at `now` (unrevoked, unexpired).
     async fn list_session_grants(
         &self,
@@ -5084,10 +5075,7 @@ pub trait SessionStore: Send + Sync {
         now: i64,
     ) -> Result<i64, StoreError>;
     /// Full ActionLog for a session in seq order.
-    async fn list_action_log(
-        &self,
-        session_id: &str,
-    ) -> Result<Vec<ActionLogRecord>, StoreError>;
+    async fn list_action_log(&self, session_id: &str) -> Result<Vec<ActionLogRecord>, StoreError>;
     /// Snapshot insert carrying mandatory session+principal attribution
     /// (R9). Session-created snapshots MUST go through this path.
     async fn put_snapshot_attributed(
@@ -5628,13 +5616,17 @@ impl SessionStore for SqliteStore {
         actions_delta: i64,
         current_url: Option<&str>,
     ) -> Result<(), StoreError> {
-        SqliteStore::touch_session(self, session_id, now, pages_delta, actions_delta, current_url)
-            .await
+        SqliteStore::touch_session(
+            self,
+            session_id,
+            now,
+            pages_delta,
+            actions_delta,
+            current_url,
+        )
+        .await
     }
-    async fn issue_session_grant(
-        &self,
-        rec: &SessionGrantRecord,
-    ) -> Result<(), StoreError> {
+    async fn issue_session_grant(&self, rec: &SessionGrantRecord) -> Result<(), StoreError> {
         SqliteStore::issue_session_grant(self, rec).await
     }
     async fn list_session_grants(
@@ -5677,10 +5669,7 @@ impl SessionStore for SqliteStore {
         )
         .await
     }
-    async fn list_action_log(
-        &self,
-        session_id: &str,
-    ) -> Result<Vec<ActionLogRecord>, StoreError> {
+    async fn list_action_log(&self, session_id: &str) -> Result<Vec<ActionLogRecord>, StoreError> {
         SqliteStore::list_action_log(self, session_id).await
     }
     async fn put_snapshot_attributed(
@@ -6624,9 +6613,7 @@ impl SessionStore for AnyStore {
         now: i64,
     ) -> Result<bool, StoreError> {
         match self {
-            AnyStore::Sqlite(s) => {
-                SessionStore::set_session_state(s, session_id, state, now).await
-            }
+            AnyStore::Sqlite(s) => SessionStore::set_session_state(s, session_id, state, now).await,
             AnyStore::Postgres(p) => {
                 SessionStore::set_session_state(p, session_id, state, now).await
             }
@@ -6642,19 +6629,30 @@ impl SessionStore for AnyStore {
     ) -> Result<(), StoreError> {
         match self {
             AnyStore::Sqlite(s) => {
-                SessionStore::touch_session(s, session_id, now, pages_delta, actions_delta, current_url)
-                    .await
+                SessionStore::touch_session(
+                    s,
+                    session_id,
+                    now,
+                    pages_delta,
+                    actions_delta,
+                    current_url,
+                )
+                .await
             }
             AnyStore::Postgres(p) => {
-                SessionStore::touch_session(p, session_id, now, pages_delta, actions_delta, current_url)
-                    .await
+                SessionStore::touch_session(
+                    p,
+                    session_id,
+                    now,
+                    pages_delta,
+                    actions_delta,
+                    current_url,
+                )
+                .await
             }
         }
     }
-    async fn issue_session_grant(
-        &self,
-        rec: &SessionGrantRecord,
-    ) -> Result<(), StoreError> {
+    async fn issue_session_grant(&self, rec: &SessionGrantRecord) -> Result<(), StoreError> {
         match self {
             AnyStore::Sqlite(s) => SessionStore::issue_session_grant(s, rec).await,
             AnyStore::Postgres(p) => SessionStore::issue_session_grant(p, rec).await,
@@ -6728,10 +6726,7 @@ impl SessionStore for AnyStore {
             }
         }
     }
-    async fn list_action_log(
-        &self,
-        session_id: &str,
-    ) -> Result<Vec<ActionLogRecord>, StoreError> {
+    async fn list_action_log(&self, session_id: &str) -> Result<Vec<ActionLogRecord>, StoreError> {
         match self {
             AnyStore::Sqlite(s) => SessionStore::list_action_log(s, session_id).await,
             AnyStore::Postgres(p) => SessionStore::list_action_log(p, session_id).await,
@@ -6747,12 +6742,26 @@ impl SessionStore for AnyStore {
     ) -> Result<String, StoreError> {
         match self {
             AnyStore::Sqlite(s) => {
-                SessionStore::put_snapshot_attributed(s, bytes, content_type, session_id, principal_id, now)
-                    .await
+                SessionStore::put_snapshot_attributed(
+                    s,
+                    bytes,
+                    content_type,
+                    session_id,
+                    principal_id,
+                    now,
+                )
+                .await
             }
             AnyStore::Postgres(p) => {
-                SessionStore::put_snapshot_attributed(p, bytes, content_type, session_id, principal_id, now)
-                    .await
+                SessionStore::put_snapshot_attributed(
+                    p,
+                    bytes,
+                    content_type,
+                    session_id,
+                    principal_id,
+                    now,
+                )
+                .await
             }
         }
     }

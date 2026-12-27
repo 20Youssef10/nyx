@@ -138,8 +138,9 @@ async fn stdio_principal_revoked_and_owner_via_agent_are_audited() {
     assert!(err.is_err(), "owner via --agent must not resolve");
     let rows = store.list_audit(50).await.unwrap();
     assert!(
-        rows.iter().any(|r| r.action == "authn.failure"
-            && r.detail_json.contains("owner_via_agent_forbidden")),
+        rows.iter()
+            .any(|r| r.action == "authn.failure"
+                && r.detail_json.contains("owner_via_agent_forbidden")),
         "owner-via-agent failure audited: {rows:?}"
     );
     cleanup(&db);

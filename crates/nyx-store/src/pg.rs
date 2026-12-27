@@ -24,8 +24,8 @@ use crate::{
     DatasetItemRecord, DatasetRecord, DatasetVersionRecord, DeliveryRecord, DiffRecord,
     FrontierClaim, FrontierCounts, FrontierOutcome, JobClaim, JobEventRecord, JobRecord,
     MonitorRecord, PageBaseline, PrincipalRecord, PurgeOutcome, RecipeRecord, ScheduleRecord,
-    SessionBudgetRecord, SessionGrantRecord, SessionRecord, SnapshotRecord, StateStore,
-    StoreError, StoreHealth, UsageRecord, WebhookRecord, DEFAULT_MAX_RETRIES,
+    SessionBudgetRecord, SessionGrantRecord, SessionRecord, SnapshotRecord, StateStore, StoreError,
+    StoreHealth, UsageRecord, WebhookRecord, DEFAULT_MAX_RETRIES,
 };
 
 /// Default Postgres pool size for `connect` (single-node server mode).
@@ -2604,10 +2604,7 @@ impl crate::SessionStore for PgStore {
         Ok(())
     }
 
-    async fn issue_session_grant(
-        &self,
-        rec: &SessionGrantRecord,
-    ) -> Result<(), StoreError> {
+    async fn issue_session_grant(&self, rec: &SessionGrantRecord) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO session_grants(session_id, principal_id, scope, \
              constraint_json, issued_at, expires_at, revoked_at) \
@@ -2691,8 +2688,7 @@ impl crate::SessionStore for PgStore {
         actor_principal_id: &str,
         now: i64,
     ) -> Result<i64, StoreError> {
-        let scopes_json =
-            serde_json::to_string(grant_scopes_used).unwrap_or_else(|_| "[]".into());
+        let scopes_json = serde_json::to_string(grant_scopes_used).unwrap_or_else(|_| "[]".into());
         let mut tx = self.pool.begin().await?;
         let next: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM action_log WHERE session_id = $1 FOR UPDATE",
@@ -2720,10 +2716,7 @@ impl crate::SessionStore for PgStore {
         Ok(next)
     }
 
-    async fn list_action_log(
-        &self,
-        session_id: &str,
-    ) -> Result<Vec<ActionLogRecord>, StoreError> {
+    async fn list_action_log(&self, session_id: &str) -> Result<Vec<ActionLogRecord>, StoreError> {
         let rows = sqlx::query(
             "SELECT session_id, seq, action, payload_json, args_hash, result_json, \
              grant_scopes_json, actor_principal_id, created_at \

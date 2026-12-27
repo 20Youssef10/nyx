@@ -416,6 +416,81 @@ fn parse_block(lines: &[&str], pos: &mut usize, min_indent: usize) -> YamlResult
     }
 }
 
+/// Quote bare mapping keys in a YAML flow value so JSON accepts it:
+/// `{kind: css, selector: "#go"}` → `{"kind": "css", "selector": "#go"}`.
+/// String contents are preserved verbatim (escape-aware scan); already
+/// quoted keys/values pass through untouched.
+fn quote_flow_keys(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if in_str {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if matches!(c, '{' | ',' | '[') {
+            out.push(c);
+            i += 1;
+            // skip whitespace, then quote a bare key if present
+            let ws_start = i;
+            while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+                i += 1;
+            }
+            out.push_str(&s[ws_start..i]);
+            if i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'}' && bytes[i] != b']' {
+                let key_start = i;
+                while i < bytes.len() {
+                    let kc = bytes[i] as char;
+                    if kc.is_ascii_alphanumeric() || matches!(kc, '_' | '-' | '.') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if i > key_start {
+                    let key = &s[key_start..i];
+                    // only quote when followed (after ws) by ':'
+                    let mut j = i;
+                    while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b':' {
+                        out.push('"');
+                        out.push_str(key);
+                        out.push('"');
+                        out.push_str(&s[i..j]);
+                    } else {
+                        out.push_str(key);
+                    }
+                    continue;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 fn looks_like_mapping(s: &str) -> bool {
     // `key:` or `key: value` with a simple key (no flow brackets first)
     if s.starts_with('{') || s.starts_with('[') || s.starts_with('"') || s.starts_with('\'') {
@@ -550,7 +625,12 @@ fn parse_inline(s: &str) -> YamlResult {
     let t = s.trim();
     // strip trailing comment for plain scalars only (flow handled by JSON)
     if t.starts_with('{') || t.starts_with('[') {
-        return serde_json::from_str(t).map_err(|e| ScriptError::Parse(format!("flow value: {e}")));
+        // YAML flow allows bare keys (`{kind: css}`); quote them so the
+        // JSON parser accepts the value (keys keep YAML semantics —
+        // strings — which matches the script shapes we parse).
+        let quoted = quote_flow_keys(t);
+        return serde_json::from_str(&quoted)
+            .map_err(|e| ScriptError::Parse(format!("flow value: {e}")));
     }
     if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
         || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)

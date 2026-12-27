@@ -251,8 +251,7 @@ pub trait BrowserRuntime {
     /// (pure read; no input dispatched).
     fn dom_dump_interactive(
         &mut self,
-    ) -> impl std::future::Future<Output = Result<nyx_iface::ElementDump, RenderError>> + Send
-    {
+    ) -> impl std::future::Future<Output = Result<nyx_iface::ElementDump, RenderError>> + Send {
         async move { Err(RenderError::UnsupportedCapability("dom_dump_interactive")) }
     }
 }
@@ -1434,7 +1433,10 @@ fn isolated_launch_token() -> String {
         let _ = f.read_exact(&mut seed);
     }
     let mixed = nanos ^ u128::from(std::process::id()) << 64 ^ u128::from(seed[0]) << 56;
-    format!("{mixed:032x}{:016x}", u64::from_le_bytes(seed[..8].try_into().unwrap_or([0; 8])))
+    format!(
+        "{mixed:032x}{:016x}",
+        u64::from_le_bytes(seed[..8].try_into().unwrap_or([0; 8]))
+    )
 }
 
 /// Whether the wrapper guard is satisfied for a given environment
@@ -2772,7 +2774,9 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                 Some(other) => Err(RenderError::ElementNotFound(format!(
                     "select failed: {other}"
                 ))),
-                None => Err(RenderError::ElementNotFound("select: no result".to_string())),
+                None => Err(RenderError::ElementNotFound(
+                    "select: no result".to_string(),
+                )),
             }
         }
     }
@@ -2809,9 +2813,11 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                         .map_err(|e| RenderError::NavigationFailed(format!("scroll: {e}")))?;
                 }
                 nyx_iface::ScrollSpec::Bottom => {
-                    page.evaluate("window.scrollTo(0, document.body ? document.body.scrollHeight : 0)")
-                        .await
-                        .map_err(|e| RenderError::NavigationFailed(format!("scroll: {e}")))?;
+                    page.evaluate(
+                        "window.scrollTo(0, document.body ? document.body.scrollHeight : 0)",
+                    )
+                    .await
+                    .map_err(|e| RenderError::NavigationFailed(format!("scroll: {e}")))?;
                 }
                 nyx_iface::ScrollSpec::Amount { dx, dy } => {
                     page.evaluate(format!("window.scrollBy({dx}, {dy})").as_str())
@@ -3035,10 +3041,7 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                     )))
                 }
             };
-            let value = result
-                .value()
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
+            let value = result.value().cloned().unwrap_or(serde_json::Value::Null);
             let encoded = serde_json::to_string(&value).unwrap_or_default();
             if encoded.len() > 1_048_576 {
                 return Err(RenderError::EvaluateDenied(
@@ -3115,10 +3118,7 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                 .evaluate(script)
                 .await
                 .map_err(|e| RenderError::NavigationFailed(format!("dom dump: {e}")))?;
-            let items = result
-                .value()
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
+            let items = result.value().cloned().unwrap_or(serde_json::Value::Null);
             let arr = items.as_array().cloned().unwrap_or_default();
             let truncated = arr.len() >= 500;
             let mut elements = Vec::with_capacity(arr.len());
@@ -3146,8 +3146,14 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                     name,
                     text,
                     input_type: get("input_type"),
-                    enabled: item.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
-                    visible: item.get("visible").and_then(|v| v.as_bool()).unwrap_or(false),
+                    enabled: item
+                        .get("enabled")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                    visible: item
+                        .get("visible")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                     fingerprint,
                 });
             }

@@ -11,9 +11,9 @@
 //! what it did honestly in `usage.render_reason`.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use nyx_crawl::driver::{CrawlConfig, CrawlError, CrawlStats};
@@ -2306,7 +2306,10 @@ pub async fn studio_open(
 /// exact-host, reason-stamped — the same posture as render grants).
 pub async fn session_service_for_cli(
     db_path: &Path,
-) -> PlatformResult<(std::sync::Arc<nyx_session::SessionService<AnyStore>>, Principal)> {
+) -> PlatformResult<(
+    std::sync::Arc<nyx_session::SessionService<AnyStore>>,
+    Principal,
+)> {
     let executable = discover_browser().ok_or_else(|| {
         PlatformCliError::ConfigRequired(
             "no Chromium browser found: install Chromium/Chrome, set NYX_CHROMIUM_PATH, or run `nyx doctor` to see discovery paths".to_string(),
@@ -2378,9 +2381,8 @@ pub async fn session_run_cli(
     db_path: &Path,
     script_text: &str,
 ) -> PlatformResult<(nyx_iface::SessionInfo, Vec<nyx_iface::ActionResult>)> {
-    let script = nyx_session::script::parse_script(script_text).map_err(|e| {
-        PlatformCliError::Message(format!("session script: {e}"))
-    })?;
+    let script = nyx_session::script::parse_script(script_text)
+        .map_err(|e| PlatformCliError::Message(format!("session script: {e}")))?;
     let (service, owner) = session_service_for_cli(db_path).await?;
     service
         .run_script(&owner, &script)
@@ -2390,32 +2392,26 @@ pub async fn session_run_cli(
 
 fn session_cli_error(e: nyx_session::SessionError) -> PlatformCliError {
     match &e {
-        nyx_session::SessionError::NotFound => {
-            PlatformCliError::Target("session not found".into())
-        }
+        nyx_session::SessionError::NotFound => PlatformCliError::Target("session not found".into()),
         nyx_session::SessionError::ConfigurationRequired(m)
         | nyx_session::SessionError::NotYetAvailable(m) => {
             PlatformCliError::ConfigRequired(m.clone())
         }
-        nyx_session::SessionError::InvalidRequest(m) => {
-            PlatformCliError::Message(m.clone())
+        nyx_session::SessionError::InvalidRequest(m) => PlatformCliError::Message(m.clone()),
+        nyx_session::SessionError::ScopeMissing(s) => {
+            PlatformCliError::Auth(nyx_auth::AuthError::ScopeMissing { scope: s.clone() })
         }
-        nyx_session::SessionError::ScopeMissing(s) => PlatformCliError::Auth(
-            nyx_auth::AuthError::ScopeMissing { scope: s.clone() },
-        ),
         nyx_session::SessionError::Auth(a) => PlatformCliError::Auth(match a {
-            nyx_auth::AuthError::ScopeMissing { scope } => {
-                nyx_auth::AuthError::ScopeMissing { scope: scope.clone() }
-            }
+            nyx_auth::AuthError::ScopeMissing { scope } => nyx_auth::AuthError::ScopeMissing {
+                scope: scope.clone(),
+            },
             _ => nyx_auth::AuthError::Revoked,
         }),
-        nyx_session::SessionError::Store(s) => {
-            PlatformCliError::Store(match s {
-                nyx_store::StoreError::Busy => nyx_store::StoreError::Busy,
-                nyx_store::StoreError::LeaseLost => nyx_store::StoreError::LeaseLost,
-                other => nyx_store::StoreError::Blob(other.to_string()),
-            })
-        }
+        nyx_session::SessionError::Store(s) => PlatformCliError::Store(match s {
+            nyx_store::StoreError::Busy => nyx_store::StoreError::Busy,
+            nyx_store::StoreError::LeaseLost => nyx_store::StoreError::LeaseLost,
+            other => nyx_store::StoreError::Blob(other.to_string()),
+        }),
         _ => PlatformCliError::Message(e.detail().message.clone()),
     }
 }
