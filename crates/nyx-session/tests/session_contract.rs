@@ -233,9 +233,9 @@ async fn service_with_browser_and_vault(
         .initialise(
             "contract-passphrase",
             nyx_vault::KdfParams {
-                m_cost_kib: 1024,
-                t_cost: 1,
-                p_lanes: 1,
+                m_cost_kib: 65_536,
+                t_cost: 3,
+                p_lanes: 2,
             },
             T0,
         )

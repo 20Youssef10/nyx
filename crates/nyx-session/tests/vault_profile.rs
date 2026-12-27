@@ -19,16 +19,18 @@ use nyx_session::{
     PrincipalAuditSink, SessionConfig, SessionDriver, SessionDriverFactory, SessionError,
     SessionService,
 };
-use nyx_store::{AnyStore, AuthStore, SqliteStore, StateStore, VaultStore};
+use nyx_store::{AnyStore, AuthStore, SessionStore, SqliteStore, StateStore, VaultStore};
 use nyx_vault::{CredentialProvider, KdfParams, VaultService};
 
 const T0: i64 = 1_788_000_000;
 const SENTINEL: &str = "SENTINEL-SECRET-99";
 const FILL_SENTINEL: &str = "SENTINEL-FILL-77";
+// C1 (Batch 3): at the adopted KDF floor (64 MiB / t=3 / p=2) —
+// below-floor headers are rejected on read and unwritable.
 const FAST: KdfParams = KdfParams {
-    m_cost_kib: 1024,
-    t_cost: 1,
-    p_lanes: 1,
+    m_cost_kib: 65_536,
+    t_cost: 3,
+    p_lanes: 2,
 };
 const SHOP: &str = "https://shop.example.test";
 
@@ -861,5 +863,153 @@ async fn sentinel_fill_recording_export_has_gap_and_no_value() {
     );
     let payloads: String = log.iter().map(|r| r.payload_json.clone()).collect();
     assert!(!payloads.contains(FILL_SENTINEL));
+    let _ = std::fs::remove_dir_all(&h.db_dir);
+}
+
+/// C2 (Batch 3 entry condition, security B2 profile-recovery gap):
+/// a `profile:mount` session grant revoked while the session is
+/// down must deny `recover_session` BEFORE any profile state is
+/// imported — no recovery driver receives cookies or
+/// localStorage, and the denial is audited. Positive control:
+/// re-issuing the attenuated grant lets the same recovery succeed
+/// and the import really happen (so the counters below would have
+/// caught a leak).
+#[tokio::test]
+async fn recovery_denied_when_profile_grant_revoked_during_downtime() {
+    let h = harness(true).await;
+    let owner = h.auth.bootstrap_owner(T0).await.unwrap();
+    let profile = h
+        .vault
+        .create_profile(&owner, "shop", false, false, T0)
+        .await
+        .unwrap();
+    let agent = make_agent(
+        &h.auth,
+        "recover-a",
+        &["session", "profile:mount", "credential:use"],
+    )
+    .await;
+    h.vault
+        .grant_profile(&owner, &profile.id, &agent.id)
+        .await
+        .unwrap();
+    // Session 1: seed storage state and save it sealed on close.
+    let info1 = h
+        .service
+        .create_session(
+            &agent,
+            &CreateSessionRequest {
+                profile: Some("shop".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    {
+        let inner = h.drivers.lock().unwrap()[0].clone();
+        inner.cookies.lock().unwrap().push(CookieRecord {
+            name: "session".to_string(),
+            value: "tok-123".to_string(),
+            domain: "shop.example.test".to_string(),
+            path: "/".to_string(),
+            expires: None,
+            http_only: true,
+            secure: true,
+            same_site: None,
+        });
+        inner.local_storage.lock().unwrap().push(LocalStorageEntry {
+            origin: SHOP.to_string(),
+            key: "cart".to_string(),
+            value: "3 items".to_string(),
+        });
+    }
+    h.service
+        .close_session(
+            &agent,
+            &info1.id,
+            &nyx_iface::CloseSessionRequest { save_profile: true },
+        )
+        .await
+        .unwrap();
+    // Session 2 (mounted; import works) then crash it.
+    let info2 = h
+        .service
+        .create_session(
+            &agent,
+            &CreateSessionRequest {
+                profile: Some("shop".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    {
+        let inner = h.drivers.lock().unwrap()[1].clone();
+        assert_eq!(
+            inner.cookies.lock().unwrap().len(),
+            1,
+            "mount import control"
+        );
+    }
+    h.drivers.lock().unwrap()[1]
+        .dead
+        .store(true, Ordering::SeqCst);
+    h.service.crash_session(&agent, &info2.id).await.unwrap();
+    // The attenuated grant is revoked while the session is down.
+    h.store
+        .revoke_session_grant(&info2.id, Some("profile:mount"), T0 + 100)
+        .await
+        .unwrap();
+    let drivers_before = h.drivers.lock().unwrap().len();
+    let recovered = h.service.recover_session(&agent, &info2.id).await;
+    assert!(
+        matches!(recovered, Err(SessionError::ScopeMissing(_))),
+        "revoked-during-downtime recovery must deny typed: {recovered:?}"
+    );
+    // No recovery driver was launched for the denied restore, so
+    // no driver received a storage-state import (the positive
+    // controls below show these counters do observe imports).
+    assert_eq!(
+        h.drivers.lock().unwrap().len(),
+        drivers_before,
+        "denied recovery must not launch an import driver"
+    );
+    // The denial is audited with its reason.
+    let audit = h.store.list_audit(500).await.unwrap();
+    assert!(
+        audit.iter().any(|a| a.action == "session.profile.mount"
+            && a.decision == "deny"
+            && a.detail_json.contains("restore_grant_missing_or_revoked")),
+        "recovery denial must be audited: {:?}",
+        audit
+            .iter()
+            .filter(|a| a.action.contains("profile"))
+            .collect::<Vec<_>>()
+    );
+    // Positive control: re-issue the attenuated grant (same
+    // constraint shape creation writes) and recovery now succeeds
+    // — the new driver demonstrably receives the import.
+    h.store
+        .issue_session_grant(&nyx_store::SessionGrantRecord {
+            session_id: info2.id.clone(),
+            principal_id: agent.id.clone(),
+            scope: "profile:mount".to_string(),
+            constraint_json: serde_json::json!({ "profile_id": profile.id }).to_string(),
+            issued_at: T0 + 200,
+            expires_at: 0,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    h.service.recover_session(&agent, &info2.id).await.unwrap();
+    let recovered_inner = h.drivers.lock().unwrap().last().unwrap().clone();
+    let cookies = recovered_inner.cookies.lock().unwrap().clone();
+    assert_eq!(cookies.len(), 1, "legitimate recovery imports cookies");
+    assert_eq!(cookies[0].value, "tok-123");
+    assert_eq!(
+        recovered_inner.local_storage.lock().unwrap().len(),
+        1,
+        "legitimate recovery imports localStorage"
+    );
     let _ = std::fs::remove_dir_all(&h.db_dir);
 }

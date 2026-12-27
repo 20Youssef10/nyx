@@ -13,10 +13,13 @@ use nyx_vault::{CredentialProvider, KdfParams, VaultError, VaultService};
 
 const T0: i64 = 1_788_000_000;
 const SENTINEL: &str = "SENTINEL-SECRET-99";
+// C1 (Batch 3): headers below the adopted floors (64 MiB / t=3 /
+// p=2) are rejected on read and cannot be written at all, so the
+// test fixtures run at the adopted profile itself.
 const FAST: KdfParams = KdfParams {
-    m_cost_kib: 1024,
-    t_cost: 1,
-    p_lanes: 1,
+    m_cost_kib: 65_536,
+    t_cost: 3,
+    p_lanes: 2,
 };
 
 fn temp_db(tag: &str) -> PathBuf {
@@ -245,9 +248,9 @@ async fn kdf_params_upgrade_on_rotate() {
     .await
     .unwrap();
     let upgraded = KdfParams {
-        m_cost_kib: 8192,
-        t_cost: 2,
-        p_lanes: 1,
+        m_cost_kib: 131_072,
+        t_cost: 4,
+        p_lanes: 4,
     };
     svc.rotate_passphrase(&owner(), "new-passphrase", upgraded, T0 + 10)
         .await
@@ -362,4 +365,101 @@ async fn profile_state_sealed_roundtrip() {
         "{planted:?}"
     );
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
+}
+
+/// C1 (Batch 3 entry condition, security B2-01): the vault header
+/// lives in attacker-writable storage, so its KDF parameters are
+/// validated on every read — below the adopted floor is a
+/// downgrade reject, above the ceiling is a DoS reject, an unknown
+/// `algo` is a typed reject, and a legitimate header still opens.
+/// Below-floor parameters also cannot be written at all
+/// (`initialise`/`rotate` refuse them).
+#[tokio::test]
+async fn kdf_header_floors_reject_downgrade_inflation_and_unknown_algo() {
+    let (svc, store, db) = harness("kdf-floors").await;
+    svc.initialise("right-passphrase", FAST, T0).await.unwrap();
+    svc.lock();
+    // Legitimate header (adopted profile) opens.
+    svc.unlock("right-passphrase").await.unwrap();
+    svc.lock();
+    let original = store.get_vault_header().await.unwrap().expect("header");
+    let assert_invalid = |res: Result<(), VaultError>, what: &str| {
+        assert!(
+            matches!(res, Err(VaultError::InvalidHeader(_))),
+            "{what}: {res:?}"
+        );
+    };
+    // Downgrade: weaken memory cost far below the floor.
+    let downgraded = original.replace(
+        &format!("\"m_cost_kib\":{}", FAST.m_cost_kib),
+        "\"m_cost_kib\":8192",
+    );
+    assert_ne!(downgraded, original);
+    store.put_vault_header(&downgraded, T0).await.unwrap();
+    assert_invalid(
+        svc.unlock("right-passphrase").await,
+        "below-floor m_cost must be a typed reject",
+    );
+    assert!(!svc.is_unlocked());
+    // Downgrade on the other dimensions too (t=1, p=1).
+    let downgraded_t = original
+        .replace(&format!("\"t_cost\":{}", FAST.t_cost), "\"t_cost\":1")
+        .replace(&format!("\"p_lanes\":{}", FAST.p_lanes), "\"p_lanes\":1");
+    store.put_vault_header(&downgraded_t, T0).await.unwrap();
+    assert_invalid(
+        svc.unlock("right-passphrase").await,
+        "below-floor t_cost/p_lanes must be a typed reject",
+    );
+    // Inflation: multi-GiB memory cost is a DoS shape, rejected
+    // before any derivation is attempted.
+    let inflated = original.replace(
+        &format!("\"m_cost_kib\":{}", FAST.m_cost_kib),
+        "\"m_cost_kib\":4194304",
+    );
+    store.put_vault_header(&inflated, T0).await.unwrap();
+    assert_invalid(
+        svc.unlock("right-passphrase").await,
+        "above-ceiling m_cost must be a typed reject",
+    );
+    // Unknown algorithm id: pinned, never negotiated.
+    let wrong_algo = original.replace("\"algo\":\"argon2id\"", "\"algo\":\"argon2i\"");
+    assert_ne!(wrong_algo, original);
+    store.put_vault_header(&wrong_algo, T0).await.unwrap();
+    assert_invalid(
+        svc.unlock("right-passphrase").await,
+        "unknown KDF algo must be a typed reject",
+    );
+    // Restored legitimate header opens again.
+    store.put_vault_header(&original, T0).await.unwrap();
+    svc.unlock("right-passphrase").await.unwrap();
+    assert!(svc.is_unlocked());
+    // Rotation cannot write below-floor parameters either, and the
+    // header is left exactly as it was.
+    let weak = KdfParams {
+        m_cost_kib: 8192,
+        t_cost: 1,
+        p_lanes: 1,
+    };
+    let rotate = svc.rotate_passphrase(&owner(), "new-passphrase", weak, T0);
+    assert!(
+        matches!(rotate.await, Err(VaultError::InvalidRequest(_))),
+        "rotate below the floor must refuse"
+    );
+    assert_eq!(
+        store.get_vault_header().await.unwrap().expect("header"),
+        original,
+        "refused rotation must not touch the header"
+    );
+    let _ = std::fs::remove_dir_all(db.parent().unwrap());
+
+    // Initialise with below-floor parameters refuses and writes
+    // no header at all.
+    let (svc2, store2, db2) = harness("kdf-floors-init").await;
+    let init = svc2.initialise("pw", weak, T0).await;
+    assert!(
+        matches!(init, Err(VaultError::InvalidRequest(_))),
+        "{init:?}"
+    );
+    assert!(store2.get_vault_header().await.unwrap().is_none());
+    let _ = std::fs::remove_dir_all(db2.parent().unwrap());
 }

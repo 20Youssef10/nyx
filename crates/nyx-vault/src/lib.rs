@@ -187,10 +187,73 @@ impl From<nyx_store::StoreError> for VaultError {
 // KDF parameters + header
 // ---------------------------------------------------------------------------
 
+/// KDF algorithm identifier pinned in the header (`algo` field).
+/// Any other value on read is a typed `InvalidHeader` reject: the
+/// algorithm is never negotiated from attacker-writable storage.
+pub const KDF_ALGO_ID: &str = "argon2id";
+/// Header-read floor for Argon2id memory cost (KiB): the adopted
+/// profile (64 MiB). A header below the floor is a downgrade shape
+/// (someone with database write access weakening the wrapped master
+/// key for offline brute force) and is rejected typed at unlock.
+pub const KDF_MIN_M_COST_KIB: u32 = 65_536;
+/// Header-read floor for Argon2id time cost (the adopted profile).
+pub const KDF_MIN_T_COST: u32 = 3;
+/// Header-read floor for Argon2id parallelism (the adopted profile).
+pub const KDF_MIN_P_LANES: u32 = 2;
+/// Header-read ceiling for Argon2id memory cost (1 GiB): above this,
+/// a tampered header is a denial-of-service shape against every
+/// unlock and is rejected typed before any derivation runs.
+pub const KDF_MAX_M_COST_KIB: u32 = 1_048_576;
+/// Header-read ceiling for Argon2id time cost.
+pub const KDF_MAX_T_COST: u32 = 16;
+/// Header-read ceiling for Argon2id parallelism.
+pub const KDF_MAX_P_LANES: u32 = 8;
+
+/// Why `params` fall outside the header floors/ceilings, when they do.
+/// Floors sit at the adopted profile (64 MiB / t=3 / p=2): anything
+/// weaker is a downgrade, anything far stronger is a DoS shape.
+fn kdf_bounds_reason(params: KdfParams) -> Option<String> {
+    if params.m_cost_kib < KDF_MIN_M_COST_KIB {
+        return Some(format!(
+            "KDF memory cost below the adopted floor ({KDF_MIN_M_COST_KIB} KiB)"
+        ));
+    }
+    if params.m_cost_kib > KDF_MAX_M_COST_KIB {
+        return Some(format!(
+            "KDF memory cost above the ceiling ({KDF_MAX_M_COST_KIB} KiB)"
+        ));
+    }
+    if params.t_cost < KDF_MIN_T_COST {
+        return Some(format!(
+            "KDF time cost below the adopted floor ({KDF_MIN_T_COST})"
+        ));
+    }
+    if params.t_cost > KDF_MAX_T_COST {
+        return Some(format!(
+            "KDF time cost above the ceiling ({KDF_MAX_T_COST})"
+        ));
+    }
+    if params.p_lanes < KDF_MIN_P_LANES {
+        return Some(format!(
+            "KDF parallelism below the adopted floor ({KDF_MIN_P_LANES})"
+        ));
+    }
+    if params.p_lanes > KDF_MAX_P_LANES {
+        return Some(format!(
+            "KDF parallelism above the ceiling ({KDF_MAX_P_LANES})"
+        ));
+    }
+    None
+}
+
 /// Argon2id parameters, recorded in the vault header at seal time and
-/// re-derived verbatim at unlock. Rotation re-wraps with fresh
-/// parameters (ratchet up; never silently weakened — the caller
-/// chooses, the header records what was chosen).
+/// re-derived verbatim at unlock. The header is validated against
+/// the adopted floors/ceilings on every read (C1, Batch 3 entry
+/// condition): below-floor is a downgrade and above-ceiling is a
+/// DoS shape, both typed rejects before any derivation. Rotation
+/// re-wraps with fresh parameters (ratchet up; never silently
+/// weakened — the caller chooses within bounds, the header records
+/// what was chosen).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KdfParams {
     /// Argon2 memory cost in KiB.
@@ -238,6 +301,13 @@ fn derive_kek(
     salt: &[u8],
     params: KdfParams,
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    // Defence in depth: the read path validates the header first
+    // (`InvalidHeader`), the write paths validate here — a
+    // below-floor or above-ceiling parameter set can neither be
+    // written by `initialise`/`rotate_passphrase` nor derived from.
+    if let Some(reason) = kdf_bounds_reason(params) {
+        return Err(VaultError::InvalidRequest(reason));
+    }
     let argon_params = Params::new(params.m_cost_kib, params.t_cost, params.p_lanes, Some(32))
         .map_err(|e| VaultError::InvalidRequest(format!("invalid KDF parameters: {e}")))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
@@ -555,6 +625,25 @@ impl<S: VaultStore + ?Sized> VaultService<S> {
                 "unknown AEAD identifier in vault header".to_string(),
             ));
         }
+        // C1: pin the KDF algorithm and bound its parameters on
+        // every read. The header lives in attacker-writable
+        // storage (backups, shared Postgres), so an unbounded
+        // header is either a downgrade (weak wrapped key for
+        // offline brute force) or a DoS (multi-GiB allocation per
+        // unlock) — both rejected typed, before any derivation.
+        if header.kdf.algo != KDF_ALGO_ID {
+            return Err(VaultError::InvalidHeader(
+                "unknown KDF algorithm in vault header".to_string(),
+            ));
+        }
+        let params = KdfParams {
+            m_cost_kib: header.kdf.m_cost_kib,
+            t_cost: header.kdf.t_cost,
+            p_lanes: header.kdf.p_lanes,
+        };
+        if let Some(reason) = kdf_bounds_reason(params) {
+            return Err(VaultError::InvalidHeader(reason));
+        }
         Ok(Some(header))
     }
 
@@ -574,7 +663,7 @@ impl<S: VaultStore + ?Sized> VaultService<S> {
             version: VAULT_FORMAT_VERSION,
             aead: AEAD_ID.to_string(),
             kdf: HeaderKdf {
-                algo: "argon2id".to_string(),
+                algo: KDF_ALGO_ID.to_string(),
                 m_cost_kib: kdf.m_cost_kib,
                 t_cost: kdf.t_cost,
                 p_lanes: kdf.p_lanes,

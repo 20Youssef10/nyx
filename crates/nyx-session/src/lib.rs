@@ -896,16 +896,104 @@ where
         }
     }
 
+    /// Restore authorisation for profile state (C2, Batch 3 entry
+    /// condition): the attenuated session `profile:mount` grant
+    /// must be live (unrevoked/unexpired, principal still holding
+    /// the scope, constraint naming this profile) AND the profile
+    /// ACL must still allow the principal — the same checks as the
+    /// mount path and the per-action re-check in `execute_one`.
+    /// Denial is counted + fail-closed audited
+    /// (`session.profile.mount` deny) and the caller must not load
+    /// or import any profile state.
+    async fn verify_profile_restore(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        profile_id: &str,
+        now: i64,
+    ) -> Result<(), SessionError> {
+        let Some(provider) = self.profile_provider.clone() else {
+            return Err(SessionError::ScopeMissing(
+                scopes::PROFILE_MOUNT.to_string(),
+            ));
+        };
+        let mut granted = self
+            .grant_allows(session_id, principal, scopes::PROFILE_MOUNT, now)
+            .await?
+            .is_some();
+        if granted && principal.kind != nyx_iface::PrincipalKind::Owner {
+            // The attenuated grant's constraint binds it to one
+            // profile; a grant attenuated for another profile does
+            // not authorise this restore.
+            let grants = self
+                .store
+                .list_session_grants(session_id, now)
+                .await
+                .map_err(SessionError::from)?;
+            for g in &grants {
+                if g.scope == scopes::PROFILE_MOUNT && g.principal_id == principal.id {
+                    let constraint: serde_json::Value =
+                        serde_json::from_str(&g.constraint_json).unwrap_or(serde_json::Value::Null);
+                    if let Some(pid) = constraint.get("profile_id").and_then(|v| v.as_str()) {
+                        if pid != profile_id {
+                            granted = false;
+                        }
+                    }
+                }
+            }
+        }
+        if !granted {
+            return Err(self
+                .deny_profile_mount(
+                    &principal.id,
+                    profile_id,
+                    "restore_grant_missing_or_revoked",
+                    now,
+                    SessionError::ScopeMissing(scopes::PROFILE_MOUNT.to_string()),
+                )
+                .await);
+        }
+        let acl_ok = provider
+            .profile_allows_mount(profile_id, principal)
+            .await
+            .map_err(SessionError::from)?;
+        if !acl_ok {
+            return Err(self
+                .deny_profile_mount(
+                    &principal.id,
+                    profile_id,
+                    "restore_acl_denied",
+                    now,
+                    SessionError::ScopeMissing(scopes::PROFILE_MOUNT.to_string()),
+                )
+                .await);
+        }
+        Ok(())
+    }
+
     /// Import a sealed profile snapshot into a fresh driver (Batch 2
     /// mount + crash recovery): cookies via CDP, then per-origin
     /// localStorage behind a gated navigation to each origin. The
     /// import navigations are mount overhead and are not charged to
     /// `budget.pages` (documented v0 semantics).
+    ///
+    /// C2: authorisation is re-verified *inside* this helper —
+    /// before any sealed state is loaded, let alone imported — so
+    /// both restore paths (session create/mount and crash
+    /// recovery) pass through the identical live grant + ACL
+    /// checks and neither can be reached by a future caller that
+    /// forgets them. Recovery additionally re-reads the live
+    /// principal row before calling here.
     async fn import_profile_into(
         &self,
         driver: &mut Box<dyn SessionDriver>,
         meta: &nyx_vault::ProfileMeta,
+        principal: &Principal,
+        session_id: &str,
+        now: i64,
     ) -> Result<(), SessionError> {
+        self.verify_profile_restore(principal, session_id, &meta.id, now)
+            .await?;
         let Some(provider) = self.profile_provider.clone() else {
             return Err(SessionError::ScopeMissing(
                 scopes::PROFILE_MOUNT.to_string(),
@@ -1300,7 +1388,10 @@ where
         // Failure closes the driver and fails the session row — a
         // half-mounted profile is never left actionable.
         if let Some(meta) = &profile_meta {
-            if let Err(e) = self.import_profile_into(&mut driver, meta).await {
+            if let Err(e) = self
+                .import_profile_into(&mut driver, meta, principal, &session_id, now)
+                .await
+            {
                 let _ = driver.close_driver().await;
                 let _ = self
                     .store
@@ -1652,7 +1743,39 @@ where
             }
         }
         let now = now_unix();
-        let live_principal = self.live_principal(actor).await?;
+        // C2: recovery re-validates the live principal FIRST — a
+        // principal revoked while the session was down denies
+        // recovery outright (audited deny), before any driver is
+        // launched or any profile state is touched.
+        let live_principal = match self.live_principal(actor).await {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = self
+                    .audit_row(
+                        &actor.id,
+                        "session.recover",
+                        session_id,
+                        "deny",
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "reason": "live_principal_revoked_or_unknown",
+                        }),
+                        now,
+                        true,
+                    )
+                    .await;
+                return Err(e);
+            }
+        };
+        // C2: when a profile is mounted, its ACL grant and the
+        // attenuated session grant are re-checked BEFORE the
+        // sealed state is loaded or imported (and again inside
+        // `import_profile_into`). A grant revoked during downtime
+        // therefore recovers nothing: no cookies, no localStorage.
+        if let Some(profile_id) = &rec.profile_id {
+            self.verify_profile_restore(&live_principal, session_id, profile_id, now)
+                .await?;
+        }
         let mut driver = self.factory.launch(&live_principal, &rec.engine).await?;
         if let Some(profile_id) = &rec.profile_id {
             let Some(provider) = self.profile_provider.clone() else {
@@ -1674,7 +1797,10 @@ where
                     return Err(SessionError::from(e));
                 }
             };
-            if let Err(e) = self.import_profile_into(&mut driver, &meta).await {
+            if let Err(e) = self
+                .import_profile_into(&mut driver, &meta, &live_principal, session_id, now)
+                .await
+            {
                 let _ = driver.close_driver().await;
                 return Err(e);
             }
