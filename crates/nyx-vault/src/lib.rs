@@ -157,8 +157,7 @@ impl std::fmt::Display for VaultError {
             VaultError::AlreadyInitialised => "credential vault already exists".to_string(),
             VaultError::Locked => "credential vault is locked".to_string(),
             VaultError::SealedOpenFailed => {
-                "sealed vault data failed to open (wrong passphrase or tampered data)"
-                    .to_string()
+                "sealed vault data failed to open (wrong passphrase or tampered data)".to_string()
             }
             VaultError::UnsupportedVersion(v) => {
                 format!("unsupported vault format version {v}")
@@ -234,14 +233,13 @@ struct VaultHeader {
 
 const HEADER_AAD: &[u8] = b"nyx-vault-v1\0header";
 
-fn derive_kek(passphrase: &str, salt: &[u8], params: KdfParams) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    let argon_params = Params::new(
-        params.m_cost_kib,
-        params.t_cost,
-        params.p_lanes,
-        Some(32),
-    )
-    .map_err(|e| VaultError::InvalidRequest(format!("invalid KDF parameters: {e}")))?;
+fn derive_kek(
+    passphrase: &str,
+    salt: &[u8],
+    params: KdfParams,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let argon_params = Params::new(params.m_cost_kib, params.t_cost, params.p_lanes, Some(32))
+        .map_err(|e| VaultError::InvalidRequest(format!("invalid KDF parameters: {e}")))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
     let mut out = Zeroizing::new(vec![0u8; 32]);
     argon
@@ -255,7 +253,13 @@ fn seal_with_key(key: &[u8], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Va
     let nonce_bytes = random_bytes(24);
     let nonce = XNonce::from_slice(&nonce_bytes);
     let ct = cipher
-        .encrypt(nonce, Payload { msg: plaintext, aad })
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .map_err(|_| VaultError::InvalidRequest("seal failed".to_string()))?;
     let mut out = nonce_bytes;
     out.extend_from_slice(&ct);
@@ -437,10 +441,7 @@ pub trait CredentialProvider: Send + Sync {
 #[async_trait]
 pub trait ProfileProvider: Send + Sync {
     /// Metadata for a profile by id or name (`None` = unknown).
-    async fn profile_meta(
-        &self,
-        id_or_name: &str,
-    ) -> Result<Option<ProfileMeta>, VaultError>;
+    async fn profile_meta(&self, id_or_name: &str) -> Result<Option<ProfileMeta>, VaultError>;
     /// Whether `principal` may mount this profile (owner principal
     /// bypass; otherwise owner-or-ACL).
     async fn profile_allows_mount(
@@ -449,10 +450,7 @@ pub trait ProfileProvider: Send + Sync {
         principal: &Principal,
     ) -> Result<bool, VaultError>;
     /// Unsealed storage-state bytes for a profile, when saved.
-    async fn load_profile_state(
-        &self,
-        profile_id: &str,
-    ) -> Result<Option<Vec<u8>>, VaultError>;
+    async fn load_profile_state(&self, profile_id: &str) -> Result<Option<Vec<u8>>, VaultError>;
     /// Seal and store storage-state bytes; returns snapshot version.
     async fn save_profile_state(
         &self,
@@ -504,10 +502,7 @@ impl<S: VaultStore + ?Sized> VaultService<S> {
 
     /// Whether the master key is currently held in memory.
     pub fn is_unlocked(&self) -> bool {
-        self.master
-            .lock()
-            .map(|g| g.is_some())
-            .unwrap_or(false)
+        self.master.lock().map(|g| g.is_some()).unwrap_or(false)
     }
 
     /// Lock: zeroise and drop the master key. Outstanding leases are
@@ -529,10 +524,7 @@ impl<S: VaultStore + ?Sized> VaultService<S> {
     }
 
     fn master_copy(&self) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-        let guard = self
-            .master
-            .lock()
-            .map_err(|_| VaultError::Locked)?;
+        let guard = self.master.lock().map_err(|_| VaultError::Locked)?;
         guard
             .as_ref()
             .map(|m| Zeroizing::new((**m).clone()))
@@ -543,8 +535,8 @@ impl<S: VaultStore + ?Sized> VaultService<S> {
         let Some(json) = self.store.get_vault_header().await? else {
             return Ok(None);
         };
-        let header: VaultHeader = serde_json::from_str(&json)
-            .map_err(|e| VaultError::InvalidHeader(e.to_string()))?;
+        let header: VaultHeader =
+            serde_json::from_str(&json).map_err(|e| VaultError::InvalidHeader(e.to_string()))?;
         if header.magic != VAULT_MAGIC {
             return Err(VaultError::InvalidHeader(
                 "bad magic in vault header".to_string(),
@@ -607,21 +599,19 @@ impl<S: VaultStore + ?Sized> VaultService<S> {
         self.store
             .put_vault_header(&Self::header_json(params, &salt, &wrapped), now)
             .await?;
-        *self
-            .master
-            .lock()
-            .map_err(|_| VaultError::Locked)? = Some(master);
+        *self.master.lock().map_err(|_| VaultError::Locked)? = Some(master);
         Ok(())
     }
 
     /// Unlock with the owner passphrase. Wrong passphrase and
     /// tampered header/wrapped key both fail `SealedOpenFailed`.
     pub async fn unlock(&self, passphrase: &str) -> Result<(), VaultError> {
-        let header = self.load_header().await?.ok_or(VaultError::NotInitialised)?;
-        let salt =
-            hex_decode(&header.kdf.salt_hex).ok_or(VaultError::SealedOpenFailed)?;
-        let wrapped =
-            hex_decode(&header.wrapped_master_hex).ok_or(VaultError::SealedOpenFailed)?;
+        let header = self
+            .load_header()
+            .await?
+            .ok_or(VaultError::NotInitialised)?;
+        let salt = hex_decode(&header.kdf.salt_hex).ok_or(VaultError::SealedOpenFailed)?;
+        let wrapped = hex_decode(&header.wrapped_master_hex).ok_or(VaultError::SealedOpenFailed)?;
         let params = KdfParams {
             m_cost_kib: header.kdf.m_cost_kib,
             t_cost: header.kdf.t_cost,
@@ -629,15 +619,13 @@ impl<S: VaultStore + ?Sized> VaultService<S> {
         };
         // Any KDF-param tamper surfaces identically to a wrong
         // passphrase: the failure mode must not become an oracle.
-        let kek = derive_kek(passphrase, &salt, params).map_err(|_| VaultError::SealedOpenFailed)?;
+        let kek =
+            derive_kek(passphrase, &salt, params).map_err(|_| VaultError::SealedOpenFailed)?;
         let master = unseal_with_key(&kek, HEADER_AAD, &wrapped)?;
         if master.len() != 32 {
             return Err(VaultError::SealedOpenFailed);
         }
-        *self
-            .master
-            .lock()
-            .map_err(|_| VaultError::Locked)? = Some(Zeroizing::new(master));
+        *self.master.lock().map_err(|_| VaultError::Locked)? = Some(Zeroizing::new(master));
         Ok(())
     }
 
@@ -731,10 +719,7 @@ impl<S: VaultStore + ?Sized> VaultService<S> {
 
     /// List secret references (describe-only). Owner-only at the
     /// management layer.
-    pub async fn list_secrets(
-        &self,
-        actor: &Principal,
-    ) -> Result<Vec<SecretDescribe>, VaultError> {
+    pub async fn list_secrets(&self, actor: &Principal) -> Result<Vec<SecretDescribe>, VaultError> {
         Self::require_owner(actor)?;
         Ok(self
             .store
@@ -776,8 +761,7 @@ impl<S: VaultStore + ?Sized> VaultService<S> {
         let context = secret_context(alias, key_name);
         let key = Zeroizing::new(subkey(&master, &context));
         let plaintext = unseal_with_key(&key, &context, &rec.sealed)?;
-        let value =
-            String::from_utf8(plaintext).map_err(|_| VaultError::SealedOpenFailed)?;
+        let value = String::from_utf8(plaintext).map_err(|_| VaultError::SealedOpenFailed)?;
         Ok(LeasedSecret {
             alias: alias.to_string(),
             key_name: key_name.to_string(),
@@ -827,31 +811,14 @@ impl<S: VaultStore + ?Sized> VaultService<S> {
     }
 
     /// Profile metadata by id or name (describe-only, works locked).
-    pub async fn profile_meta(
-        &self,
-        id_or_name: &str,
-    ) -> Result<Option<ProfileMeta>, VaultError> {
-        Ok(self
-            .store
-            .get_profile(id_or_name)
-            .await?
-            .as_ref()
-            .map(meta))
+    pub async fn profile_meta(&self, id_or_name: &str) -> Result<Option<ProfileMeta>, VaultError> {
+        Ok(self.store.get_profile(id_or_name).await?.as_ref().map(meta))
     }
 
     /// List profile metadata (owner-only at the management layer).
-    pub async fn list_profiles(
-        &self,
-        actor: &Principal,
-    ) -> Result<Vec<ProfileMeta>, VaultError> {
+    pub async fn list_profiles(&self, actor: &Principal) -> Result<Vec<ProfileMeta>, VaultError> {
         Self::require_owner(actor)?;
-        Ok(self
-            .store
-            .list_profiles()
-            .await?
-            .iter()
-            .map(meta)
-            .collect())
+        Ok(self.store.list_profiles().await?.iter().map(meta).collect())
     }
 
     /// Grant a principal mount access to a profile (owner-only).
@@ -930,10 +897,7 @@ impl<S: VaultStore + ?Sized> VaultService<S> {
         let context = profile_context(&rec.id);
         let key = Zeroizing::new(subkey(&master, &context));
         let sealed = seal_with_key(&key, &context, plaintext)?;
-        Ok(self
-            .store
-            .put_profile_state(&rec.id, &sealed, now)
-            .await?)
+        Ok(self.store.put_profile_state(&rec.id, &sealed, now).await?)
     }
 }
 
@@ -956,10 +920,7 @@ impl<S: VaultStore + Send + Sync + 'static> CredentialProvider for VaultService<
 
 #[async_trait]
 impl<S: VaultStore + Send + Sync + 'static> ProfileProvider for VaultService<S> {
-    async fn profile_meta(
-        &self,
-        id_or_name: &str,
-    ) -> Result<Option<ProfileMeta>, VaultError> {
+    async fn profile_meta(&self, id_or_name: &str) -> Result<Option<ProfileMeta>, VaultError> {
         self.profile_meta(id_or_name).await
     }
 
@@ -971,10 +932,7 @@ impl<S: VaultStore + Send + Sync + 'static> ProfileProvider for VaultService<S> 
         self.allows_mount(profile_id, principal).await
     }
 
-    async fn load_profile_state(
-        &self,
-        profile_id: &str,
-    ) -> Result<Option<Vec<u8>>, VaultError> {
+    async fn load_profile_state(&self, profile_id: &str) -> Result<Option<Vec<u8>>, VaultError> {
         self.load_profile_state(profile_id).await
     }
 

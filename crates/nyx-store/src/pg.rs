@@ -3112,18 +3112,12 @@ impl crate::VaultStore for PgStore {
         Ok(rows.iter().map(pg_vault_secret_row).collect())
     }
 
-    async fn delete_vault_secret(
-        &self,
-        alias: &str,
-        key_name: &str,
-    ) -> Result<bool, StoreError> {
-        let res = sqlx::query(
-            "DELETE FROM vault_secrets WHERE alias = $1 AND key_name = $2",
-        )
-        .bind(alias)
-        .bind(key_name)
-        .execute(&self.pool)
-        .await?;
+    async fn delete_vault_secret(&self, alias: &str, key_name: &str) -> Result<bool, StoreError> {
+        let res = sqlx::query("DELETE FROM vault_secrets WHERE alias = $1 AND key_name = $2")
+            .bind(alias)
+            .bind(key_name)
+            .execute(&self.pool)
+            .await?;
         Ok(res.rows_affected() > 0)
     }
 

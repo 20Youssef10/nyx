@@ -5800,8 +5800,7 @@ impl SqliteStore {
         let pool = self.pool.clone();
         let rec = rec.clone();
         self.retry_busy(|| async {
-            let origins_json =
-                serde_json::to_string(&rec.origins).unwrap_or_else(|_| "[]".into());
+            let origins_json = serde_json::to_string(&rec.origins).unwrap_or_else(|_| "[]".into());
             sqlx::query(
                 "INSERT INTO vault_secrets(alias, key_name, owner_principal_id, \
                  origins_json, sealed, fingerprint, created_at, updated_at) \
@@ -5869,13 +5868,12 @@ impl SqliteStore {
         let (alias, key_name) = (alias.to_string(), key_name.to_string());
         let hit = self
             .retry_busy(|| async {
-                let res = sqlx::query(
-                    "DELETE FROM vault_secrets WHERE alias = ?1 AND key_name = ?2",
-                )
-                .bind(&alias)
-                .bind(&key_name)
-                .execute(&pool)
-                .await?;
+                let res =
+                    sqlx::query("DELETE FROM vault_secrets WHERE alias = ?1 AND key_name = ?2")
+                        .bind(&alias)
+                        .bind(&key_name)
+                        .execute(&pool)
+                        .await?;
                 Ok::<u64, sqlx::Error>(res.rows_affected())
             })
             .await?;
@@ -5911,10 +5909,7 @@ impl SqliteStore {
     }
 
     /// Profile fetch by id or unique name.
-    pub async fn get_profile(
-        &self,
-        id_or_name: &str,
-    ) -> Result<Option<ProfileRecord>, StoreError> {
+    pub async fn get_profile(&self, id_or_name: &str) -> Result<Option<ProfileRecord>, StoreError> {
         let row = sqlx::query(
             "SELECT id, name, owner_principal_id, credentialed, \
              experimental_indexeddb, sealed_state, snapshot_version, created_at, \
@@ -5996,10 +5991,7 @@ impl SqliteStore {
     }
 
     /// Profile ACL principal ids.
-    pub async fn profile_principals(
-        &self,
-        profile_id: &str,
-    ) -> Result<Vec<String>, StoreError> {
+    pub async fn profile_principals(&self, profile_id: &str) -> Result<Vec<String>, StoreError> {
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT principal_id FROM profile_principals WHERE profile_id = ?1 \
              ORDER BY principal_id ASC",
@@ -6032,11 +6024,7 @@ impl VaultStore for SqliteStore {
     async fn list_vault_secrets(&self) -> Result<Vec<VaultSecretRecord>, StoreError> {
         SqliteStore::list_vault_secrets(self).await
     }
-    async fn delete_vault_secret(
-        &self,
-        alias: &str,
-        key_name: &str,
-    ) -> Result<bool, StoreError> {
+    async fn delete_vault_secret(&self, alias: &str, key_name: &str) -> Result<bool, StoreError> {
         SqliteStore::delete_vault_secret(self, alias, key_name).await
     }
     async fn create_profile(&self, rec: &ProfileRecord) -> Result<(), StoreError> {
@@ -7290,11 +7278,7 @@ impl VaultStore for AnyStore {
             AnyStore::Postgres(p) => VaultStore::list_vault_secrets(p).await,
         }
     }
-    async fn delete_vault_secret(
-        &self,
-        alias: &str,
-        key_name: &str,
-    ) -> Result<bool, StoreError> {
+    async fn delete_vault_secret(&self, alias: &str, key_name: &str) -> Result<bool, StoreError> {
         match self {
             AnyStore::Sqlite(s) => VaultStore::delete_vault_secret(s, alias, key_name).await,
             AnyStore::Postgres(p) => VaultStore::delete_vault_secret(p, alias, key_name).await,

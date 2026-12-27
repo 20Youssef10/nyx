@@ -59,9 +59,7 @@ fn agent() -> Principal {
 
 async fn harness(tag: &str) -> (Arc<VaultService<AnyStore>>, Arc<AnyStore>, PathBuf) {
     let db = temp_db(tag);
-    let store = Arc::new(AnyStore::Sqlite(
-        SqliteStore::connect(&db).await.unwrap(),
-    ));
+    let store = Arc::new(AnyStore::Sqlite(SqliteStore::connect(&db).await.unwrap()));
     store.init_schema().await.unwrap();
     let service = Arc::new(VaultService::new(Arc::clone(&store)));
     (service, store, db)
@@ -103,7 +101,10 @@ async fn seal_unseal_roundtrip_and_describe_only() {
     let wrong = svc
         .lease_credential("shop-admin", "password", "https://evil.example.test", T0)
         .await;
-    assert!(matches!(wrong, Err(VaultError::OriginMismatch)), "{wrong:?}");
+    assert!(
+        matches!(wrong, Err(VaultError::OriginMismatch)),
+        "{wrong:?}"
+    );
     let missing = svc
         .lease_credential("nope", "password", "https://shop.example.test", T0)
         .await;
@@ -288,9 +289,7 @@ async fn agent_principals_cannot_manage_vault() {
     );
     let err = svc.delete_secret(&agent(), "a", "k").await;
     assert!(matches!(err, Err(VaultError::PermissionDenied(_))));
-    let err = svc
-        .rotate_passphrase(&agent(), "x", FAST, T0)
-        .await;
+    let err = svc.rotate_passphrase(&agent(), "x", FAST, T0).await;
     assert!(matches!(err, Err(VaultError::PermissionDenied(_))));
     let err = svc.create_profile(&agent(), "p", false, false, T0).await;
     assert!(matches!(err, Err(VaultError::PermissionDenied(_))));
@@ -308,10 +307,7 @@ async fn profile_state_sealed_roundtrip() {
     assert!(profile.credentialed);
     assert!(!profile.experimental_indexeddb);
     // Nothing saved yet.
-    assert_eq!(
-        svc.load_profile_state(&profile.id).await.unwrap(),
-        None
-    );
+    assert_eq!(svc.load_profile_state(&profile.id).await.unwrap(), None);
     let state = br#"{"cookies":[{"name":"session","value":"SENTINEL-COOKIE-7"}],"local_storage":[{"origin":"https://shop.example.test","key":"cart","value":"3 items"}]}"#;
     let version = svc
         .save_profile_state(&profile.id, state, T0)
