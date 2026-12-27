@@ -628,7 +628,9 @@ impl SessionState {
 
     /// Parse a stored state string (unknown strings read as `Failed` so a
     /// corrupt row can never resurrect as actionable).
-    pub fn from_str(s: &str) -> Self {
+    /// Stored-string parser (named `from_stored` to avoid confusion
+    /// with the standard `FromStr` trait method — clippy agrees).
+    pub fn from_stored(s: &str) -> Self {
         match s {
             "active" => SessionState::Active,
             "paused" => SessionState::Paused,

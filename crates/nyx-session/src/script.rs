@@ -421,8 +421,11 @@ fn parse_block(lines: &[&str], pos: &mut usize, min_indent: usize) -> YamlResult
 /// String contents are preserved verbatim (escape-aware scan); already
 /// quoted keys/values pass through untouched.
 fn quote_flow_keys(s: &str) -> String {
+    // Tokenise flow YAML into JSON: quote bare words when they are
+    // mapping keys (`word:`) or mapping values (`: word`, `, word`),
+    // leaving already-quoted strings and numbers/bools/null alone.
     let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + 16);
+    let mut out = String::with_capacity(s.len() + 24);
     let mut i = 0usize;
     let mut in_str = false;
     let mut escaped = false;
@@ -446,41 +449,44 @@ fn quote_flow_keys(s: &str) -> String {
             i += 1;
             continue;
         }
-        if matches!(c, '{' | ',' | '[') {
-            // At a value/key boundary: decide whether the upcoming
-            // token is a mapping key (bare word + optional ws + ':').
-            if c == '{' || c == ',' {
-                let mut j = i + 1;
-                while j < bytes.len() && (bytes[j] as char).is_whitespace() {
-                    j += 1;
-                }
-                let key_start = j;
-                while j < bytes.len() {
-                    let kc = bytes[j] as char;
-                    if kc.is_ascii_alphanumeric() || matches!(kc, '_' | '-' | '.') {
-                        j += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if j > key_start {
-                    let mut k = j;
-                    while k < bytes.len() && (bytes[k] as char).is_whitespace() {
-                        k += 1;
-                    }
-                    if k < bytes.len() && bytes[k] == b':' {
-                        out.push(c);
-                        out.push_str(&s[i + 1..key_start]);
-                        out.push('"');
-                        out.push_str(&s[key_start..j]);
-                        out.push('"');
-                        i = j;
-                        continue;
-                    }
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '$') {
+            let start = i;
+            while i < bytes.len() {
+                let wc = bytes[i] as char;
+                if wc.is_ascii_alphanumeric() || matches!(wc, '_' | '-' | '.' | '$') {
+                    i += 1;
+                } else {
+                    break;
                 }
             }
-            out.push(c);
-            i += 1;
+            let word = &s[start..i];
+            // lookahead: what follows?
+            let mut j = i;
+            while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                j += 1;
+            }
+            let next = if j < bytes.len() {
+                bytes[j] as char
+            } else {
+                '\0'
+            };
+            // previous significant char in output (key position or value position)
+            let prev = out
+                .chars()
+                .rev()
+                .find(|ch| !ch.is_whitespace())
+                .unwrap_or('\0');
+            let is_key = next == ':';
+            let is_value = matches!(prev, ':' | ',' | '{' | '[');
+            let bare_ok =
+                matches!(word, "true" | "false" | "null" | "~") || word.parse::<f64>().is_ok();
+            if (is_key || is_value) && !bare_ok {
+                out.push('"');
+                out.push_str(word);
+                out.push('"');
+            } else {
+                out.push_str(word);
+            }
             continue;
         }
         out.push(c);

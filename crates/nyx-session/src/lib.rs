@@ -656,7 +656,7 @@ where
             id: rec.id.clone(),
             browser_kind: format!("{}-cdp", rec.engine),
             created_at: rfc3339(rec.created_at),
-            state: Some(SessionState::from_str(&rec.state)),
+            state: Some(SessionState::from_stored(&rec.state)),
             principal_id: Some(rec.principal_id.clone()),
             profile_id: rec.profile_id.clone(),
             engine: Some(rec.engine.clone()),
@@ -1006,7 +1006,7 @@ where
         let rec = self.load_owned(principal, &session_id).await?;
         let now = now_unix();
         // terminal states
-        match SessionState::from_str(&rec.state) {
+        match SessionState::from_stored(&rec.state) {
             SessionState::Closed | SessionState::Failed | SessionState::Closing => {
                 return Err(SessionError::Closed);
             }
@@ -1035,7 +1035,7 @@ where
             }
         }
         // idle TTL → paused → auto-resume on this touch (audited)
-        if SessionState::from_str(&rec.state) == SessionState::Paused
+        if SessionState::from_stored(&rec.state) == SessionState::Paused
             || now >= rec.last_active_at + rec.idle_ttl_s
         {
             let _ = self
