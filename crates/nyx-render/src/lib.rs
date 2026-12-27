@@ -36,8 +36,9 @@ pub struct Capabilities {
     pub intercept: bool,
     /// PDF printing.
     pub pdf: bool,
-    /// Persistent profiles (cookie + localStorage restore is the v1 claim;
-    /// the persistence mechanism itself is Spike S3).
+    /// Persistent profiles (cookie + localStorage storage-state
+    /// restore is the v1 claim — Batch 2 contract-proved on the
+    /// pinned build; IndexedDB restore is never claimed).
     pub profiles: bool,
     /// Browser runs in its own Linux network namespace whose only
     /// non-loopback path is the veth link to the host filtering proxy
@@ -254,6 +255,37 @@ pub trait BrowserRuntime {
         &mut self,
     ) -> impl std::future::Future<Output = Result<nyx_iface::ElementDump, RenderError>> + Send {
         async move { Err(RenderError::UnsupportedCapability("dom_dump_interactive")) }
+    }
+
+    /// Export the current storage state for profile persistence
+    /// (Batch 2): all cookies in the browser context plus the
+    /// localStorage of the current origin. The claimed mechanism
+    /// behind `Capabilities::profiles`; callers seal the result —
+    /// it is never logged or returned above the session layer.
+    fn export_storage_state(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<nyx_iface::StorageState, RenderError>> + Send
+    {
+        async move { Err(RenderError::UnsupportedCapability("export_storage_state")) }
+    }
+
+    /// Import cookies (CDP `Storage.setCookies`, below the trait).
+    fn import_cookies(
+        &mut self,
+        _cookies: &[nyx_iface::CookieRecord],
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("import_cookies")) }
+    }
+
+    /// Import localStorage entries for `origin`; the current page
+    /// must already be at that origin (the session layer navigates
+    /// through its gated path first).
+    fn import_local_storage(
+        &mut self,
+        _origin: &str,
+        _entries: &[nyx_iface::LocalStorageEntry],
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("import_local_storage")) }
     }
 }
 
@@ -2023,6 +2055,9 @@ impl ChromiumCdpRuntime {
             navigate: true,
             input: true,
             screenshot: true,
+            // Batch 2: cookie+localStorage storage-state export/import
+            // contract-proved in CI (session contract suite).
+            profiles: true,
             ..Capabilities::default()
         };
         rt.policy = cfg.policy;
@@ -2129,11 +2164,13 @@ impl ChromiumCdpRuntime {
             // `capabilities()`); input/screenshot claimed after the
             // Batch D spike actions legs passed (click counter, fill
             // value, wait_for delayed element, PNG screenshot —
-            // spike run 49431458593).
+            // spike run 49431458593). profiles claimed after the
+            // Batch 2 storage-state contract legs passed in CI.
             capabilities: Capabilities {
                 navigate: true,
                 input: true,
                 screenshot: true,
+                profiles: true,
                 ..Capabilities::default()
             },
             policy: cfg.policy,
@@ -3168,6 +3205,176 @@ impl BrowserRuntime for ChromiumCdpRuntime {
             };
             *self.last_dump.lock().unwrap_or_else(|e| e.into_inner()) = Some(dump.clone());
             Ok(dump)
+        }
+    }
+
+    fn export_storage_state(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<nyx_iface::StorageState, RenderError>> + Send
+    {
+        async move {
+            let page = self
+                .page
+                .as_ref()
+                .ok_or(RenderError::UnsupportedCapability("no page loaded"))?
+                .clone();
+            // Cookies (all contexts domains, incl. HttpOnly) via the
+            // CDP Storage domain below the trait.
+            use chromiumoxide::cdp::browser_protocol::storage::GetCookiesParams;
+            let res = page
+                .execute(GetCookiesParams::default())
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("getCookies: {e}")))?;
+            let mut cookies = Vec::with_capacity(res.cookies.len());
+            for c in &res.cookies {
+                // Field extraction via JSON: avoids depending on the
+                // generated enum spellings above the trait.
+                let v = serde_json::to_value(c).unwrap_or(serde_json::Value::Null);
+                let get = |k: &str| v.get(k).cloned().unwrap_or(serde_json::Value::Null);
+                let same_site = get("sameSite")
+                    .as_str()
+                    .map(str::to_string)
+                    .filter(|s| !s.is_empty());
+                cookies.push(nyx_iface::CookieRecord {
+                    name: get("name").as_str().unwrap_or_default().to_string(),
+                    value: get("value").as_str().unwrap_or_default().to_string(),
+                    domain: get("domain").as_str().unwrap_or_default().to_string(),
+                    path: get("path").as_str().unwrap_or_default().to_string(),
+                    expires: get("expires").as_f64().filter(|x| *x > 0.0),
+                    http_only: get("httpOnly").as_bool().unwrap_or(false),
+                    secure: get("secure").as_bool().unwrap_or(false),
+                    same_site,
+                });
+            }
+            // localStorage of the current origin (Nyx-authored JS
+            // below the trait; reads are data for the sealed store).
+            let script = r#"(() => {
+                const origin = location.origin;
+                const items = [];
+                try {
+                    for (let i = 0; i < localStorage.length; i++) {
+                        const k = localStorage.key(i);
+                        items.push({ key: k, value: localStorage.getItem(k) });
+                    }
+                } catch (e) { /* storage unavailable on this origin */ }
+                return { origin: origin, items: items };
+            })()"#;
+            let result = page
+                .evaluate(script)
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("localStorage export: {e}")))?;
+            let value = result.value().cloned().unwrap_or(serde_json::Value::Null);
+            let origin = value
+                .get("origin")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let mut local_storage = Vec::new();
+            if let Some(items) = value.get("items").and_then(|v| v.as_array()) {
+                for item in items {
+                    local_storage.push(nyx_iface::LocalStorageEntry {
+                        origin: origin.clone(),
+                        key: item
+                            .get("key")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        value: item
+                            .get("value")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                    });
+                }
+            }
+            Ok(nyx_iface::StorageState {
+                version: 1,
+                cookies,
+                local_storage,
+            })
+        }
+    }
+
+    fn import_cookies(
+        &mut self,
+        cookies: &[nyx_iface::CookieRecord],
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        let cookies = cookies.to_vec();
+        async move {
+            let page = self
+                .page
+                .as_ref()
+                .ok_or(RenderError::UnsupportedCapability("no page loaded"))?
+                .clone();
+            use chromiumoxide::cdp::browser_protocol::storage::SetCookiesParams;
+            let params_json: Vec<serde_json::Value> = cookies
+                .iter()
+                .map(|c| {
+                    let mut obj = serde_json::json!({
+                        "name": c.name,
+                        "value": c.value,
+                        "domain": c.domain,
+                        "path": c.path,
+                        "secure": c.secure,
+                        "httpOnly": c.http_only,
+                    });
+                    if let Some(expires) = c.expires {
+                        obj["expires"] = serde_json::json!(expires);
+                    }
+                    if let Some(same_site) = &c.same_site {
+                        obj["sameSite"] = serde_json::json!(same_site);
+                    }
+                    obj
+                })
+                .collect();
+            let params: SetCookiesParams =
+                serde_json::from_value(serde_json::json!({ "cookies": params_json }))
+                    .map_err(|e| RenderError::NavigationFailed(format!("setCookies params: {e}")))?;
+            page.execute(params)
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("setCookies: {e}")))?;
+            Ok(())
+        }
+    }
+
+    fn import_local_storage(
+        &mut self,
+        origin: &str,
+        entries: &[nyx_iface::LocalStorageEntry],
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        let origin = origin.to_string();
+        let entries = entries.to_vec();
+        async move {
+            let page = self
+                .page
+                .as_ref()
+                .ok_or(RenderError::UnsupportedCapability("no page loaded"))?
+                .clone();
+            let current = page.url().await.ok().flatten().unwrap_or_default();
+            let current_origin = match url::Url::parse(&current) {
+                Ok(u) => match u.port() {
+                    Some(p) => format!("{}://{}:{p}", u.scheme(), u.host_str().unwrap_or_default()),
+                    None => format!("{}://{}", u.scheme(), u.host_str().unwrap_or_default()),
+                },
+                Err(_) => String::new(),
+            };
+            if current_origin != origin {
+                return Err(RenderError::ElementNotFound(format!(
+                    "localStorage import requires the page at {origin} (currently {current_origin})"
+                )));
+            }
+            let items: Vec<serde_json::Value> = entries
+                .iter()
+                .map(|e| serde_json::json!({ "key": e.key, "value": e.value }))
+                .collect();
+            let items_json = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
+            let script = format!(
+                "(() => {{ const items = {items_json}; for (const it of items) localStorage.setItem(it.key, it.value); return 'ok'; }})()"
+            );
+            page.evaluate(script.as_str())
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("localStorage import: {e}")))?;
+            Ok(())
         }
     }
 }

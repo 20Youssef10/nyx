@@ -13,6 +13,7 @@ nyx-iface = { path = "../nyx-iface" }
 nyx-store = { path = "../nyx-store" }
 nyx-auth = { path = "../nyx-auth" }
 nyx-render = { path = "../nyx-render" }
+nyx-vault = { path = "../nyx-vault" }
 nyx-extract = { path = "../nyx-extract" }
 nyx-fetch = { path = "../nyx-fetch" }
 serde.workspace = true

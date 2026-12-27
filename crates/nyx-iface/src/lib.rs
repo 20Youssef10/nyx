@@ -939,6 +939,64 @@ pub struct ElementDump {
     pub dump_truncated: bool,
 }
 
+/// One cookie in a profile storage-state snapshot (Batch 2). Cookie
+/// values can carry session tokens: values live only inside sealed
+/// profile state at rest and are never logged by the session layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CookieRecord {
+    /// Cookie name.
+    pub name: String,
+    /// Cookie value.
+    pub value: String,
+    /// Cookie domain.
+    pub domain: String,
+    /// Cookie path.
+    pub path: String,
+    /// Expiry (unix seconds), when persistent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<f64>,
+    /// HttpOnly flag.
+    #[serde(default)]
+    pub http_only: bool,
+    /// Secure flag.
+    #[serde(default)]
+    pub secure: bool,
+    /// SameSite attribute (`"Lax"` | `"Strict"` | `"None"`), when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_site: Option<String>,
+}
+
+/// One localStorage entry in a profile storage-state snapshot,
+/// scoped to its exact origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LocalStorageEntry {
+    /// Exact origin (`scheme://host[:port]`) the entry belongs to.
+    pub origin: String,
+    /// Storage key.
+    pub key: String,
+    /// Storage value.
+    pub value: String,
+}
+
+/// Sealed profile snapshot payload (Batch 2 claim boundary: cookie
+/// + localStorage restore only; IndexedDB is experimental-only and
+/// is **not** part of this shape). Export captures all cookies plus
+/// the localStorage of the page's current origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct StorageState {
+    /// Snapshot format version (1).
+    pub version: u32,
+    /// Cookies across all domains in the browser context.
+    #[serde(default)]
+    pub cookies: Vec<CookieRecord>,
+    /// localStorage entries (current origin at export time).
+    #[serde(default)]
+    pub local_storage: Vec<LocalStorageEntry>,
+}
+
 /// One interactive session action.
 ///
 /// Legacy wire shapes stay valid: `Click{selector}` / `Fill{selector,

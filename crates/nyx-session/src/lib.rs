@@ -115,6 +115,10 @@ pub enum SessionError {
     ConfigurationRequired(String),
     /// Batch-2 class (credential/profile) not yet available: fail-closed.
     NotYetAvailable(String),
+    /// Vault failure (locked / not found / origin mismatch / sealed
+    /// open failure). Messages are fixed strings from `nyx-vault` —
+    /// never secret material.
+    Vault(nyx_vault::VaultError),
     /// Render adapter failure.
     Render(nyx_render::RenderError),
     /// Auth backend failure.
@@ -137,6 +141,7 @@ impl SessionError {
             SessionError::Expired(_) => "session_expired",
             SessionError::ConfigurationRequired(_) => "configuration_required",
             SessionError::NotYetAvailable(_) => "configuration_required",
+            SessionError::Vault(e) => e.code(),
             SessionError::Render(nyx_render::RenderError::BudgetExceeded(_)) => "budget_exceeded",
             SessionError::Render(nyx_render::RenderError::ElementNotFound(_)) => {
                 "element_not_found"
@@ -162,7 +167,8 @@ impl SessionError {
     pub fn status(&self) -> u16 {
         match self.code() {
             "not_found" => 404,
-            "authz_scope_missing" | "authn_failed" => 403,
+            "authz_scope_missing" | "authn_failed" | "credential_origin_mismatch"
+            | "credential_not_found" => 403,
             "configuration_required" => 503,
             "budget_exceeded" => 429,
             "storage_busy" => 503,
@@ -185,6 +191,7 @@ impl SessionError {
             SessionError::Expired(m) => m.clone(),
             SessionError::ConfigurationRequired(m) => m.clone(),
             SessionError::NotYetAvailable(m) => m.clone(),
+            SessionError::Vault(e) => e.to_string(),
             SessionError::Render(e) => e.to_string(),
             SessionError::Auth(e) => e.to_string(),
             SessionError::Store(e) => e.to_string(),
@@ -219,6 +226,12 @@ impl From<AuthError> for SessionError {
 impl From<nyx_store::StoreError> for SessionError {
     fn from(e: nyx_store::StoreError) -> Self {
         SessionError::Store(e)
+    }
+}
+
+impl From<nyx_vault::VaultError> for SessionError {
+    fn from(e: nyx_vault::VaultError) -> Self {
+        SessionError::Vault(e)
     }
 }
 
@@ -330,6 +343,36 @@ pub trait SessionDriver: Send {
     ) -> Result<serde_json::Value, nyx_render::RenderError>;
     /// Orderly close (attached runtimes close the connection only).
     async fn close_driver(&mut self) -> Result<(), nyx_render::RenderError>;
+    /// Export storage state for sealed profile persistence (Batch 2).
+    /// The result is sealed by the profile provider before it touches
+    /// the store; it is never logged here.
+    async fn export_storage_state(
+        &mut self,
+    ) -> Result<nyx_iface::StorageState, nyx_render::RenderError> {
+        Err(nyx_render::RenderError::UnsupportedCapability(
+            "export_storage_state",
+        ))
+    }
+    /// Import cookies into the browser context.
+    async fn import_cookies(
+        &mut self,
+        _cookies: &[nyx_iface::CookieRecord],
+    ) -> Result<(), nyx_render::RenderError> {
+        Err(nyx_render::RenderError::UnsupportedCapability(
+            "import_cookies",
+        ))
+    }
+    /// Import localStorage entries; the driver must currently be at
+    /// `origin` (the service navigates through its gated path first).
+    async fn import_local_storage(
+        &mut self,
+        _origin: &str,
+        _entries: &[nyx_iface::LocalStorageEntry],
+    ) -> Result<(), nyx_render::RenderError> {
+        Err(nyx_render::RenderError::UnsupportedCapability(
+            "import_local_storage",
+        ))
+    }
 }
 
 #[async_trait]
@@ -416,6 +459,27 @@ impl SessionDriver for nyx_render::ChromiumCdpRuntime {
     }
     async fn close_driver(&mut self) -> Result<(), nyx_render::RenderError> {
         self.close().await
+    }
+    async fn export_storage_state(
+        &mut self,
+    ) -> Result<nyx_iface::StorageState, nyx_render::RenderError> {
+        use nyx_render::BrowserRuntime as _;
+        self.export_storage_state().await
+    }
+    async fn import_cookies(
+        &mut self,
+        cookies: &[nyx_iface::CookieRecord],
+    ) -> Result<(), nyx_render::RenderError> {
+        use nyx_render::BrowserRuntime as _;
+        self.import_cookies(cookies).await
+    }
+    async fn import_local_storage(
+        &mut self,
+        origin: &str,
+        entries: &[nyx_iface::LocalStorageEntry],
+    ) -> Result<(), nyx_render::RenderError> {
+        use nyx_render::BrowserRuntime as _;
+        self.import_local_storage(origin, entries).await
     }
 }
 
@@ -591,6 +655,13 @@ pub struct SessionService<S: nyx_store::AuthStore + ?Sized> {
     /// Denied consequential-class attempts (Batch-2 classes + audit
     /// fail-closed refusals): counted, never silent (Gate B).
     denied_counter: AtomicU64,
+    /// Narrow vault lease surface (Batch 2): one-time origin-bound
+    /// credential leases only — no passphrase/KDF types cross this
+    /// edge. `None` = credential actions deny `configuration_required`.
+    credential_provider: Option<Arc<dyn nyx_vault::CredentialProvider>>,
+    /// Profile mount/state surface (Batch 2). `None` = profile mounts
+    /// deny fail-closed (Batch 1 posture).
+    profile_provider: Option<Arc<dyn nyx_vault::ProfileProvider>>,
 }
 
 /// Type-erased session service handle carried by surfaces (nyx-mcp /
@@ -639,7 +710,23 @@ where
             config,
             live: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             denied_counter: AtomicU64::new(0),
+            credential_provider: None,
+            profile_provider: None,
         }
+    }
+
+    /// Attach the Batch 2 vault surfaces (credential leases +
+    /// profiles). Hosts build one unlocked `nyx_vault::VaultService`
+    /// (owner unlock at startup) and pass it as both providers;
+    /// hosts without it keep honest fail-closed denials.
+    pub fn with_vault_providers(
+        mut self,
+        credentials: Arc<dyn nyx_vault::CredentialProvider>,
+        profiles: Arc<dyn nyx_vault::ProfileProvider>,
+    ) -> Self {
+        self.credential_provider = Some(credentials);
+        self.profile_provider = Some(profiles);
+        self
     }
 
     /// Count of fail-closed denials in this process (metrics surface).
@@ -747,6 +834,126 @@ where
         }
     }
 
+    /// Profile-mount denial at create: counted + fail-closed audited.
+    /// If the deny-row append itself fails, `AuditUnavailable`
+    /// supersedes (the mount is denied either way — E2 semantics).
+    async fn deny_profile_mount(
+        &self,
+        principal_id: &str,
+        profile_ref: &str,
+        reason: &str,
+        now: i64,
+        err: SessionError,
+    ) -> SessionError {
+        self.denied_counter.fetch_add(1, Ordering::Relaxed);
+        match self
+            .audit_row(
+                principal_id,
+                "session.profile.mount",
+                profile_ref,
+                "deny",
+                serde_json::json!({ "profile": profile_ref, "reason": reason }),
+                now,
+                true,
+            )
+            .await
+        {
+            Ok(()) => err,
+            Err(e) => e,
+        }
+    }
+
+    /// Import a sealed profile snapshot into a fresh driver (Batch 2
+    /// mount + crash recovery): cookies via CDP, then per-origin
+    /// localStorage behind a gated navigation to each origin. The
+    /// import navigations are mount overhead and are not charged to
+    /// `budget.pages` (documented v0 semantics).
+    async fn import_profile_into(
+        &self,
+        driver: &mut Box<dyn SessionDriver>,
+        meta: &nyx_vault::ProfileMeta,
+    ) -> Result<(), SessionError> {
+        let Some(provider) = self.profile_provider.clone() else {
+            return Err(SessionError::ScopeMissing(
+                scopes::PROFILE_MOUNT.to_string(),
+            ));
+        };
+        let Some(bytes) = provider.load_profile_state(&meta.id).await? else {
+            return Ok(());
+        };
+        let state: nyx_iface::StorageState = serde_json::from_slice(&bytes).map_err(|_| {
+            SessionError::InvalidRequest(
+                "sealed profile state is not a valid storage-state snapshot".to_string(),
+            )
+        })?;
+        if !state.cookies.is_empty() {
+            driver.import_cookies(&state.cookies).await?;
+        }
+        // Group localStorage by origin, first-seen order preserved.
+        let mut origins: Vec<String> = Vec::new();
+        for entry in &state.local_storage {
+            if !origins.contains(&entry.origin) {
+                origins.push(entry.origin.clone());
+            }
+        }
+        for origin in &origins {
+            let entries: Vec<nyx_iface::LocalStorageEntry> = state
+                .local_storage
+                .iter()
+                .filter(|e| &e.origin == origin)
+                .cloned()
+                .collect();
+            driver.navigate(&format!("{origin}/")).await?;
+            driver.import_local_storage(origin, &entries).await?;
+        }
+        Ok(())
+    }
+
+    /// Export + seal the live session's storage state into its
+    /// profile (close-save and checkpoint). Fail-closed audit
+    /// (`session.profile.save`) precedes the export; a locked vault
+    /// or adapter failure aborts the save typed and the caller keeps
+    /// the session.
+    async fn save_profile_state(
+        &self,
+        actor: &Principal,
+        session_id: &str,
+        profile_id: &str,
+        basis: &str,
+        now: i64,
+    ) -> Result<i64, SessionError> {
+        let Some(provider) = self.profile_provider.clone() else {
+            return Err(SessionError::ConfigurationRequired(
+                "profile provider is not configured on this host".to_string(),
+            ));
+        };
+        self.audit_row(
+            &actor.id,
+            "session.profile.save",
+            session_id,
+            "allow",
+            serde_json::json!({
+                "session_id": session_id,
+                "profile_id": profile_id,
+                "basis": basis,
+            }),
+            now,
+            true,
+        )
+        .await?;
+        let state = {
+            let mut live = self.live.lock().await;
+            let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
+            entry.driver.export_storage_state().await?
+        };
+        let bytes = serde_json::to_vec(&state).map_err(|e| {
+            SessionError::InvalidRequest(format!("storage-state encode failed: {e}"))
+        })?;
+        Ok(provider
+            .save_profile_state(profile_id, &bytes, now)
+            .await?)
+    }
+
     /// Create a session: caps, TTL ceilings, grant attenuation, driver
     /// launch/attach, audit. Consequential classes (cdp attach) fail
     /// closed on audit-append failure *before* the driver is built.
@@ -766,13 +973,8 @@ where
                 SUPPORTED_ENGINES.join(", ")
             )));
         }
-        // Batch-2 class: profile mount fails closed until the vault lands.
-        if req.profile.is_some() {
-            self.denied_counter.fetch_add(1, Ordering::Relaxed);
-            return Err(SessionError::ScopeMissing(
-                scopes::PROFILE_MOUNT.to_string(),
-            ));
-        }
+        // Profile mounts resolve below (Batch 2 consequential class:
+        // scope + ACL + fail-closed audit before any driver builds).
 
         // TTL ceilings: owner uncapped; others clamped to defaults.
         let is_owner = principal.kind == nyx_iface::PrincipalKind::Owner;
@@ -826,6 +1028,118 @@ where
         let session_id = format!("ses_{}", random_hex(10));
         let is_attach = req.cdp_endpoint.is_some();
 
+        // --- profile mount consequential class (Batch 2, Gate B) ---
+        // Grant-gated (`profile:mount`), ACL-checked, fail-closed
+        // audit *before* the driver is built. Credentialed profiles
+        // NEVER mount over external CDP endpoints (hard deny).
+        // Denial reasons stay inside the audit detail (the caller's
+        // own trail); the returned error is the same ScopeMissing for
+        // unknown/ACL/scope failures — no existence oracle.
+        let mut profile_meta: Option<nyx_vault::ProfileMeta> = None;
+        if let Some(profile_ref) = &req.profile {
+            let Some(provider) = self.profile_provider.clone() else {
+                self.denied_counter.fetch_add(1, Ordering::Relaxed);
+                return Err(SessionError::ScopeMissing(
+                    scopes::PROFILE_MOUNT.to_string(),
+                ));
+            };
+            if require_scope(principal, scopes::PROFILE_MOUNT).is_err() {
+                let err = self
+                    .deny_profile_mount(
+                        &principal.id,
+                        profile_ref,
+                        "missing_scope",
+                        now,
+                        SessionError::ScopeMissing(scopes::PROFILE_MOUNT.to_string()),
+                    )
+                    .await;
+                return Err(err);
+            }
+            let meta = match provider.profile_meta(profile_ref).await {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    let err = self
+                        .deny_profile_mount(
+                            &principal.id,
+                            profile_ref,
+                            "profile_not_found",
+                            now,
+                            SessionError::ScopeMissing(scopes::PROFILE_MOUNT.to_string()),
+                        )
+                        .await;
+                    return Err(err);
+                }
+                Err(e) => {
+                    let err = self
+                        .deny_profile_mount(
+                            &principal.id,
+                            profile_ref,
+                            "profile_lookup_failed",
+                            now,
+                            SessionError::Vault(e),
+                        )
+                        .await;
+                    return Err(err);
+                }
+            };
+            match provider.profile_allows_mount(&meta.id, principal).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let err = self
+                        .deny_profile_mount(
+                            &principal.id,
+                            profile_ref,
+                            "acl_denied",
+                            now,
+                            SessionError::ScopeMissing(scopes::PROFILE_MOUNT.to_string()),
+                        )
+                        .await;
+                    return Err(err);
+                }
+                Err(e) => {
+                    let err = self
+                        .deny_profile_mount(
+                            &principal.id,
+                            profile_ref,
+                            "acl_lookup_failed",
+                            now,
+                            SessionError::Vault(e),
+                        )
+                        .await;
+                    return Err(err);
+                }
+            }
+            if req.cdp_endpoint.is_some() && meta.credentialed {
+                let err = self
+                    .deny_profile_mount(
+                        &principal.id,
+                        profile_ref,
+                        "credentialed_profile_cdp_denied",
+                        now,
+                        SessionError::ScopeMissing(scopes::SESSION_CDP.to_string()),
+                    )
+                    .await;
+                return Err(err);
+            }
+            // Fail-closed allow audit BEFORE the driver is built.
+            self.audit_row(
+                &principal.id,
+                "session.profile.mount",
+                &session_id,
+                "allow",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "profile_id": meta.id,
+                    "credentialed": meta.credentialed,
+                    "grant": format!("scope:{}", scopes::PROFILE_MOUNT),
+                }),
+                now,
+                true,
+            )
+            .await?;
+            profile_meta = Some(meta);
+        }
+
         // --- cdp attach consequential class (FR-21, Gate B) ---
         if let Some(endpoint) = &req.cdp_endpoint {
             // scope first (owner passes implicitly by design)
@@ -878,7 +1192,7 @@ where
             principal_id: principal.id.clone(),
             state: "active".to_string(),
             engine: engine.to_string(),
-            profile_id: None,
+            profile_id: profile_meta.as_ref().map(|m| m.id.clone()),
             budget: nyx_store::SessionBudgetRecord {
                 pages: budget.pages,
                 minutes: budget.minutes,
@@ -903,14 +1217,24 @@ where
             scopes::SESSION_CDP,
             scopes::NET_PRIVATE,
             scopes::ROBOTS_OVERRIDE,
+            scopes::CREDENTIAL_USE,
+            scopes::PROFILE_MOUNT,
         ];
         for scope in wanted {
             if require_scope(principal, scope).is_ok() {
+                let constraint_json = if scope == scopes::PROFILE_MOUNT {
+                    match &profile_meta {
+                        Some(m) => serde_json::json!({ "profile_id": m.id }).to_string(),
+                        None => "{}".to_string(),
+                    }
+                } else {
+                    "{}".to_string()
+                };
                 let grant = nyx_store::SessionGrantRecord {
                     session_id: session_id.clone(),
                     principal_id: principal.id.clone(),
                     scope: scope.to_string(),
-                    constraint_json: "{}".to_string(),
+                    constraint_json,
                     issued_at: now,
                     expires_at: 0,
                     revoked_at: None,
@@ -936,11 +1260,22 @@ where
             }
         }
 
-        let driver = if let Some(endpoint) = &req.cdp_endpoint {
+        let mut driver = if let Some(endpoint) = &req.cdp_endpoint {
             self.factory.attach(endpoint, principal).await?
         } else {
             self.factory.launch(principal, engine).await?
         };
+        // Profile import (Batch 2): sealed snapshot → fresh driver.
+        // Failure closes the driver and fails the session row — a
+        // half-mounted profile is never left actionable.
+        if let Some(meta) = &profile_meta {
+            if let Err(e) = self.import_profile_into(&mut driver, meta).await {
+                let _ = driver.close_driver().await;
+                let _ = self.store.set_session_state(&session_id, "failed", now).await;
+                let _ = self.store.revoke_session_grant(&session_id, None, now).await;
+                return Err(e);
+            }
+        }
         self.live.lock().await.insert(
             session_id.clone(),
             LiveSession {
@@ -961,6 +1296,7 @@ where
                 "session_id": session_id,
                 "engine": engine,
                 "attached": is_attach,
+                "profile_id": profile_meta.as_ref().map(|m| m.id.clone()),
                 "pages_cap": budget.pages,
                 "minutes_cap": budget.minutes,
                 "idle_ttl_s": idle_ttl,
@@ -1131,7 +1467,7 @@ where
         &self,
         principal: &Principal,
         session_id: &str,
-        _req: &CloseSessionRequest,
+        req: &CloseSessionRequest,
     ) -> Result<SessionSummary, SessionError> {
         require_scope(principal, scopes::SESSION).map_err(SessionError::from)?;
         let rec = self
@@ -1144,6 +1480,18 @@ where
         };
         let now = now_unix();
         let was_closed = rec.state == "closed";
+        // Profile save on close (Batch 2): export + seal BEFORE the
+        // driver closes; failure aborts the close typed (session
+        // stays live for retry/discard). Idempotent closes never
+        // re-save (the driver is gone).
+        let mut saved_profile = false;
+        if !was_closed && req.save_profile {
+            if let Some(profile_id) = rec.profile_id.clone() {
+                self.save_profile_state(principal, session_id, &profile_id, "close", now)
+                    .await?;
+                saved_profile = true;
+            }
+        }
         if !was_closed {
             if let Some(mut live) = self.live.lock().await.remove(session_id) {
                 let _ = live.driver.close_driver().await;
@@ -1167,7 +1515,7 @@ where
         Ok(SessionSummary {
             id: session_id.to_string(),
             actions_run: rec.actions_run.max(0) as u32,
-            save_profile: false,
+            save_profile: saved_profile,
         })
     }
 
@@ -1230,7 +1578,9 @@ where
             .close_session(
                 principal,
                 &info.id,
-                &nyx_iface::CloseSessionRequest::default(),
+                &nyx_iface::CloseSessionRequest {
+                    save_profile: script.create.save_profile_on_close,
+                },
             )
             .await;
         Ok((info, results))
@@ -1335,6 +1685,43 @@ where
             }
         }
 
+        // Profile-bound sessions re-check `profile:mount` per action
+        // (Batch 1 machinery: live principal + live session grant +
+        // ACL re-read), so mid-session revocation is effective on the
+        // very next action.
+        if let Some(profile_id) = rec.profile_id.clone() {
+            let granted = self
+                .grant_allows(session_id, &live, scopes::PROFILE_MOUNT, now)
+                .await?
+                .is_some();
+            let acl_ok = match &self.profile_provider {
+                Some(provider) => provider
+                    .profile_allows_mount(&profile_id, &live)
+                    .await
+                    .map_err(SessionError::from)?,
+                None => false,
+            };
+            if !granted || !acl_ok {
+                self.denied_counter.fetch_add(1, Ordering::Relaxed);
+                return self
+                    .deny(
+                        actor,
+                        session_id,
+                        kind,
+                        &payload,
+                        &args_hash,
+                        "authz_scope_missing",
+                        "profile:mount grant required or revoked (per-action re-check)",
+                        origin,
+                        now,
+                        rec,
+                        started,
+                        true,
+                    )
+                    .await;
+            }
+        }
+
         // consequential class: evaluate
         if action.is_consequential_evaluate() {
             return self
@@ -1369,6 +1756,16 @@ where
         // the audit basis on navigate.
         let scopes_used: Vec<String> = vec![scopes::SESSION.to_string()];
         let basis = "scope:session".to_string();
+
+        // Checkpoint on a profile-bound session seals a fresh profile
+        // snapshot first (crash-replay boundary, architecture §3.4);
+        // the checkpoint action itself then runs as a marker.
+        if matches!(action, SessionAction::Checkpoint { .. }) {
+            if let Some(profile_id) = rec.profile_id.clone() {
+                self.save_profile_state(actor, session_id, &profile_id, "checkpoint", now)
+                    .await?;
+            }
+        }
 
         // run it
         let outcome = self.run_action(actor, session_id, action).await;
