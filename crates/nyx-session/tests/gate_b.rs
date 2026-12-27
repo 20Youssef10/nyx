@@ -892,10 +892,7 @@ async fn ttl_and_caps_enforced() {
             &agent,
             &act_req(
                 &info2.id,
-                vec![
-                    nav("https://example.test/a"),
-                    nav("https://example.test/b"),
-                ],
+                vec![nav("https://example.test/a"), nav("https://example.test/b")],
             ),
         )
         .await

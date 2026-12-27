@@ -1065,14 +1065,7 @@ where
             // cannot overshoot the cap between store touches.
             let pages_used_before = rec.pages_used + pages_delta;
             let result = self
-                .execute_one(
-                    principal,
-                    &session_id,
-                    &rec,
-                    action,
-                    now,
-                    pages_used_before,
-                )
+                .execute_one(principal, &session_id, &rec, action, now, pages_used_before)
                 .await;
             match result {
                 Ok(r) => {
