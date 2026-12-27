@@ -345,7 +345,7 @@ pub fn router() -> Router {
 // `router_with_state` / `serve`.
 // ---------------------------------------------------------------------------
 
-use std::path::Path as StdPath;
+use std::path::{Path as StdPath, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -3029,7 +3029,7 @@ pub fn attach_default_sessions(mut state: AppState) -> AppState {
             for name in ["chromium", "google-chrome", "chromium-browser", "chrome"] {
                 if let Ok(path) = std::env::var("PATH") {
                     for dir in path.split(':') {
-                        let candidate = Path::new(dir).join(name);
+                        let candidate = StdPath::new(dir).join(name);
                         if candidate.exists() {
                             return Some(candidate);
                         }
@@ -3048,15 +3048,11 @@ pub fn attach_default_sessions(mut state: AppState) -> AppState {
     if let Ok(hosts) = std::env::var("NYX_SESSION_ALLOW_LOOPBACK") {
         for host in hosts.split(',').map(str::trim).filter(|h| !h.is_empty()) {
             for scheme in ["http", "https"] {
-                factory.private_grants.push(nyx_render::RenderGrant {
-                    scheme: scheme.to_string(),
-                    host: host.to_string(),
-                    port: None,
-                    reason: format!(
-                        "serve session loopback grant principal {}",
-                        "serve-host"
-                    ),
-                });
+                factory.private_grants.push(nyx_session::loopback_grant(
+                    scheme,
+                    host,
+                    "serve-host",
+                ));
             }
         }
     }

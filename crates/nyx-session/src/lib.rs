@@ -432,6 +432,22 @@ impl SessionDriver for nyx_render::ChromiumCdpRuntime {
     }
 }
 
+/// Exact-host loopback render grant helper for host personalities
+/// (serve/CLI) that configure fixture grants without depending on
+/// nyx-render directly (dependency-direction rule).
+pub fn loopback_grant(
+    scheme: &str,
+    host: &str,
+    principal_label: &str,
+) -> nyx_render::RenderGrant {
+    nyx_render::RenderGrant {
+        scheme: scheme.to_string(),
+        host: host.to_string(),
+        port: None,
+        reason: format!("session loopback grant principal {principal_label}"),
+    }
+}
+
 /// Builds a fresh driver for a new session (launch or CDP attach).
 #[async_trait]
 pub trait SessionDriverFactory: Send + Sync {
