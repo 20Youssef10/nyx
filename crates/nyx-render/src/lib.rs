@@ -3208,6 +3208,7 @@ impl BrowserRuntime for ChromiumCdpRuntime {
         }
     }
 
+    #[allow(clippy::manual_async_fn)]
     fn export_storage_state(
         &mut self,
     ) -> impl std::future::Future<Output = Result<nyx_iface::StorageState, RenderError>> + Send
@@ -3222,8 +3223,7 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                     let browser = self
                         .browser
                         .as_ref()
-                        .ok_or(RenderError::UnsupportedCapability("no browser"))?
-                        .clone();
+                        .ok_or(RenderError::UnsupportedCapability("no browser"))?;
                     let page = browser
                         .new_page("about:blank")
                         .await
@@ -3324,8 +3324,7 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                     let browser = self
                         .browser
                         .as_ref()
-                        .ok_or(RenderError::UnsupportedCapability("no browser"))?
-                        .clone();
+                        .ok_or(RenderError::UnsupportedCapability("no browser"))?;
                     let page = browser
                         .new_page("about:blank")
                         .await
@@ -3383,8 +3382,7 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                     let browser = self
                         .browser
                         .as_ref()
-                        .ok_or(RenderError::UnsupportedCapability("no browser"))?
-                        .clone();
+                        .ok_or(RenderError::UnsupportedCapability("no browser"))?;
                     let page = browser
                         .new_page("about:blank")
                         .await
