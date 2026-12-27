@@ -716,6 +716,7 @@ where
 
     /// Append an audit row (consequential-aware): `fail_closed = true`
     /// turns an append failure into `AuditUnavailable` (caller refuses).
+    #[allow(clippy::too_many_arguments)]
     async fn audit_row(
         &self,
         principal_id: &str,
