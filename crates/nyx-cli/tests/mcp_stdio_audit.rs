@@ -99,7 +99,6 @@ async fn stdio_principal_resolution_success_and_failure_are_audited() {
 /// code inspection + the `tty_required` detail string in source).
 #[tokio::test]
 async fn stdio_principal_revoked_and_owner_via_agent_are_audited() {
-    use nyx_store::AuthStore as _;
     let db = temp_db("stdio-revoked");
     let store = Arc::new(Store::connect(&db).await.unwrap());
     store.init_schema().await.unwrap();
@@ -120,7 +119,7 @@ async fn stdio_principal_revoked_and_owner_via_agent_are_audited() {
         .unwrap();
 
     // Revoked branch: revoke, then resolution must fail + audit.
-    auth.revoke_principal(&owner, &created.id, T0 + 1)
+    auth.revoke_principal(&owner, &created.principal.id, T0 + 1)
         .await
         .unwrap();
     let err = nyx_cli::mcp_principal(&db, Some("doomed-agent"), false).await;
@@ -129,7 +128,7 @@ async fn stdio_principal_revoked_and_owner_via_agent_are_audited() {
     assert!(
         rows.iter().any(|r| r.action == "authn.failure"
             && r.target == "mcp.stdio"
-            && r.principal_id == created.id
+            && r.principal_id == created.principal.id
             && r.detail_json.contains("\"reason\":\"revoked\"")),
         "revoked stdio failure audited: {rows:?}"
     );
