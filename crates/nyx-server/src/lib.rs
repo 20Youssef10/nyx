@@ -748,8 +748,8 @@ pub struct ProfileGrantRequest {
 }
 
 fn vault_err(op: &str, e: nyx_vault::VaultError) -> ApiErrorResponse {
-    match &e {
-        nyx_vault::VaultError::Store(s) => err(op, JobError::Store(s.clone())),
+    match e {
+        nyx_vault::VaultError::Store(s) => err(op, JobError::Store(s)),
         nyx_vault::VaultError::NotFound => not_found(op, "vault secret or profile"),
         nyx_vault::VaultError::PermissionDenied(_) => err(
             op,
@@ -757,11 +757,13 @@ fn vault_err(op: &str, e: nyx_vault::VaultError) -> ApiErrorResponse {
                 scope: "owner".to_string(),
             }),
         ),
-        _ if e.code() == "configuration_required" => {
-            err(op, JobError::ConfigurationRequired(e.to_string()))
+        other if other.code() == "configuration_required" => {
+            err(op, JobError::ConfigurationRequired(other.to_string()))
         }
-        _ if e.code() == "invalid_request" => err(op, JobError::InvalidRequest(e.to_string())),
-        _ => err(op, JobError::Internal(e.to_string())),
+        other if other.code() == "invalid_request" => {
+            err(op, JobError::InvalidRequest(other.to_string()))
+        }
+        other => err(op, JobError::Internal(other.to_string())),
     }
 }
 
@@ -3480,7 +3482,7 @@ pub async fn attach_default_sessions(mut state: AppState) -> AppState {
             eprintln!("warning: nyx serve: vault remains locked: {e}");
         }
     }
-    let credentials: Arc<dyn nyx_vault::CredentialProvider> = Arc::clone(&vault);
+    let credentials: Arc<dyn nyx_vault::CredentialProvider> = vault.clone();
     let profiles: Arc<dyn nyx_vault::ProfileProvider> = vault;
     let service: Arc<nyx_session::SessionService<AnyStore>> = Arc::new(
         nyx_session::SessionService::new(

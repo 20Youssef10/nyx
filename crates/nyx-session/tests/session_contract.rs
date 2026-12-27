@@ -253,8 +253,8 @@ async fn service_with_browser_and_vault(
         )
         .await
         .unwrap();
-    let credentials: Arc<dyn nyx_vault::CredentialProvider> = Arc::clone(&vault);
-    let profiles: Arc<dyn nyx_vault::ProfileProvider> = Arc::clone(&vault);
+    let credentials: Arc<dyn nyx_vault::CredentialProvider> = vault.clone();
+    let profiles: Arc<dyn nyx_vault::ProfileProvider> = vault.clone();
     let service = Arc::new(
         SessionService::new(
             Arc::clone(&store),

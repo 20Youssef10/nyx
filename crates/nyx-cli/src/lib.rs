@@ -2361,7 +2361,7 @@ pub async fn session_service_for_cli(
         }
     }
     let credentials: std::sync::Arc<dyn nyx_vault::CredentialProvider> =
-        std::sync::Arc::clone(&vault);
+        vault.clone();
     let profiles: std::sync::Arc<dyn nyx_vault::ProfileProvider> = vault;
     let service = std::sync::Arc::new(
         nyx_session::SessionService::new(
@@ -2407,18 +2407,20 @@ pub async fn session_run_cli(
 }
 
 fn vault_cli_error(e: nyx_vault::VaultError) -> PlatformCliError {
-    match &e {
-        nyx_vault::VaultError::Store(s) => PlatformCliError::Store(s.clone()),
-        nyx_vault::VaultError::PermissionDenied(_) => {
-            PlatformCliError::Auth(nyx_auth::AuthError::ScopeMissing {
+    match e {
+        nyx_vault::VaultError::Store(s) => PlatformCliError::Store(s),
+        nyx_vault::VaultError::PermissionDenied(_) => PlatformCliError::Auth(
+            nyx_auth::AuthError::ScopeMissing {
                 scope: "owner".to_string(),
-            })
+            },
+        ),
+        nyx_vault::VaultError::NotFound => {
+            PlatformCliError::Target("vault secret or profile not found".to_string())
         }
-        nyx_vault::VaultError::NotFound => PlatformCliError::Target(e.to_string()),
-        _ if e.code() == "configuration_required" => {
-            PlatformCliError::ConfigRequired(e.to_string())
+        other if other.code() == "configuration_required" => {
+            PlatformCliError::ConfigRequired(other.to_string())
         }
-        _ => PlatformCliError::Message(e.to_string()),
+        other => PlatformCliError::Message(other.to_string()),
     }
 }
 

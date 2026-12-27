@@ -467,9 +467,7 @@ fn session_err(op: &str, e: nyx_session::SessionError) -> CallToolResult {
         }
         nyx_session::SessionError::Render(_) => JobError::Internal(e.detail().message.clone()),
         nyx_session::SessionError::Vault(v) => match v.code() {
-            "configuration_required" => {
-                JobError::ConfigurationRequired(e.detail().message.clone())
-            }
+            "configuration_required" => JobError::ConfigurationRequired(e.detail().message.clone()),
             "authz_scope_missing" => JobError::Auth(nyx_auth::AuthError::ScopeMissing {
                 scope: "owner".to_string(),
             }),

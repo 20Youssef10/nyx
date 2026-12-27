@@ -276,8 +276,8 @@ async fn harness(unlock_vault: bool) -> Harness {
     } else {
         vault.lock();
     }
-    let credentials: Arc<dyn CredentialProvider> = Arc::clone(&vault);
-    let profiles: Arc<dyn nyx_vault::ProfileProvider> = Arc::clone(&vault);
+    let credentials: Arc<dyn CredentialProvider> = vault.clone();
+    let profiles: Arc<dyn nyx_vault::ProfileProvider> = vault.clone();
     let config = SessionConfig {
         cdp_allowlist: vec!["wss://cdp.example.test:9222".to_string()],
         ..SessionConfig::default()
