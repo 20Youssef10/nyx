@@ -346,7 +346,8 @@ pub trait SessionDriver: Send {
 impl SessionDriver for nyx_render::ChromiumCdpRuntime {
     async fn navigate(&mut self, url: &str) -> Result<String, nyx_render::RenderError> {
         use nyx_render::BrowserRuntime as _;
-        self.navigate(url).await?;
+        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::navigate(self, url)
+            .await?;
         Ok(self.page_url().await.unwrap_or_else(|| url.to_string()))
     }
     async fn current_url(&self) -> Option<String> {
@@ -385,7 +386,7 @@ impl SessionDriver for nyx_render::ChromiumCdpRuntime {
     }
     async fn hover(&mut self, target: &Target) -> Result<(), nyx_render::RenderError> {
         use nyx_render::BrowserRuntime as _;
-        self.hover(target).await
+        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::hover(self, target).await
     }
     async fn scroll(
         &mut self,
@@ -578,7 +579,7 @@ impl Default for SessionConfig {
 }
 
 /// The session platform service (Gate B enforcement point).
-pub struct SessionService<S> {
+pub struct SessionService<S: nyx_store::AuthStore + ?Sized> {
     store: Arc<S>,
     auth: Arc<PrincipalService<S>>,
     audit: Arc<dyn AuditSink>,
@@ -1035,7 +1036,7 @@ where
             let result = self
                 .execute_one(principal, &session_id, &rec, action, now)
                 .await;
-            match &result {
+            match result {
                 Ok(r) => {
                     if r.action == "navigate" {
                         pages_delta += 1;
