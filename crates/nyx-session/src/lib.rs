@@ -22,6 +22,8 @@
 //! [`nyx_store::SessionStore::put_snapshot_attributed`] carrying the
 //! session id and creating principal id — no owner-invisible class.
 
+pub mod script;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -588,6 +590,32 @@ pub struct SessionService<S> {
     denied_counter: AtomicU64,
 }
 
+/// Type-erased session service handle carried by surfaces (nyx-mcp /
+/// nyx-server hold `Option<Arc<dyn ErasedSessionService>>` so hosts
+/// without a browser stay honest 503s, never fake successes).
+#[async_trait]
+pub trait ErasedSessionService: Send + Sync {
+    /// Create a session for `principal`.
+    async fn create(
+        &self,
+        principal: &Principal,
+        req: &nyx_iface::CreateSessionRequest,
+    ) -> Result<nyx_iface::SessionInfo, SessionError>;
+    /// Execute an action batch.
+    async fn act(
+        &self,
+        principal: &Principal,
+        req: &nyx_iface::SessionActRequest,
+    ) -> Result<Vec<nyx_iface::ActionResult>, SessionError>;
+    /// Close a session.
+    async fn close(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        req: &nyx_iface::CloseSessionRequest,
+    ) -> Result<nyx_iface::SessionSummary, SessionError>;
+}
+
 impl<S> SessionService<S>
 where
     S: SessionStore + nyx_store::AuthStore + Send + Sync + 'static,
@@ -1135,6 +1163,34 @@ where
             .await
             .map_err(SessionError::from)?;
         Ok(())
+    }
+
+    /// Run a parsed script: create → act steps (in order) → close.
+    /// One-shot embedded host semantics (CLI `session run`).
+    pub async fn run_script(
+        &self,
+        principal: &Principal,
+        script: &script::SessionScript,
+    ) -> Result<(nyx_iface::SessionInfo, Vec<ActionResult>), SessionError> {
+        let info = self.create_session(principal, &script.create).await?;
+        let req = SessionActRequest {
+            session_id: Some(info.id.clone()),
+            actions: script.steps.clone(),
+            on_failure: Some(script.on_failure.clone()),
+        };
+        let results = match self.act(principal, &req).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self
+                    .close_session(principal, &info.id, &nyx_iface::CloseSessionRequest::default())
+                    .await;
+                return Err(e);
+            }
+        };
+        let _ = self
+            .close_session(principal, &info.id, &nyx_iface::CloseSessionRequest::default())
+            .await;
+        Ok((info, results))
     }
 
     /// Recording → script export value (Item 6 composes the YAML).
@@ -1760,6 +1816,35 @@ where
                 Ok(url.contains(contains.as_str()))
             }
         }
+    }
+}
+
+#[async_trait]
+impl<S> ErasedSessionService for SessionService<S>
+where
+    S: SessionStore + nyx_store::AuthStore + Send + Sync + 'static,
+{
+    async fn create(
+        &self,
+        principal: &Principal,
+        req: &nyx_iface::CreateSessionRequest,
+    ) -> Result<nyx_iface::SessionInfo, SessionError> {
+        self.create_session(principal, req).await
+    }
+    async fn act(
+        &self,
+        principal: &Principal,
+        req: &nyx_iface::SessionActRequest,
+    ) -> Result<Vec<nyx_iface::ActionResult>, SessionError> {
+        self.act(principal, req).await
+    }
+    async fn close(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        req: &nyx_iface::CloseSessionRequest,
+    ) -> Result<nyx_iface::SessionSummary, SessionError> {
+        self.close_session(principal, session_id, req).await
     }
 }
 

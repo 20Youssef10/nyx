@@ -11,6 +11,7 @@
 //! what it did honestly in `usage.render_reason`.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -2292,6 +2293,122 @@ pub async fn studio_open(
 /// with the attempted name in the detail (ids only, no secrets);
 /// if the audit append itself fails, `audit_best_effort` still
 /// counts/logs it (the launch error follows either way).
+/// Build the embedded session service for `nyx session …` (CLI one-shot
+/// host, architecture §1.6): store-backed, owner principal, real
+/// Chromium factory. Returns `ConfigRequired` honestly when no browser
+/// is discoverable (never a fake success). Loopback fixture grants in
+/// tests ride via `NYX_SESSION_ALLOW_LOOPBACK=127.0.0.1` (host config,
+/// exact-host, reason-stamped — the same posture as render grants).
+pub async fn session_service_for_cli(
+    db_path: &Path,
+) -> PlatformResult<(std::sync::Arc<nyx_session::SessionService<AnyStore>>, Principal)> {
+    let executable = discover_browser().ok_or_else(|| {
+        PlatformCliError::ConfigRequired(
+            "no Chromium browser found: install Chromium/Chrome, set NYX_CHROMIUM_PATH, or run `nyx doctor` to see discovery paths".to_string(),
+        )
+    })?;
+    let store = open_platform_store(db_path).await?;
+    let auth = std::sync::Arc::new(PrincipalService::new(std::sync::Arc::clone(&store)));
+    let owner = auth.bootstrap_owner(nyx_store::now_unix()).await?;
+    let audit_sink = std::sync::Arc::new(nyx_session::PrincipalAuditSink::new(Arc::clone(&auth)));
+    let mut factory = nyx_session::ChromiumDriverFactory::new(
+        Some(executable),
+        std::env::var("NYX_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1"),
+    );
+    if let Ok(hosts) = std::env::var("NYX_SESSION_ALLOW_LOOPBACK") {
+        for host in hosts.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+            factory.private_grants.push(nyx_render::RenderGrant {
+                scheme: "http".to_string(),
+                host: host.to_string(),
+                port: None,
+                reason: format!("cli session loopback grant principal {}", owner.id),
+            });
+            factory.private_grants.push(nyx_render::RenderGrant {
+                scheme: "https".to_string(),
+                host: host.to_string(),
+                port: None,
+                reason: format!("cli session loopback grant principal {}", owner.id),
+            });
+        }
+    }
+    let config = nyx_session::SessionConfig {
+        cdp_allowlist: std::env::var("NYX_SESSION_CDP_ALLOWLIST")
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        ..nyx_session::SessionConfig::default()
+    };
+    let service = std::sync::Arc::new(nyx_session::SessionService::new(
+        std::sync::Arc::clone(&store),
+        Arc::clone(&auth),
+        audit_sink,
+        Arc::new(factory),
+        config,
+    ));
+    Ok((service, owner))
+}
+
+/// `nyx session create` (embedded one-shot host): create a real session
+/// and print its `SessionInfo` JSON. The browser lives only for this
+/// invocation (CLI sessions are one-shot by design, architecture §1.6);
+/// the durable row + ActionLog persist for inspection/replay.
+pub async fn session_create_cli(
+    db_path: &Path,
+    req: &nyx_iface::CreateSessionRequest,
+) -> PlatformResult<nyx_iface::SessionInfo> {
+    let (service, owner) = session_service_for_cli(db_path).await?;
+    service
+        .create_session(&owner, req)
+        .await
+        .map_err(session_cli_error)
+}
+
+/// `nyx session run <script.yaml>` (embedded one-shot host):
+/// create → run steps → close in one process (architecture §1.6).
+pub async fn session_run_cli(
+    db_path: &Path,
+    script_text: &str,
+) -> PlatformResult<(nyx_iface::SessionInfo, Vec<nyx_iface::ActionResult>)> {
+    let script = nyx_session::script::parse_script(script_text).map_err(|e| {
+        PlatformCliError::Message(format!("session script: {e}"))
+    })?;
+    let (service, owner) = session_service_for_cli(db_path).await?;
+    service
+        .run_script(&owner, &script)
+        .await
+        .map_err(session_cli_error)
+}
+
+fn session_cli_error(e: nyx_session::SessionError) -> PlatformCliError {
+    match &e {
+        nyx_session::SessionError::NotFound => {
+            PlatformCliError::Target("session not found".into())
+        }
+        nyx_session::SessionError::ConfigurationRequired(m)
+        | nyx_session::SessionError::NotYetAvailable(m) => {
+            PlatformCliError::ConfigRequired(m.clone())
+        }
+        nyx_session::SessionError::InvalidRequest(m) => {
+            PlatformCliError::Message(m.clone())
+        }
+        nyx_session::SessionError::ScopeMissing(s) => PlatformCliError::Auth(
+            nyx_auth::AuthError::ScopeMissing { scope: s.clone() },
+        ),
+        nyx_session::SessionError::Auth(a) => PlatformCliError::Auth(match a {
+            nyx_auth::AuthError::ScopeMissing { scope } => {
+                nyx_auth::AuthError::ScopeMissing { scope: scope.clone() }
+            }
+            _ => nyx_auth::AuthError::Revoked,
+        }),
+        nyx_session::SessionError::Store(s) => PlatformCliError::Store(*s),
+        _ => PlatformCliError::Message(e.detail().message.clone()),
+    }
+}
+
 pub async fn mcp_principal(
     db_path: &Path,
     agent: Option<&str>,

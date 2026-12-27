@@ -1412,6 +1412,40 @@ fn teardown_isolated_sync(net: &IsolatedNet) {
 /// Resolve a real Chrome executable for the isolation wrapper:
 /// explicit path wins, else PATH probe (chromiumoxide detection
 /// cannot be reused inside the wrapper, which execs by path).
+/// Unguessable per-launch re-entry token for the isolation wrapper
+/// (Batch 1 Item 7): pid + a nanosecond timestamp + a process-random
+/// component, hex-encoded. The wrapper compares equality, so a
+/// pre-set `NYX_IN_NS=1` (or any foreign value) in the launching
+/// environment never satisfies the guard — nsenter still runs.
+#[cfg(target_os = "linux")]
+fn isolated_launch_token() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut seed = [0u8; 16];
+    // Best-effort OS randomness without a new dependency: read from
+    // /dev/urandom when present, else mix pid/time/address entropy.
+    // Failure to read still yields a time+pid-mixed token (unguessable
+    // enough for an env-presence guard in the launching shell).
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        let _ = f.read_exact(&mut seed);
+    }
+    let mixed = nanos ^ u128::from(std::process::id()) << 64 ^ u128::from(seed[0]) << 56;
+    format!("{mixed:032x}{:016x}", u64::from_le_bytes(seed[..8].try_into().unwrap_or([0; 8])))
+}
+
+/// Whether the wrapper guard is satisfied for a given environment
+/// value: exact token equality (Batch 1 Item 7). Any other value —
+/// including a pre-set `NYX_IN_NS=1` — means "not entered": nsenter
+/// must still run. Unit-tested below.
+#[cfg(target_os = "linux")]
+fn in_ns_guard_satisfied(env_value: Option<&str>, token: &str) -> bool {
+    env_value == Some(token)
+}
+
 #[cfg(target_os = "linux")]
 fn resolve_chrome_executable(explicit: Option<&Path>) -> Result<PathBuf, RenderError> {
     if let Some(path) = explicit {
@@ -1824,21 +1858,31 @@ impl ChromiumCdpRuntime {
         // chromiumoxide (R1 next step): a launch failure surfaces
         // the tail below instead of a bare DevTools timeout.
         let chrome_stderr_log = wrapper_dir.join("chrome.stderr");
-        // `sudo` strips the environment, so the re-entry guard must
-        // be re-set inside the sudo command (`env NYX_IN_NS=1`),
+        // Per-launch re-entry token (security delta §5, Batch 1 Item 7):
+        // the guard is an unguessable per-launch value, NOT mere env
+        // presence — a pre-set `NYX_IN_NS=1` in the launching
+        // environment must never skip nsenter while this runtime
+        // claims `network_isolated`. `sudo` strips the environment, so
+        // the token is re-set inside the sudo command (`env`, below);
         // otherwise the wrapper nsenters itself forever and Chrome
         // never runs (diagnosed from spike run 49781647768: bare
-        // DevTools timeout, Chrome stderr empty).
+        // DevTools timeout, Chrome stderr empty). The launching env is
+        // scrubbed of any inherited token before exec (see
+        // `isolated_child_env`), and the token is single-launch: a
+        // second wrapper invocation under the same token is the
+        // re-entry we want; any other value means "not yet entered".
+        let in_ns_token = isolated_launch_token();
         let nsenter_cmd = if use_sudo {
-            format!("sudo -n env NYX_IN_NS=1 nsenter -t {sleeper_pid} -n")
+            format!("sudo -n env NYX_IN_NS={in_ns_token} nsenter -t {sleeper_pid} -n")
         } else {
-            format!("nsenter -t {sleeper_pid} -n")
+            format!("NYX_IN_NS={in_ns_token} nsenter -t {sleeper_pid} -n")
         };
         let script = format!(
-            "#!/bin/bash\nset -u\nif [ -z \"${{NYX_IN_NS:-}}\" ]; then\n  export NYX_IN_NS=1\n  exec {nsenter_cmd} \"$0\" \"$@\"\nfi\nexec \"{}\" \"$@\" 2> >(tee -a \"{}\" | sed -u 's|ws://127.0.0.1|ws://10.99.0.2|g' >&2)\n",
+            "#!/bin/bash\nset -u\nif [ \"${{NYX_IN_NS:-}}\" != \"{token}\" ]; then\n  export NYX_IN_NS=\"{token}\"\n  exec {nsenter_cmd} \"$0\" \"$@\"\nfi\nexec \"{}\" \"$@\" 2> >(tee -a \"{}\" | sed -u 's|ws://127.0.0.1|ws://10.99.0.2|g' >&2)\n",
             real_chrome.display(),
             chrome_stderr_log.display(),
             nsenter_cmd = nsenter_cmd,
+            token = in_ns_token,
         );
         let write_res: Result<(), RenderError> = (|| {
             std::fs::create_dir_all(&wrapper_dir)
@@ -3321,6 +3365,24 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn isolated_token_guard_rejects_preset_env() {
+        // Batch 1 Item 7: a pre-set NYX_IN_NS=1 must not satisfy the
+        // guard (the wrapper must still nsenter); only the exact
+        // per-launch token does.
+        let token = super::isolated_launch_token();
+        assert!(!token.is_empty());
+        assert_ne!(token, "1");
+        assert!(!super::in_ns_guard_satisfied(Some("1"), &token));
+        assert!(!super::in_ns_guard_satisfied(None, &token));
+        assert!(!super::in_ns_guard_satisfied(Some(""), &token));
+        assert!(super::in_ns_guard_satisfied(Some(&token), &token));
+        // tokens differ across launches (unguessable per-launch)
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_ne!(token, super::isolated_launch_token());
+    }
 
     #[test]
     fn unlaunched_claims_nothing() {

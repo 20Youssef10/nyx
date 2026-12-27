@@ -16,6 +16,7 @@ nyx-auth = { path = "../nyx-auth" }
 nyx-monitors = { path = "../nyx-monitors" }
 nyx-fetch = { path = "../nyx-fetch" }
 nyx-extract = { path = "../nyx-extract" }
+nyx-session = { path = "../nyx-session" }
 rmcp = { workspace = true, features = ["transport-io", "elicitation", "request-state", "transport-streamable-http-server", "transport-streamable-http-server-session"] }
 tokio.workspace = true
 serde = { workspace = true, features = ["derive"] }

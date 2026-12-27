@@ -81,7 +81,10 @@ const STUB_TIMESTAMP: &str = "2026-12-13T00:00:00Z";
         principals_create,
         principals_revoke,
         recall_handler,
-        screenshot
+        screenshot,
+        sessions_create,
+        sessions_act,
+        sessions_close
     ),
     components(schemas(
         ScrapeRequest,
@@ -439,6 +442,9 @@ pub struct AppState {
     /// Base fetch options for sync execution (tests inject loopback
     /// grants here; production serve uses defaults + scoped grants).
     pub fetch_options: FetchOptions,
+    /// Browser-session service (Phase 3 Batch 1; `None` = honest 503
+    /// on session routes — hosts built without a browser factory).
+    pub sessions: Option<Arc<dyn nyx_session::ErasedSessionService>>,
 }
 
 /// State construction failure.
@@ -512,7 +518,20 @@ async fn build_state(
         metrics: Arc::new(Metrics::default()),
         allow_implicit_owner,
         fetch_options,
+        sessions: None,
     })
+}
+
+impl AppState {
+    /// Attach the browser-session service (serve pool owner / stdio
+    /// engine-direct hosts). Returns the mutated state for chaining.
+    pub fn with_sessions(
+        mut self,
+        sessions: Arc<dyn nyx_session::ErasedSessionService>,
+    ) -> Self {
+        self.sessions = Some(sessions);
+        self
+    }
 }
 
 /// Boxed §8 error response (keeps `ApiResult`'s Err variant small for
@@ -530,6 +549,145 @@ type ApiResult<T> = Result<T, ApiErrorResponse>;
 fn err(op: &str, e: JobError) -> ApiErrorResponse {
     let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     ApiErrorResponse(Box::new((status, Json(e.into_error_body(op)))))
+}
+
+/// Map a session-service failure onto the shared §8 error model.
+fn session_err(op: &str, e: nyx_session::SessionError) -> ApiErrorResponse {
+    match &e {
+        nyx_session::SessionError::ConfigurationRequired(_)
+        | nyx_session::SessionError::NotYetAvailable(_) => {
+            err(op, JobError::ConfigurationRequired(e.detail().message.clone()))
+        }
+        nyx_session::SessionError::ScopeMissing(scope) => err(
+            op,
+            JobError::Auth(nyx_auth::AuthError::ScopeMissing {
+                scope: scope.clone(),
+            }),
+        ),
+        nyx_session::SessionError::AuditUnavailable(_) => {
+            err(op, JobError::Store(nyx_store::StoreError::Busy))
+        }
+        nyx_session::SessionError::CapExceeded(_) => err(
+            op,
+            JobError::Auth(nyx_auth::AuthError::BudgetExceeded {
+                budget: "sessions",
+                limit: 0,
+                used: 0,
+            }),
+        ),
+        nyx_session::SessionError::NotFound => not_found(op, "session"),
+        _ => err(op, JobError::InvalidRequest(e.detail().message.clone())),
+    }
+}
+
+/// REST `POST /v1/sessions`.
+#[utoipa::path(
+    post,
+    path = "/v1/sessions",
+    request_body = nyx_iface::CreateSessionRequest,
+    responses(
+        (status = 201, description = "Session created", body = nyx_iface::SessionInfo),
+        (status = 503, description = "Sessions not configured on this host", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody)
+    )
+)]
+async fn sessions_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<nyx_iface::CreateSessionRequest>,
+) -> ApiResult<(StatusCode, Json<nyx_iface::SessionInfo>)> {
+    let principal = authorize(&state, &headers, scopes::SESSION)
+        .await
+        .map_err(|e| err("session.create", e))?;
+    let Some(sessions) = &state.sessions else {
+        return Err(err(
+            "session.create",
+            JobError::ConfigurationRequired(
+                "browser sessions are not configured on this host (no session factory)".into(),
+            ),
+        ));
+    };
+    let info = sessions
+        .create(&principal, &req)
+        .await
+        .map_err(|e| session_err("session.create", e))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+/// REST `POST /v1/sessions/{id}/actions`.
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}/actions",
+    params(("id" = String, Path, description = "Session identifier")),
+    request_body = nyx_iface::SessionActRequest,
+    responses(
+        (status = 200, description = "Action results", body = Value),
+        (status = 404, description = "Not found", body = ErrorBody),
+        (status = 503, description = "Sessions not configured on this host", body = ErrorBody)
+    )
+)]
+async fn sessions_act(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(mut req): Json<nyx_iface::SessionActRequest>,
+) -> ApiResult<Json<Value>> {
+    let principal = authorize(&state, &headers, scopes::SESSION)
+        .await
+        .map_err(|e| err("session.act", e))?;
+    let Some(sessions) = &state.sessions else {
+        return Err(err(
+            "session.act",
+            JobError::ConfigurationRequired(
+                "browser sessions are not configured on this host (no session factory)".into(),
+            ),
+        ));
+    };
+    req.session_id = Some(id);
+    let results = sessions
+        .act(&principal, &req)
+        .await
+        .map_err(|e| session_err("session.act", e))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(serde_json::json!({ "results": results })))
+}
+
+/// REST `POST /v1/sessions/{id}/close`.
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}/close",
+    params(("id" = String, Path, description = "Session identifier")),
+    request_body = nyx_iface::CloseSessionRequest,
+    responses(
+        (status = 200, description = "Session summary", body = nyx_iface::SessionSummary),
+        (status = 404, description = "Not found", body = ErrorBody),
+        (status = 503, description = "Sessions not configured on this host", body = ErrorBody)
+    )
+)]
+async fn sessions_close(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<nyx_iface::CloseSessionRequest>,
+) -> ApiResult<Json<nyx_iface::SessionSummary>> {
+    let principal = authorize(&state, &headers, scopes::SESSION)
+        .await
+        .map_err(|e| err("session.close", e))?;
+    let Some(sessions) = &state.sessions else {
+        return Err(err(
+            "session.close",
+            JobError::ConfigurationRequired(
+                "browser sessions are not configured on this host (no session factory)".into(),
+            ),
+        ));
+    };
+    let summary = sessions
+        .close(&principal, &id, &req)
+        .await
+        .map_err(|e| session_err("session.close", e))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(summary))
 }
 
 fn not_found(op: &str, what: &str) -> ApiErrorResponse {
@@ -2668,12 +2826,13 @@ pub fn mcp_router(state: AppState) -> Router {
     use rmcp::transport::streamable_http_server::{
         session::never::NeverSessionManager, StreamableHttpServerConfig, StreamableHttpService,
     };
-    let services = nyx_mcp::McpServices::from_parts(
+    let services = nyx_mcp::McpServices::from_parts_with_sessions(
         Arc::clone(&state.store),
         Arc::clone(&state.jobs),
         Arc::clone(&state.auth),
         Arc::clone(&state.monitors),
         state.fetch_options.clone(),
+        state.sessions.clone(),
     );
     let http_service = StreamableHttpService::new(
         move || Ok(nyx_mcp::NyxMcp::for_http(Arc::clone(&services))),
@@ -2727,6 +2886,9 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/v1/principals", post(principals_create))
         .route("/v1/principals/{id}", delete(principals_revoke))
         .route("/v1/recall", get(recall_handler))
+        .route("/v1/sessions", post(sessions_create))
+        .route("/v1/sessions/{id}/actions", post(sessions_act))
+        .route("/v1/sessions/{id}/close", post(sessions_close))
         .route("/ui", get(studio_index))
         .route("/ui/", get(studio_index))
         .route("/ui/{*path}", get(studio_asset))

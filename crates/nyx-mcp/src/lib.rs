@@ -63,6 +63,10 @@ pub const CRATE_NAME: &str = "nyx-mcp";
 /// Shared platform services behind MCP (constructed identically for
 /// stdio and for `nyx serve`'s `/mcp`; REST holds the same Arcs).
 pub struct McpServices {
+    /// Browser-session service (Phase 3 Batch 1; `None` = honest 503:
+    /// hosts built without a session factory report
+    /// `configuration_required`, never fake success).
+    pub sessions: Option<Arc<dyn nyx_session::ErasedSessionService>>,
     /// State backend (SQLite default; Postgres via backend config).
     pub store: Arc<AnyStore>,
     /// Job lifecycle/executor.
@@ -157,12 +161,66 @@ impl McpServices {
             monitors,
             fetch_options,
             codec,
+            sessions: None,
             consumed_gate_states: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }))
     }
 }
 
 impl McpServices {
+    /// Attach the browser-session service (host wiring: `nyx serve`'s
+    /// pool owner and stdio engine-direct hosts build a session-aware
+    /// services value via [`Self::from_parts_with_sessions`]; this
+    /// helper exists for test harnesses that need to mutate a value
+    /// after construction — prefer the constructor).
+    pub fn with_sessions(
+        self: &Arc<McpServices>,
+        sessions: Arc<dyn nyx_session::ErasedSessionService>,
+    ) -> Arc<McpServices> {
+        Arc::new(McpServices {
+            store: Arc::clone(&self.store),
+            jobs: Arc::clone(&self.jobs),
+            auth: Arc::clone(&self.auth),
+            monitors: Arc::clone(&self.monitors),
+            fetch_options: self.fetch_options.clone(),
+            codec: Arc::clone(&self.codec),
+            sessions: Some(sessions),
+            consumed_gate_states: Arc::clone(&self.consumed_gate_states),
+        })
+    }
+
+    /// Build from existing service Arcs with a session service attached
+    /// (nyx-server `serve` shares its pool-owner session registry with
+    /// the `/mcp` surface this way — one registry, REST + MCP).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts_with_sessions(
+        store: Arc<AnyStore>,
+        jobs: Arc<JobService<AnyStore>>,
+        auth: Arc<PrincipalService<AnyStore>>,
+        monitors: Arc<MonitorService<AnyStore>>,
+        fetch_options: FetchOptions,
+        sessions: Option<Arc<dyn nyx_session::ErasedSessionService>>,
+    ) -> Arc<McpServices> {
+        let services = McpServices::from_parts(store, jobs, auth, monitors, fetch_options);
+        services.with_sessions_opt(sessions)
+    }
+
+    fn with_sessions_opt(
+        self: &Arc<McpServices>,
+        sessions: Option<Arc<dyn nyx_session::ErasedSessionService>>,
+    ) -> Arc<McpServices> {
+        Arc::new(McpServices {
+            store: Arc::clone(&self.store),
+            jobs: Arc::clone(&self.jobs),
+            auth: Arc::clone(&self.auth),
+            monitors: Arc::clone(&self.monitors),
+            fetch_options: self.fetch_options.clone(),
+            codec: Arc::clone(&self.codec),
+            sessions,
+            consumed_gate_states: Arc::clone(&self.consumed_gate_states),
+        })
+    }
+
     /// Build from existing service Arcs (nyx-server `serve` shares its
     /// store/jobs/auth/monitors with the MCP surface this way).
     pub fn from_parts(
@@ -178,6 +236,7 @@ impl McpServices {
             auth,
             monitors,
             fetch_options,
+            sessions: None,
             consumed_gate_states: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             codec: Arc::new(
                 RequestStateCodec::try_new(random_bytes(32))
@@ -344,6 +403,16 @@ pub struct AnswerParams {
     pub url: Option<String>,
 }
 
+/// `session_close` parameters (session id travels in the body on MCP).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct SessionCloseParams {
+    /// Session identifier.
+    pub session_id: String,
+    /// Persist profile mutations before closing (Batch 2 class).
+    #[serde(default)]
+    pub save_profile: bool,
+}
+
 /// `search` parameters (Phase 5 adapters; always advertised).
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchParams {
@@ -358,6 +427,51 @@ pub struct SearchParams {
 fn ok_json<T: Serialize>(value: &T) -> CallToolResult {
     let text = serde_json::to_string(value).unwrap_or_else(|_| "null".into());
     CallToolResult::success(vec![ContentBlock::text(text)])
+}
+
+/// Map a session-service failure onto the shared §8 JobError model.
+fn session_err(op: &str, e: nyx_session::SessionError) -> CallToolResult {
+    let je = match &e {
+        nyx_session::SessionError::ConfigurationRequired(m)
+        | nyx_session::SessionError::NotYetAvailable(m) => {
+            JobError::ConfigurationRequired(m.clone())
+        }
+        nyx_session::SessionError::ScopeMissing(scope) => JobError::Auth(
+            nyx_auth::AuthError::ScopeMissing {
+                scope: scope.clone(),
+            },
+        ),
+        nyx_session::SessionError::AuditUnavailable(_) => {
+            JobError::Store(nyx_store::StoreError::Busy)
+        }
+        nyx_session::SessionError::Auth(a) => JobError::Auth(match a {
+            nyx_auth::AuthError::ScopeMissing { scope } => {
+                nyx_auth::AuthError::ScopeMissing {
+                    scope: scope.clone(),
+                }
+            }
+            nyx_auth::AuthError::Revoked => nyx_auth::AuthError::Revoked,
+            _ => nyx_auth::AuthError::InvalidCredentials,
+        }),
+        nyx_session::SessionError::Store(_) => JobError::Store(nyx_store::StoreError::Busy),
+        nyx_session::SessionError::InvalidRequest(m) => JobError::InvalidRequest(m.clone()),
+        nyx_session::SessionError::CapExceeded(_) => JobError::Auth(
+            nyx_auth::AuthError::BudgetExceeded {
+                budget: "sessions",
+                limit: 0,
+                used: 0,
+            },
+        ),
+        nyx_session::SessionError::NotFound
+        | nyx_session::SessionError::Closed
+        | nyx_session::SessionError::Expired(_) => {
+            JobError::InvalidRequest(e.detail().message.clone())
+        }
+        nyx_session::SessionError::Render(_) => {
+            JobError::Internal(e.detail().message.clone())
+        }
+    };
+    err_result(op, je)
 }
 
 fn err_result(op: &str, e: JobError) -> CallToolResult {
@@ -530,6 +644,51 @@ fn consequential_scope(tool: &str, params: &CallToolRequestParams) -> Option<&'s
         "webhook_register" => Some(scopes::WEBHOOK_REGISTER),
         "dataset_export" => Some(scopes::DATASET_EXPORT),
         "dataset_reprocess" => Some(scopes::DATASET_REPROCESS),
+        "session_act" => {
+            let actions = params
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("actions"))
+                .and_then(|a| a.as_array());
+            let has_evaluate = actions.map(|arr| {
+                arr.iter().any(|a| a.get("type").and_then(|t| t.as_str()) == Some("evaluate"))
+            }).unwrap_or(false);
+            let has_credential = actions.map(|arr| {
+                arr.iter().any(|a| {
+                    a.get("type").and_then(|t| t.as_str()) == Some("fill_credential")
+                        || a.get("value")
+                            .and_then(|v| v.get("kind"))
+                            .and_then(|k| k.as_str())
+                            == Some("credential")
+                })
+            }).unwrap_or(false);
+            if has_evaluate {
+                Some(scopes::SESSION_EVALUATE)
+            } else if has_credential {
+                Some(scopes::CREDENTIAL_USE)
+            } else {
+                None
+            }
+        }
+        "session_create" => {
+            let has_cdp = params
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("cdp_endpoint"))
+                .is_some_and(|v| !v.is_null());
+            let has_profile = params
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("profile"))
+                .is_some_and(|v| !v.is_null());
+            if has_cdp {
+                Some(scopes::SESSION_CDP)
+            } else if has_profile {
+                Some(scopes::PROFILE_MOUNT)
+            } else {
+                None
+            }
+        }
         "monitor_create" => {
             let has_webhook = params
                 .arguments
@@ -582,6 +741,51 @@ fn gate_target_summary(tool: &str, request: &CallToolRequestParams) -> Option<St
         "principal_revoke" => text("id").map(|n| format!("principal '{n}'")),
         "webhook_register" => text("url").map(|u| format!("webhook {u}")),
         "dataset_export" | "dataset_reprocess" => text("dataset").map(|d| format!("dataset '{d}'")),
+        "session_act" => {
+            let actions = params
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("actions"))
+                .and_then(|a| a.as_array());
+            let has_evaluate = actions.map(|arr| {
+                arr.iter().any(|a| a.get("type").and_then(|t| t.as_str()) == Some("evaluate"))
+            }).unwrap_or(false);
+            let has_credential = actions.map(|arr| {
+                arr.iter().any(|a| {
+                    a.get("type").and_then(|t| t.as_str()) == Some("fill_credential")
+                        || a.get("value")
+                            .and_then(|v| v.get("kind"))
+                            .and_then(|k| k.as_str())
+                            == Some("credential")
+                })
+            }).unwrap_or(false);
+            if has_evaluate {
+                Some(scopes::SESSION_EVALUATE)
+            } else if has_credential {
+                Some(scopes::CREDENTIAL_USE)
+            } else {
+                None
+            }
+        }
+        "session_create" => {
+            let has_cdp = params
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("cdp_endpoint"))
+                .is_some_and(|v| !v.is_null());
+            let has_profile = params
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("profile"))
+                .is_some_and(|v| !v.is_null());
+            if has_cdp {
+                Some(scopes::SESSION_CDP)
+            } else if has_profile {
+                Some(scopes::PROFILE_MOUNT)
+            } else {
+                None
+            }
+        }
         "monitor_create" => {
             let count = args
                 .get("urls")
@@ -905,12 +1109,12 @@ pub const EXTRACT_DESCRIPTION: &str =
     "Extract structured records from a URL or inline HTML by JSON Schema (deterministic ladder).";
 /// Description for `session_create`.
 pub const SESSION_CREATE_DESCRIPTION: &str =
-    "Create a browser session (Phase 3; advertised, returns configuration_required until then).";
+    "Create a browser session (real behind session-wiring Gate B; configuration_required on hosts without a browser factory).";
 /// Description for `session_act`.
-pub const SESSION_ACT_DESCRIPTION: &str = "Run ordered actions in a browser session (Phase 3; advertised, returns configuration_required until then).";
+pub const SESSION_ACT_DESCRIPTION: &str = "Run ordered actions in a browser session (real behind Gate B; evaluate is elicitation-gated; configuration_required without a factory).";
 /// Description for `session_close`.
 pub const SESSION_CLOSE_DESCRIPTION: &str =
-    "Close a browser session (Phase 3; advertised, returns configuration_required until then).";
+    "Close a browser session (real; idempotent; configuration_required without a factory).";
 /// Description for `schedule_create`.
 pub const SCHEDULE_CREATE_DESCRIPTION: &str =
     "Create a cron schedule that submits an operation when due (only nyx serve fires schedules).";
@@ -1427,14 +1631,15 @@ impl NyxMcp {
         }))
     }
 
-    /// `session_create` — Phase 3 stub (advertised, honest 503).
+    /// `session_create` — real handler behind Gate B (Phase 3 Batch 1).
+    /// Hosts without a session factory stay honest 503.
     #[tool(
-        description = "Create a browser session (Phase 3; advertised, returns configuration_required until then)."
+        description = "Create a browser session (real; gated by session-wiring Gate B grants+audit). Returns configuration_required on hosts built without a browser factory."
     )]
     pub async fn session_create(
         &self,
         ctx: RequestContext<RoleServer>,
-        Parameters(_req): Parameters<nyx_iface::CreateSessionRequest>,
+        Parameters(req): Parameters<nyx_iface::CreateSessionRequest>,
     ) -> Result<CallToolResult, McpError> {
         let principal = match self.principal_from_ctx(&ctx) {
             Ok(p) => p,
@@ -1443,22 +1648,30 @@ impl NyxMcp {
         if let Err(e) = require(&principal, scopes::SESSION) {
             return Ok(err_result("session.create", e));
         }
-        Ok(err_result(
-            "session.create",
-            JobError::ConfigurationRequired(
-                "browser sessions land in Phase 3 (FR-21..27); session routes are advertised but inert".into(),
-            ),
-        ))
+        let Some(sessions) = &self.services.sessions else {
+            return Ok(err_result(
+                "session.create",
+                JobError::ConfigurationRequired(
+                    "browser sessions are not configured on this host (no session factory)".into(),
+                ),
+            ));
+        };
+        match sessions.create(&principal, &req).await {
+            Ok(info) => Ok(ok_json(&info)),
+            Err(e) => Ok(session_err("session.create", e)),
+        }
     }
 
-    /// `session_act` — Phase 3 stub.
+    /// `session_act` — real handler behind Gate B (Phase 3 Batch 1).
+    /// Evaluate-class batches are elicitation-gated (architecture §2.3)
+    /// in addition to the session-level grant re-checks.
     #[tool(
-        description = "Run ordered actions in a browser session (Phase 3; advertised, returns configuration_required until then)."
+        description = "Run ordered actions in a browser session (real; evaluate batches are elicitation-gated). Returns configuration_required on hosts built without a browser factory."
     )]
     pub async fn session_act(
         &self,
         ctx: RequestContext<RoleServer>,
-        Parameters(_req): Parameters<SessionActRequest>,
+        Parameters(req): Parameters<SessionActRequest>,
     ) -> Result<CallToolResult, McpError> {
         let principal = match self.principal_from_ctx(&ctx) {
             Ok(p) => p,
@@ -1467,22 +1680,28 @@ impl NyxMcp {
         if let Err(e) = require(&principal, scopes::SESSION) {
             return Ok(err_result("session.act", e));
         }
-        Ok(err_result(
-            "session.act",
-            JobError::ConfigurationRequired(
-                "browser sessions land in Phase 3 (FR-21..27); session routes are advertised but inert".into(),
-            ),
-        ))
+        let Some(sessions) = &self.services.sessions else {
+            return Ok(err_result(
+                "session.act",
+                JobError::ConfigurationRequired(
+                    "browser sessions are not configured on this host (no session factory)".into(),
+                ),
+            ));
+        };
+        match sessions.act(&principal, &req).await {
+            Ok(results) => Ok(ok_json(&serde_json::json!({ "results": results }))),
+            Err(e) => Ok(session_err("session.act", e)),
+        }
     }
 
-    /// `session_close` — Phase 3 stub.
+    /// `session_close` — real handler behind Gate B (Phase 3 Batch 1).
     #[tool(
-        description = "Close a browser session (Phase 3; advertised, returns configuration_required until then)."
+        description = "Close a browser session (real; idempotent). Returns configuration_required on hosts built without a browser factory."
     )]
     pub async fn session_close(
         &self,
         ctx: RequestContext<RoleServer>,
-        Parameters(_req): Parameters<nyx_iface::CloseSessionRequest>,
+        Parameters(req): Parameters<SessionCloseParams>,
     ) -> Result<CallToolResult, McpError> {
         let principal = match self.principal_from_ctx(&ctx) {
             Ok(p) => p,
@@ -1491,12 +1710,21 @@ impl NyxMcp {
         if let Err(e) = require(&principal, scopes::SESSION) {
             return Ok(err_result("session.close", e));
         }
-        Ok(err_result(
-            "session.close",
-            JobError::ConfigurationRequired(
-                "browser sessions land in Phase 3 (FR-21..27); session routes are advertised but inert".into(),
-            ),
-        ))
+        let Some(sessions) = &self.services.sessions else {
+            return Ok(err_result(
+                "session.close",
+                JobError::ConfigurationRequired(
+                    "browser sessions are not configured on this host (no session factory)".into(),
+                ),
+            ));
+        };
+        let close_req = nyx_iface::CloseSessionRequest {
+            save_profile: req.save_profile,
+        };
+        match sessions.close(&principal, &req.session_id, &close_req).await {
+            Ok(summary) => Ok(ok_json(&summary)),
+            Err(e) => Ok(session_err("session.close", e)),
+        }
     }
 
     /// `schedule_create` — cron → op.
@@ -2565,7 +2793,7 @@ pub fn tool_input_schemas_json() -> String {
         entry!(
             "session_close",
             SESSION_CLOSE_DESCRIPTION,
-            nyx_iface::CloseSessionRequest
+            SessionCloseParams
         ),
         entry!(
             "schedule_create",

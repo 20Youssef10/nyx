@@ -412,11 +412,12 @@ enum JobCommand {
 
 #[derive(Subcommand)]
 enum SessionCommand {
-    /// Create a browser session (Phase 3; honest stub today). The
-    /// global `--profile` flag is accepted and ignored here; browser
-    /// profile semantics land with Phase 3 sessions.
+    /// Create a browser session (real embedded host; the browser
+    /// lives for this invocation — use `session run` for scripted
+    /// work). The global `--profile` flag is accepted; mounting a
+    /// profile is a Batch 2 class and fails closed until then.
     Create,
-    /// Run a declarative session script (Phase 3; honest stub today).
+    /// Run a declarative session script (YAML; real embedded host).
     Run {
         /// Path to the session script YAML.
         script: String,
@@ -1265,15 +1266,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Command::Session { session }) => match session {
             SessionCommand::Create => {
-                config_required_exit(
-                    "browser sessions land in Phase 3 (FR-21..27); session routes are advertised but inert",
+                let db_path = nyx_cli::default_db_path();
+                match nyx_cli::session_create_cli(
+                    &db_path,
+                    &nyx_iface::CreateSessionRequest::default(),
                 )
+                .await
+                {
+                    Ok(info) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &serde_json::to_value(&info).unwrap_or_default()
+                            )
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx session create failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                }
             }
             SessionCommand::Run { script } => {
-                let _ = script;
-                config_required_exit(
-                    "browser sessions land in Phase 3 (FR-21..27); session routes are advertised but inert",
-                )
+                let text = match std::fs::read_to_string(&script) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("nyx session run: cannot read script '{script}': {e}");
+                        std::process::exit(2);
+                    }
+                };
+                let db_path = nyx_cli::default_db_path();
+                match nyx_cli::session_run_cli(&db_path, &text).await {
+                    Ok((info, results)) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &serde_json::json!({
+                                    "session": info,
+                                    "results": results,
+                                })
+                            )
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx session run failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                }
             }
             SessionCommand::Watch { id } => {
                 let _ = id;
