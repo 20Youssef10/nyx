@@ -14,6 +14,8 @@ futures-util.workspace = true
 tokio.workspace = true
 url.workspace = true
 nyx-fetch = { path = "../nyx-fetch" }
+nyx-iface = { path = "../nyx-iface" }
+serde_json.workspace = true
 
 [lints]
 workspace = true

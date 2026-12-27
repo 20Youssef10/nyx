@@ -559,16 +559,100 @@ pub struct Page<T> {
 // sessions (sync lifecycle; full action language in browser-sessions-spec)
 // ---------------------------------------------------------------------------
 
+/// Per-session budget caps (data-model §2.1). `None` fields are clamped
+/// by the owning principal's ceilings at create-time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionBudget {
+    /// Maximum navigations (pages) in this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<u32>,
+    /// Maximum active minutes in this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<u32>,
+}
+
+/// Session lifecycle state (architecture §1.6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    /// Browser attached; actions execute.
+    #[default]
+    Active,
+    /// Idle beyond the idle TTL; the next act auto-resumes it.
+    Paused,
+    /// Browser died; recovery is attempted by the host.
+    Crashed,
+    /// Unrecoverable failure; artefacts preserved.
+    Failed,
+    /// Closing in progress.
+    Closing,
+    /// Terminal.
+    Closed,
+}
+
+impl SessionState {
+    /// Stable wire/storage string.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SessionState::Active => "active",
+            SessionState::Paused => "paused",
+            SessionState::Crashed => "crashed",
+            SessionState::Failed => "failed",
+            SessionState::Closing => "closing",
+            SessionState::Closed => "closed",
+        }
+    }
+
+    /// Parse a stored state string (unknown strings read as `Failed` so a
+    /// corrupt row can never resurrect as actionable).
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "active" => SessionState::Active,
+            "paused" => SessionState::Paused,
+            "crashed" => SessionState::Crashed,
+            "closing" => SessionState::Closing,
+            "closed" => SessionState::Closed,
+            _ => SessionState::Failed,
+        }
+    }
+}
+
 /// `session.create` request.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CreateSessionRequest {
     /// Named persistent profile, when resuming or creating one.
+    /// Mounting one requires the `profile:mount` grant (Batch 2 class;
+    /// denied fail-closed until the vault lands).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
-    /// Page budget for this session, when bounded.
+    /// Page budget for this session, when bounded (legacy alias of
+    /// `budget.pages`; kept for additive wire compatibility).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_pages: Option<u32>,
+    /// Per-session budget caps (Phase 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<SessionBudget>,
+    /// Adapter/engine name; default `"chromium"`. Unknown engines are
+    /// refused `configuration_required` (503), never silently mapped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// External CDP endpoint to attach to instead of launching
+    /// (owner allow-list + `session:cdp`, authenticated `wss://`
+    /// off-loopback; FR-21, architecture §1.7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdp_endpoint: Option<String>,
+    /// Idle TTL override in seconds (clamped to principal ceilings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ttl_s: Option<u64>,
+    /// Hard TTL override in seconds (clamped to principal ceilings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_ttl_s: Option<u64>,
+    /// Persist profile mutations on close. Default: `false`.
+    #[serde(default)]
+    pub save_profile_on_close: bool,
 }
 
 /// A live browser session.
@@ -581,10 +665,264 @@ pub struct SessionInfo {
     pub browser_kind: String,
     /// Creation timestamp (RFC 3339 UTC).
     pub created_at: String,
+    /// Lifecycle state (Phase 3; defaults `active` for older payloads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<SessionState>,
+    /// Owning principal id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_id: Option<String>,
+    /// Mounted profile id, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    /// Adapter/engine name in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// Idle-expiry timestamp (RFC 3339 UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    /// Page-derived content trust label (always `untrusted_web_content`
+    /// for session payloads carrying page data).
+    #[serde(default = "default_source_trust")]
+    pub source_trust: String,
+}
+
+/// How an element target is specified (resolution priority in
+/// architecture §1.3: ref → css/xpath → text → aria → coord).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Target {
+    /// CSS selector.
+    Css {
+        /// CSS selector string.
+        selector: String,
+    },
+    /// XPath expression.
+    Xpath {
+        /// XPath expression.
+        expr: String,
+    },
+    /// Indexed element ref from the last dump for this session
+    /// (e.g. `"n12"`); fingerprint-checked before use, never a
+    /// browser handle (§1.4).
+    Ref {
+        /// Dump-local ref id.
+        ref_id: String,
+    },
+    /// Visible-text match (exact when `exact`, else substring).
+    Text {
+        /// Text to match.
+        text: String,
+        /// Exact-match flag.
+        #[serde(default)]
+        exact: bool,
+    },
+    /// ARIA role + accessible name (subset match, first in dump order).
+    Aria {
+        /// ARIA role (e.g. `"button"`).
+        role: String,
+        /// Accessible name substring.
+        name: String,
+    },
+    /// Viewport coordinates in CSS pixels (coord-mode clicks only).
+    Coord {
+        /// Viewport x.
+        x: f64,
+        /// Viewport y.
+        y: f64,
+    },
+}
+
+/// Click dispatch mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ClickMode {
+    /// Trusted-input click on the resolved element (default).
+    #[default]
+    Dom,
+    /// Trusted-input click at viewport coordinates.
+    Coord,
+}
+
+/// Value source for a `fill` action. Secrets never travel in results,
+/// logs, or the ActionLog (redacted before hashing/storing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FillValue {
+    /// Literal text (non-secret fills; audit-redacted in logs).
+    Text {
+        /// Literal text.
+        text: String,
+    },
+    /// `${VAR}` environment substitution resolved by the session host
+    /// at runtime; arbitrary names require the `env:use` grant.
+    Env {
+        /// Environment variable name.
+        var: String,
+    },
+    /// Vault credential reference (`alias`/`key` only — never a value).
+    /// Batch 2 class: denied fail-closed until the vault lands.
+    Credential {
+        /// Credential alias.
+        alias: String,
+        /// Key within the alias record.
+        key: String,
+    },
+}
+
+/// Choice for a `select` action on a `<select>` element.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SelectChoice {
+    /// Match by option `value`.
+    Value {
+        /// Option value.
+        value: String,
+    },
+    /// Match by visible label.
+    Label {
+        /// Option label.
+        label: String,
+    },
+    /// Match by (0-based) option index.
+    Index {
+        /// Option index.
+        index: usize,
+    },
+}
+
+/// Scroll destination.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScrollSpec {
+    /// Scroll to the top of the page.
+    Top,
+    /// Scroll to the bottom of the page.
+    Bottom,
+    /// Scroll the target into view.
+    Target {
+        /// Target element.
+        target: Target,
+    },
+    /// Scroll by a pixel amount (`dy` vertical, `dx` horizontal).
+    Amount {
+        /// CSS pixels.
+        dx: f64,
+        /// CSS pixels.
+        dy: f64,
+    },
+}
+
+/// What `wait_for` waits for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WaitSpec {
+    /// Element matches the target.
+    Selector {
+        /// Target element.
+        target: Target,
+    },
+    /// Page text contains the needle.
+    Text {
+        /// Text to wait for.
+        text: String,
+    },
+    /// URL contains the needle.
+    Url {
+        /// URL substring.
+        contains: String,
+    },
+    /// Fixed delay in milliseconds.
+    Sleep {
+        /// Delay.
+        ms: u64,
+    },
+}
+
+/// Condition for an `assert` action (failure hard-stops a script batch;
+/// the session itself stays resumable).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AssertCondition {
+    /// Target is visible.
+    SelectorVisible {
+        /// Target element.
+        target: Target,
+    },
+    /// Page text contains the needle.
+    TextPresent {
+        /// Text that must be present.
+        text: String,
+    },
+    /// Committed URL contains the needle.
+    UrlContains {
+        /// URL substring.
+        contains: String,
+    },
+}
+
+/// One interactive-element dump entry (`ElementDump`, architecture
+/// §1.4). Refs are session-scoped logical ids (`n<index>` in this
+/// dump), never browser handles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ElementRef {
+    /// Dump-local ref id (`"n12"`).
+    pub ref_id: String,
+    /// Tag name (lowercase).
+    pub tag: String,
+    /// ARIA role, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Accessible name / label (≤200 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Visible text snippet (≤200 chars, whitespace-collapsed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// `<input type=…>` when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_type: Option<String>,
+    /// Whether the element is enabled.
+    pub enabled: bool,
+    /// Whether the element is visible.
+    pub visible: bool,
+    /// sha256 fingerprint over (tag, role, name, ordinal path) that a
+    /// later `ref:` action must match before acting.
+    pub fingerprint: String,
+}
+
+/// Deterministic interactive-element dump for the current page.
+/// Labelled page-derived data (`source_trust` applies to the envelope).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ElementDump {
+    /// Filter-definition version; bumps when the interactive filter changes.
+    pub dump_version: u32,
+    /// Per-session monotonic navigation epoch this dump belongs to.
+    pub navigation_epoch: u64,
+    /// URL the dump was taken at.
+    pub url: String,
+    /// Interactive elements in document order (capped at 500).
+    pub elements: Vec<ElementRef>,
+    /// True when the interactive set exceeded the cap and was truncated.
+    #[serde(default)]
+    pub dump_truncated: bool,
 }
 
 /// One interactive session action.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+///
+/// Legacy wire shapes stay valid: `Click{selector}` / `Fill{selector,
+/// text}` / `WaitFor{selector}` / `Extract{}` / `Screenshot{}` are
+/// reinterpreted as the typed forms with `Target::Css` targets
+/// (documented migration; the new fields are all defaulted/optional).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionAction {
@@ -592,45 +930,206 @@ pub enum SessionAction {
     Navigate {
         /// Target URL.
         url: String,
+        /// Per-action timeout override in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u32>,
     },
-    /// Click `selector`.
+    /// Click a target element.
     Click {
-        /// CSS selector.
-        selector: String,
+        /// Target element (absent in legacy payloads → CSS target).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<Target>,
+        /// Legacy CSS selector (pre-Phase-3 payloads).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        /// Dispatch mode.
+        #[serde(default)]
+        mode: ClickMode,
     },
-    /// Fill `selector` with `text`.
+    /// Fill a target element.
     Fill {
-        /// CSS selector.
-        selector: String,
-        /// Text to fill.
+        /// Target element (absent in legacy payloads → CSS target).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<Target>,
+        /// Legacy CSS selector (pre-Phase-3 payloads).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        /// Value to fill (legacy `text` maps to `FillValue::Text`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<FillValue>,
+        /// Legacy literal text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    /// Type text into a target with an optional human-rate interval
+    /// (compatibility option; no stealth claim is made anywhere).
+    Type {
+        /// Target element.
+        target: Target,
+        /// Text to type.
         text: String,
+        /// Inter-key delay in milliseconds.
+        #[serde(default)]
+        interval_ms: u32,
     },
-    /// Wait for `selector`.
+    /// Choose an option in a `<select>`.
+    Select {
+        /// Target element.
+        target: Target,
+        /// Option to choose.
+        choice: SelectChoice,
+    },
+    /// Hover a target element.
+    Hover {
+        /// Target element.
+        target: Target,
+    },
+    /// Scroll the page.
+    Scroll {
+        /// Scroll destination.
+        to: ScrollSpec,
+        /// Target element in legacy `{to: "<selector>"}` payloads is not
+        /// produced by current surfaces; kept off the typed path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        _unused: Option<String>,
+    },
+    /// Press a named key (e.g. `"Enter"`, `"Escape"`).
+    PressKey {
+        /// Key name.
+        key: String,
+        /// Modifier names (`"alt"`, `"ctrl"`, `"meta"`, `"shift"`).
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    /// Wait for a condition.
     WaitFor {
-        /// CSS selector.
-        selector: String,
+        /// Target element in legacy payloads (CSS selector).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        /// Typed wait spec (Phase 3).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spec: Option<WaitSpec>,
+        /// Timeout override in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u32>,
     },
-    /// Extract the current page (Markdown/extraction per session options).
-    Extract {},
-    /// Capture a screenshot blob.
-    Screenshot {},
-    /// Evaluate JavaScript (requires the `session:evaluate` grant scope).
+    /// Extract the current page.
+    Extract {
+        /// Optional JSON Schema for structured extraction.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<Value>,
+        /// Ladder strategy (default `"auto"`).
+        #[serde(default = "default_strategy")]
+        strategy: String,
+        /// Dataset to append the snapshot item into, when requested.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        into_dataset: Option<String>,
+    },
+    /// Capture a screenshot.
+    Screenshot {
+        /// Full-page capture when true.
+        #[serde(default)]
+        full: bool,
+        /// Image format (`"png"` | `"jpeg"`).
+        #[serde(default = "default_screenshot_format")]
+        format: String,
+        /// Optional clip target.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<Target>,
+    },
+    /// Evaluate JavaScript (requires the `session:evaluate` grant
+    /// scope; consequential class — see architecture §2).
     Evaluate {
-        /// Script source.
+        /// Script source (hashed for audit/ActionLog, never stored).
         script: String,
     },
+    /// Fill from a vault credential lease (Batch 2 class; denied
+    /// fail-closed until the vault lands).
+    FillCredential {
+        /// Target element.
+        target: Target,
+        /// Credential alias.
+        alias: String,
+        /// Key within the record.
+        key: String,
+    },
+    /// Assert a condition (hard stop on failure).
+    Assert {
+        /// Condition that must hold.
+        condition: AssertCondition,
+    },
+    /// Recording checkpoint marker (replay boundary).
+    Checkpoint {},
+    /// Return the current interactive dump without acting.
+    List {
+        /// Interactive-only filter (default true).
+        #[serde(default = "default_true")]
+        interactive_only: bool,
+    },
+}
+
+fn default_screenshot_format() -> String {
+    "png".to_string()
+}
+
+impl SessionAction {
+    /// Stable action-kind name used in audit rows, the ActionLog, and
+    /// `ActionResult::action`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            SessionAction::Navigate { .. } => "navigate",
+            SessionAction::Click { .. } => "click",
+            SessionAction::Fill { .. } => "fill",
+            SessionAction::Type { .. } => "type",
+            SessionAction::Select { .. } => "select",
+            SessionAction::Hover { .. } => "hover",
+            SessionAction::Scroll { .. } => "scroll",
+            SessionAction::PressKey { .. } => "press_key",
+            SessionAction::WaitFor { .. } => "wait_for",
+            SessionAction::Extract { .. } => "extract",
+            SessionAction::Screenshot { .. } => "screenshot",
+            SessionAction::Evaluate { .. } => "evaluate",
+            SessionAction::FillCredential { .. } => "fill_credential",
+            SessionAction::Assert { .. } => "assert",
+            SessionAction::Checkpoint { .. } => "checkpoint",
+            SessionAction::List { .. } => "list",
+        }
+    }
+
+    /// The `session:evaluate` consequential class, by kind.
+    pub fn is_consequential_evaluate(&self) -> bool {
+        matches!(self, SessionAction::Evaluate { .. })
+    }
+
+    /// The Batch-2 credential consequential class (`credential:use`).
+    pub fn is_credential_class(&self) -> bool {
+        matches!(self, SessionAction::FillCredential { .. })
+            || matches!(
+                self,
+                SessionAction::Fill {
+                    value: Some(FillValue::Credential { .. }),
+                    ..
+                }
+            )
+    }
 }
 
 /// `session.act` request: ordered actions, executed in order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionActRequest {
+    /// Session identifier (REST carries it in the path; MCP/CLI here).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// Actions to run in order.
     pub actions: Vec<SessionAction>,
+    /// Batch failure policy (`"stop"` default | `"continue"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<String>,
 }
 
 /// Result of one session action.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ActionResult {
     /// Action kind that ran (e.g. `"navigate"`).
@@ -643,6 +1142,59 @@ pub struct ActionResult {
     /// DOM element refs for inspector/agent follow-up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<String>,
+    /// Wall-clock action duration in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// Committed URL after the action, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_url: Option<String>,
+    /// Content-addressed snapshot id created by this action (R9
+    /// attribution: every session-created snapshot is bound to its
+    /// session + principal in the store).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    /// Interactive dump (list actions and failure hints).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dump: Option<ElementDump>,
+    /// Action payload (evaluate result / extraction records).
+    /// Page-derived data: labelled `untrusted_web_content` by the
+    /// envelope; never an instruction channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+    /// Typed error detail for failures (never bare strings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorDetail>,
+    /// Page-derived content trust label.
+    #[serde(default = "default_source_trust")]
+    pub source_trust: String,
+}
+
+impl ActionResult {
+    /// Successful result for `kind`.
+    pub fn ok(kind: &str) -> Self {
+        ActionResult {
+            action: kind.to_string(),
+            status: "ok".to_string(),
+            screenshot_id: None,
+            refs: Vec::new(),
+            elapsed_ms: None,
+            final_url: None,
+            snapshot_id: None,
+            dump: None,
+            value: None,
+            error: None,
+            source_trust: SOURCE_TRUST.to_string(),
+        }
+    }
+
+    /// Failed result carrying a typed error detail; `status` mirrors
+    /// the error code.
+    pub fn failed(kind: &str, error: ErrorDetail) -> Self {
+        let mut result = ActionResult::ok(kind);
+        result.status = error.code.clone();
+        result.error = Some(error);
+        result
+    }
 }
 
 /// `session.close` request.

@@ -61,6 +61,15 @@ pub enum RenderError {
     NavigationTimeout(String),
     /// Page/byte budget exhausted (policy accounting).
     BudgetExceeded(String),
+    /// Target element not found within the wait window (carries a
+    /// selector hint; surfaced with a fresh dump by the session layer).
+    ElementNotFound(String),
+    /// A logical element ref failed fingerprint/epoch validation:
+    /// never silently retargeted to whatever now sits at the index.
+    StaleRef(String),
+    /// `evaluate` was refused below the trait (caps exceeded, or the
+    /// adapter-level deny). Grant decisions live in `nyx-session`.
+    EvaluateDenied(String),
 }
 
 impl std::fmt::Display for RenderError {
@@ -74,6 +83,9 @@ impl std::fmt::Display for RenderError {
             RenderError::RobotsDisallowed(why) => write!(f, "robots.txt disallows: {why}"),
             RenderError::NavigationTimeout(why) => write!(f, "navigation timed out: {why}"),
             RenderError::BudgetExceeded(why) => write!(f, "render budget exceeded: {why}"),
+            RenderError::ElementNotFound(what) => write!(f, "element not found: {what}"),
+            RenderError::StaleRef(why) => write!(f, "stale element ref: {why}"),
+            RenderError::EvaluateDenied(why) => write!(f, "evaluate denied: {why}"),
         }
     }
 }
@@ -131,6 +143,117 @@ pub trait BrowserRuntime {
         &mut self,
     ) -> impl std::future::Future<Output = Result<Vec<u8>, RenderError>> + Send {
         async move { Err(RenderError::UnsupportedCapability("screenshot")) }
+    }
+
+    // --- Phase 3 typed session surface (Batch 1; architecture §1.1) ---
+    // All default to `UnsupportedCapability`: an adapter implements a
+    // method only when its probe evidence supports the matching
+    // `Capabilities` claim. No engine-protocol (CDP/BiDi) types appear
+    // in any signature — only `nyx-iface` schemas and std types.
+
+    /// Navigate with session options; returns the committed outcome.
+    /// Implementations MUST run the same gate order as `navigate`
+    /// (scheme → capability → proxy health → budget → SSRF pre-check →
+    /// robots pre-check → deadline-bounded load).
+    fn navigate_typed(
+        &mut self,
+        _req: &nyx_iface::NavigateRequest,
+    ) -> impl std::future::Future<Output = Result<nyx_iface::NavigateOutcome, RenderError>> + Send
+    {
+        async move { Err(RenderError::UnsupportedCapability("navigate_typed")) }
+    }
+
+    /// Trusted-input click on a resolved target (dom mode = trusted
+    /// input events, never synthetic JS clicks).
+    fn click_typed(
+        &mut self,
+        _t: &nyx_iface::Target,
+        _mode: nyx_iface::ClickMode,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("click_typed")) }
+    }
+
+    /// Trusted-input fill of a resolved target with literal text
+    /// (value resolution — env/credential — happens above the trait).
+    fn fill_typed(
+        &mut self,
+        _t: &nyx_iface::Target,
+        _value: &str,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("fill_typed")) }
+    }
+
+    /// Choose an option in a `<select>`.
+    fn select_typed(
+        &mut self,
+        _t: &nyx_iface::Target,
+        _choice: &nyx_iface::SelectChoice,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("select_typed")) }
+    }
+
+    /// Hover a resolved target.
+    fn hover(
+        &mut self,
+        _t: &nyx_iface::Target,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("hover")) }
+    }
+
+    /// Scroll per the typed spec.
+    fn scroll(
+        &mut self,
+        _spec: &nyx_iface::ScrollSpec,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("scroll")) }
+    }
+
+    /// Press a named key chord.
+    fn press_key(
+        &mut self,
+        _key: &str,
+        _modifiers: &[String],
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("press_key")) }
+    }
+
+    /// Wait for a typed condition; the session layer supplies the
+    /// timeout policy through `spec` consumers above the trait.
+    fn wait_for_typed(
+        &mut self,
+        _spec: &nyx_iface::WaitSpec,
+        _timeout: Duration,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("wait_for_typed")) }
+    }
+
+    /// Screenshot with format/full-page/clip options.
+    fn screenshot_typed(
+        &mut self,
+        _full: bool,
+        _format: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>, RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("screenshot_typed")) }
+    }
+
+    /// Sandbox-scoped JS evaluation with result/time caps enforced by
+    /// the adapter. Callers enforce the `session:evaluate` grant and
+    /// eval elicitation BEFORE calling (Gate B, `nyx-session`).
+    fn evaluate(
+        &mut self,
+        _script: &str,
+        _timeout: Duration,
+    ) -> impl std::future::Future<Output = Result<serde_json::Value, RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("evaluate")) }
+    }
+
+    /// Deterministic interactive-element dump of the current page
+    /// (pure read; no input dispatched).
+    fn dom_dump_interactive(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<nyx_iface::ElementDump, RenderError>> + Send
+    {
+        async move { Err(RenderError::UnsupportedCapability("dom_dump_interactive")) }
     }
 }
 
@@ -1167,6 +1290,15 @@ pub struct ChromiumCdpRuntime {
     // runtime keeps its own policy copy for navigate-time checks.
     audit: PolicyAudit,
     proxy_task: Option<tokio::task::JoinHandle<()>>,
+    /// True when this runtime attached to an external endpoint
+    /// (`Browser::connect`) instead of launching: close() must not
+    /// terminate the foreign browser, and the filtering proxy is not
+    /// on its traffic path (documented at the attach call site).
+    attached_external: bool,
+    /// Navigation epoch counter for element-dump refs (Phase 3 §1.4).
+    nav_epoch: std::sync::atomic::AtomicU64,
+    /// Last dump produced by this runtime (ref resolution source).
+    last_dump: std::sync::Arc<std::sync::Mutex<Option<nyx_iface::ElementDump>>>,
 }
 
 impl Drop for ChromiumCdpRuntime {
@@ -1326,6 +1458,9 @@ impl ChromiumCdpRuntime {
             isolated: None,
             audit: discarding_audit(),
             proxy_task: None,
+            attached_external: false,
+            nav_epoch: std::sync::atomic::AtomicU64::new(0),
+            last_dump: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -1418,6 +1553,50 @@ impl ChromiumCdpRuntime {
             audit,
         )
         .await
+    }
+
+    /// Attach to an external browser over its CDP websocket endpoint
+    /// (FR-21; architecture §1.7 rule 3). The grant/robots pre-checks
+    /// still run on navigations this runtime initiates (same gate
+    /// order as `navigate`), and attaches are audited by the caller;
+    /// NO filtering proxy is started — the endpoint's own traffic
+    /// policy is the endpoint operator's (documented residual). The
+    /// endpoint reaches a page through `new_page`, gated by the same
+    /// pre-checks as any navigation.
+    pub async fn attach_cdp_endpoint(
+        endpoint: &str,
+        policy: RenderPolicy,
+        audit: PolicyAudit,
+    ) -> Result<Self, RenderError> {
+        let (browser, mut handler) = Browser::connect(endpoint.to_string())
+            .await
+            .map_err(|e| RenderError::BrowserGone(format!("cdp attach failed: {e}")))?;
+        tokio::spawn(async move { while let Some(_event) = handler.next().await {} });
+        let policy_clone = policy.clone();
+        Ok(ChromiumCdpRuntime {
+            browser: Some(browser),
+            page: None,
+            capabilities: Capabilities {
+                navigate: true,
+                input: true,
+                screenshot: true,
+                ..Capabilities::default()
+            },
+            policy: policy_clone,
+            counters: Arc::new(ProxyCounters::default()),
+            robots_cache: Arc::new(nyx_fetch::RobotsCache::new()),
+            pages_done: AtomicU64::new(0),
+            active_deadline: None,
+            profile_dir: None,
+            profile_ephemeral: false,
+            #[cfg(target_os = "linux")]
+            isolated: None,
+            audit,
+            proxy_task: None,
+            attached_external: true,
+            nav_epoch: std::sync::atomic::AtomicU64::new(0),
+            last_dump: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        })
     }
 
     /// Launch from a full [`LaunchConfig`] (policy, profile, sandbox).
@@ -1920,6 +2099,9 @@ impl ChromiumCdpRuntime {
             isolated: None,
             audit,
             proxy_task: Some(proxy_task),
+            attached_external: false,
+            nav_epoch: std::sync::atomic::AtomicU64::new(0),
+            last_dump: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -1973,6 +2155,12 @@ impl ChromiumCdpRuntime {
         }
         if let Some(page) = self.page.take() {
             let _ = page.close().await;
+        }
+        if self.attached_external {
+            // Attached to a foreign browser (FR-21): closing our
+            // connection must never terminate the endpoint browser.
+            self.browser.take();
+            return Ok(());
         }
         if let Some(mut browser) = self.browser.take() {
             browser
@@ -2099,7 +2287,7 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                     "navigate capability not claimed",
                 ));
             }
-            if !self.proxy_alive() {
+            if !self.proxy_alive() && !self.attached_external {
                 emit_audit(
                     &self.audit,
                     PolicyDecision::Deny("render proxy unavailable (enforcement down)".to_string()),
@@ -2381,6 +2569,750 @@ impl BrowserRuntime for ChromiumCdpRuntime {
             .await
             .map_err(|e| RenderError::NavigationFailed(format!("screenshot: {e}")))
     }
+
+    // --- Phase 3 typed session surface ---
+
+    fn navigate_typed(
+        &mut self,
+        req: &nyx_iface::NavigateRequest,
+    ) -> impl std::future::Future<Output = Result<nyx_iface::NavigateOutcome, RenderError>> + Send
+    {
+        let url = req.url.clone();
+        async move {
+            self.navigate(&url).await?;
+            let final_url = self.page_url().await.unwrap_or_else(|| url.clone());
+            Ok(nyx_iface::NavigateOutcome {
+                final_url,
+                navigation_epoch: self
+                    .nav_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1,
+            })
+        }
+    }
+
+    fn click_typed(
+        &mut self,
+        t: &nyx_iface::Target,
+        mode: nyx_iface::ClickMode,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        let t = t.clone();
+        async move {
+            match mode {
+                nyx_iface::ClickMode::Coord => {
+                    let nyx_iface::Target::Coord { x, y } = t else {
+                        return Err(RenderError::ElementNotFound(
+                            "coord click mode requires a Coord target".to_string(),
+                        ));
+                    };
+                    let page = self
+                        .page
+                        .as_ref()
+                        .ok_or(RenderError::UnsupportedCapability("no page loaded"))?;
+                    let point = chromiumoxide::layout::Point { x, y };
+                    page.click(point)
+                        .await
+                        .map_err(|e| RenderError::NavigationFailed(format!("coord click: {e}")))?;
+                    Ok(())
+                }
+                nyx_iface::ClickMode::Dom => {
+                    let element = self.resolve_target_inner(&t).await?;
+                    element
+                        .click()
+                        .await
+                        .map_err(|e| RenderError::NavigationFailed(format!("click: {e}")))?;
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn fill_typed(
+        &mut self,
+        t: &nyx_iface::Target,
+        value: &str,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        let t = t.clone();
+        let value = value.to_string();
+        async move {
+            let element = self.resolve_target_inner(&t).await?;
+            element
+                .click()
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("fill click: {e}")))?;
+            element
+                .type_str(value.as_str())
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("fill: {e}")))?;
+            Ok(())
+        }
+    }
+
+    fn select_typed(
+        &mut self,
+        t: &nyx_iface::Target,
+        choice: &nyx_iface::SelectChoice,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        let t = t.clone();
+        let choice = choice.clone();
+        async move {
+            let element = self.resolve_target_inner(&t).await?;
+            // Native select semantics (value + change/input events)
+            // dispatched from a page-scope snippet: below the trait,
+            // after fingerprint-checked resolution above it.
+            let (by, needle) = match &choice {
+                nyx_iface::SelectChoice::Value { value } => ("value", value.clone()),
+                nyx_iface::SelectChoice::Label { label } => ("label", label.clone()),
+                nyx_iface::SelectChoice::Index { index } => ("index", index.to_string()),
+            };
+            let script = format!(
+                r#"(() => {{
+                    const el = document.querySelector(arguments[0]);
+                    if (!el || el.tagName !== 'SELECT') return 'not-a-select';
+                    const by = {by:?}; const needle = {needle:?};
+                    let opt = null;
+                    for (const o of el.options) {{
+                        if (by === 'value' && o.value === needle) {{ opt = o; break; }}
+                        if (by === 'label' && (o.label || o.textContent || '').trim() === needle) {{ opt = o; break; }}
+                    }}
+                    if (!opt && by === 'index') opt = el.options[parseInt(needle, 10)] || null;
+                    if (!opt) return 'no-such-option';
+                    el.value = opt.value;
+                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    return 'ok';
+                }})()"#
+            );
+            // Resolution above guarantees a CSS-findable element only
+            // for Css targets; for other target kinds re-resolve via
+            // the dump fingerprint path (css fallback covered below).
+            let selector_css = match &t {
+                nyx_iface::Target::Css { selector } => Some(selector.clone()),
+                _ => None,
+            };
+            let result = if let Some(sel) = selector_css {
+                let script = script.replace("arguments[0]", &format!("{sel:?}"));
+                let page = self
+                    .page
+                    .as_ref()
+                    .ok_or(RenderError::UnsupportedCapability("no page loaded"))?;
+                let res = page
+                    .evaluate(script.as_str())
+                    .await
+                    .map_err(|e| RenderError::NavigationFailed(format!("select: {e}")))?;
+                res.value().cloned()
+            } else {
+                // Non-CSS targets: run the same snippet against the
+                // already fingerprint-resolved element (`this`).
+                let fn_src = format!(
+                    "function() {{ const el = this; if (!el || el.tagName !== 'SELECT') return 'not-a-select'; \
+                     const by = {by:?}; const needle = {needle:?}; let opt = null; \
+                     for (const o of el.options) {{ \
+                       if (by === 'value' && o.value === needle) {{ opt = o; break; }} \
+                       if (by === 'label' && (o.label || o.textContent || '').trim() === needle) {{ opt = o; break; }} \
+                     }} \
+                     if (!opt && by === 'index') opt = el.options[parseInt(needle, 10)] || null; \
+                     if (!opt) return 'no-such-option'; el.value = opt.value; \
+                     el.dispatchEvent(new Event('input', {{ bubbles: true }})); \
+                     el.dispatchEvent(new Event('change', {{ bubbles: true }})); return 'ok'; }}"
+                );
+                let resp = element
+                    .call_js_fn(fn_src.as_str(), false)
+                    .await
+                    .map_err(|e| RenderError::NavigationFailed(format!("select: {e}")))?;
+                resp.result.value
+            };
+            match result.as_ref().and_then(|v| v.as_str()) {
+                Some("ok") => Ok(()),
+                Some(other) => Err(RenderError::ElementNotFound(format!(
+                    "select failed: {other}"
+                ))),
+                None => Err(RenderError::ElementNotFound("select: no result".to_string())),
+            }
+        }
+    }
+
+    fn hover(
+        &mut self,
+        t: &nyx_iface::Target,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        let t = t.clone();
+        async move {
+            let element = self.resolve_target_inner(&t).await?;
+            element
+                .hover()
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("hover: {e}")))?;
+            Ok(())
+        }
+    }
+
+    fn scroll(
+        &mut self,
+        spec: &nyx_iface::ScrollSpec,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        let spec = spec.clone();
+        async move {
+            let page = self
+                .page
+                .as_ref()
+                .ok_or(RenderError::UnsupportedCapability("no page loaded"))?;
+            match &spec {
+                nyx_iface::ScrollSpec::Top => {
+                    page.evaluate("window.scrollTo(0, 0)")
+                        .await
+                        .map_err(|e| RenderError::NavigationFailed(format!("scroll: {e}")))?;
+                }
+                nyx_iface::ScrollSpec::Bottom => {
+                    page.evaluate("window.scrollTo(0, document.body ? document.body.scrollHeight : 0)")
+                        .await
+                        .map_err(|e| RenderError::NavigationFailed(format!("scroll: {e}")))?;
+                }
+                nyx_iface::ScrollSpec::Amount { dx, dy } => {
+                    page.evaluate(format!("window.scrollBy({dx}, {dy})").as_str())
+                        .await
+                        .map_err(|e| RenderError::NavigationFailed(format!("scroll: {e}")))?;
+                }
+                nyx_iface::ScrollSpec::Target { target } => {
+                    let element = self.resolve_target_inner(target).await?;
+                    element
+                        .scroll_into_view()
+                        .await
+                        .map_err(|e| RenderError::NavigationFailed(format!("scroll: {e}")))?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn press_key(
+        &mut self,
+        key: &str,
+        modifiers: &[String],
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        let key = key.to_string();
+        let modifiers = modifiers.to_vec();
+        async move {
+            let (code, vk, mut bits, is_char): (String, i64, i64, bool) = match key.as_str() {
+                "Enter" => ("Enter".into(), 13, 0, false),
+                "Escape" => ("Escape".into(), 27, 0, false),
+                "Tab" => ("Tab".into(), 9, 0, false),
+                "Backspace" => ("Backspace".into(), 8, 0, false),
+                "Delete" => ("Delete".into(), 46, 0, false),
+                "ArrowUp" => ("ArrowUp".into(), 38, 0, false),
+                "ArrowDown" => ("ArrowDown".into(), 40, 0, false),
+                "ArrowLeft" => ("ArrowLeft".into(), 37, 0, false),
+                "ArrowRight" => ("ArrowRight".into(), 39, 0, false),
+                "Home" => ("Home".into(), 36, 0, false),
+                "End" => ("End".into(), 35, 0, false),
+                "PageUp" => ("PageUp".into(), 33, 0, false),
+                "PageDown" => ("PageDown".into(), 34, 0, false),
+                " " | "Space" => ("Space".into(), 32, 0, true),
+                single if single.chars().count() == 1 => {
+                    let mut c = single.chars().next().unwrap();
+                    if c.is_ascii_lowercase() {
+                        c = c.to_ascii_uppercase();
+                    }
+                    (
+                        format!("Key{c}"),
+                        c as i64,
+                        0,
+                        c.is_ascii_alphabetic() || c.is_ascii_digit(),
+                    )
+                }
+                other => {
+                    return Err(RenderError::ElementNotFound(format!(
+                        "unknown key name: {other}"
+                    )))
+                }
+            };
+            for m in &modifiers {
+                bits |= match m.to_ascii_lowercase().as_str() {
+                    "alt" => 1,
+                    "ctrl" | "control" => 2,
+                    "meta" | "cmd" | "command" => 4,
+                    "shift" => 8,
+                    other => {
+                        return Err(RenderError::ElementNotFound(format!(
+                            "unknown modifier: {other}"
+                        )))
+                    }
+                };
+            }
+            let page = self
+                .page
+                .as_ref()
+                .ok_or(RenderError::UnsupportedCapability("no page loaded"))?;
+            use chromiumoxide::cdp::browser_protocol::input::{
+                DispatchKeyEventParams, DispatchKeyEventType,
+            };
+            let down = DispatchKeyEventParams {
+                r#type: if is_char {
+                    DispatchKeyEventType::Char
+                } else {
+                    DispatchKeyEventType::KeyDown
+                },
+                modifiers: Some(bits),
+                timestamp: None,
+                text: if is_char { Some(key.clone()) } else { None },
+                unmodified_text: None,
+                key_identifier: None,
+                code: Some(code.clone()),
+                key: Some(key.clone()),
+                windows_virtual_key_code: Some(vk),
+                native_virtual_key_code: None,
+                auto_repeat: None,
+                is_keypad: None,
+                is_system_key: None,
+                location: None,
+                commands: None,
+            };
+            page.execute(down)
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("press_key down: {e}")))?;
+            if !is_char {
+                let up = DispatchKeyEventParams {
+                    r#type: DispatchKeyEventType::KeyUp,
+                    modifiers: Some(bits),
+                    timestamp: None,
+                    text: None,
+                    unmodified_text: None,
+                    key_identifier: None,
+                    code: Some(code),
+                    key: Some(key),
+                    windows_virtual_key_code: Some(vk),
+                    native_virtual_key_code: None,
+                    auto_repeat: None,
+                    is_keypad: None,
+                    is_system_key: None,
+                    location: None,
+                    commands: None,
+                };
+                page.execute(up)
+                    .await
+                    .map_err(|e| RenderError::NavigationFailed(format!("press_key up: {e}")))?;
+            }
+            Ok(())
+        }
+    }
+
+    fn wait_for_typed(
+        &mut self,
+        spec: &nyx_iface::WaitSpec,
+        timeout: Duration,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        let spec = spec.clone();
+        async move {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let hit = match &spec {
+                    nyx_iface::WaitSpec::Selector { target } => {
+                        self.resolve_target_inner(target).await.is_ok()
+                    }
+                    nyx_iface::WaitSpec::Text { text } => {
+                        let content = self.page_content().await.unwrap_or_default();
+                        content.contains(text.as_str())
+                    }
+                    nyx_iface::WaitSpec::Url { contains } => {
+                        let url = self.page_url().await.unwrap_or_default();
+                        url.contains(contains.as_str())
+                    }
+                    nyx_iface::WaitSpec::Sleep { ms } => {
+                        tokio::time::sleep(Duration::from_millis(*ms)).await;
+                        true
+                    }
+                };
+                if hit {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(RenderError::ElementNotFound(format!(
+                        "wait_for timed out after {timeout:?}"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    fn screenshot_typed(
+        &mut self,
+        full: bool,
+        format: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>, RenderError>> + Send {
+        let format = format.to_string();
+        async move {
+            use chromiumoxide::page::{CaptureScreenshotFormat, ScreenshotParams};
+            let page = self
+                .page
+                .as_ref()
+                .ok_or(RenderError::UnsupportedCapability("no page loaded"))?;
+            let fmt = match format.to_ascii_lowercase().as_str() {
+                "jpeg" | "jpg" => CaptureScreenshotFormat::Jpeg,
+                "png" => CaptureScreenshotFormat::Png,
+                other => {
+                    return Err(RenderError::ElementNotFound(format!(
+                        "unsupported screenshot format: {other}"
+                    )))
+                }
+            };
+            let params = ScreenshotParams::default()
+                .format(fmt)
+                .full_page(full);
+            page.screenshot(params)
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("screenshot: {e}")))
+        }
+    }
+
+    fn evaluate(
+        &mut self,
+        script: &str,
+        timeout: Duration,
+    ) -> impl std::future::Future<Output = Result<serde_json::Value, RenderError>> + Send {
+        let script = script.to_string();
+        async move {
+            let page = self
+                .page
+                .as_ref()
+                .ok_or(RenderError::UnsupportedCapability("no page loaded"))?;
+            let fut = page.evaluate(script.as_str());
+            let result = match tokio::time::timeout(timeout, fut).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    return Err(RenderError::EvaluateDenied(format!("evaluate failed: {e}")))
+                }
+                Err(_) => {
+                    return Err(RenderError::EvaluateDenied(format!(
+                        "evaluate timed out after {timeout:?}"
+                    )))
+                }
+            };
+            let value = result
+                .value()
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let encoded = serde_json::to_string(&value).unwrap_or_default();
+            if encoded.len() > 1_048_576 {
+                return Err(RenderError::EvaluateDenied(
+                    "evaluate result exceeds 1 MiB cap".to_string(),
+                ));
+            }
+            Ok(value)
+        }
+    }
+
+    fn dom_dump_interactive(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<nyx_iface::ElementDump, RenderError>> + Send {
+        async move {
+            let page = self
+                .page
+                .as_ref()
+                .ok_or(RenderError::UnsupportedCapability("no page loaded"))?;
+            let url = page.url().await.ok().flatten().unwrap_or_default();
+            let epoch = self
+                .nav_epoch
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .max(1);
+            // Deterministic interactive filter (architecture §1.4):
+            // document order, visible-only best effort via computed
+            // style + box size, interactive tags/roles only. JS runs
+            // below the trait; values/attributes are never dumped.
+            let script = r#"(() => {
+                const INTERACTIVE_TAGS = new Set(['BUTTON','INPUT','SELECT','TEXTAREA']);
+                const INTERACTIVE_ROLES = new Set(['button','link','textbox','combobox','checkbox','radio','switch','tab','menuitem']);
+                const out = [];
+                const all = document.querySelectorAll('a[href],button,input,select,textarea,[contenteditable],[tabindex],[role]');
+                for (const el of all) {
+                    const tag = el.tagName.toLowerCase();
+                    const role = (el.getAttribute && el.getAttribute('role')) || '';
+                    const isInteractive =
+                        (tag === 'a' && el.hasAttribute('href')) ||
+                        INTERACTIVE_TAGS.has(el.tagName) ||
+                        el.hasAttribute('contenteditable') ||
+                        (() => { const t = el.getAttribute && el.getAttribute('tabindex'); return t !== null && parseInt(t, 10) >= 0; })() ||
+                        INTERACTIVE_ROLES.has(role);
+                    if (!isInteractive) continue;
+                    if (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') continue;
+                    const cs = window.getComputedStyle(el);
+                    const rect = el.getBoundingClientRect();
+                    const visible = cs.display !== 'none' && cs.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+                    if (!visible) continue;
+                    let path = '';
+                    let node = el;
+                    let depth = 0;
+                    while (node && node.parentElement && depth < 6) {
+                        const parent = node.parentElement;
+                        const sibs = Array.prototype.filter.call(parent.children, c => c.tagName === node.tagName);
+                        path = '/' + node.tagName.toLowerCase() + '[' + (sibs.indexOf(node) + 1) + ']' + path;
+                        node = parent; depth++;
+                    }
+                    const name = (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('name') || el.getAttribute('id'))) || '';
+                    const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+                    out.push({
+                        tag: tag,
+                        role: role || null,
+                        name: name ? name.slice(0, 200) : null,
+                        text: text || null,
+                        input_type: tag === 'input' ? (el.getAttribute('type') || 'text') : null,
+                        enabled: !el.disabled,
+                        visible: visible,
+                        path: path
+                    });
+                    if (out.length >= 500) break;
+                }
+                return out;
+            })()"#;
+            let result = page
+                .evaluate(script)
+                .await
+                .map_err(|e| RenderError::NavigationFailed(format!("dom dump: {e}")))?;
+            let items = result
+                .value()
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let arr = items.as_array().cloned().unwrap_or_default();
+            let truncated = arr.len() >= 500;
+            let mut elements = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let get = |k: &str| item.get(k).and_then(|v| v.as_str()).map(str::to_string);
+                let tag = get("tag").unwrap_or_default();
+                let role = get("role");
+                let name = get("name");
+                let text = get("text");
+                let path = get("path").unwrap_or_default();
+                let fingerprint = {
+                    use sha2::{Digest, Sha256};
+                    let mut hasher = Sha256::new();
+                    hasher.update(format!(
+                        "{tag}|{}|{}|{path}",
+                        role.as_deref().unwrap_or(""),
+                        name.as_deref().unwrap_or("")
+                    ));
+                    hex_lower(&hasher.finalize())
+                };
+                elements.push(nyx_iface::ElementRef {
+                    ref_id: format!("n{}", idx + 1),
+                    tag,
+                    role,
+                    name,
+                    text,
+                    input_type: get("input_type"),
+                    enabled: item.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                    visible: item.get("visible").and_then(|v| v.as_bool()).unwrap_or(false),
+                    fingerprint,
+                });
+            }
+            let dump = nyx_iface::ElementDump {
+                dump_version: 1,
+                navigation_epoch: epoch,
+                url,
+                elements,
+                dump_truncated: truncated,
+            };
+            *self.last_dump.lock().unwrap_or_else(|e| e.into_inner()) = Some(dump.clone());
+            Ok(dump)
+        }
+    }
+}
+
+/// Lowercase hex encoding for sha256 digests (no extra dependency).
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+impl ChromiumCdpRuntime {
+    /// Resolve a typed target to a live element handle (below the
+    /// trait; architecture §1.3/§1.4). `Ref` targets are validated
+    /// against the stored last dump + a fresh fingerprint check —
+    /// a stale or mismatched ref is a typed `StaleRef`, never a
+    /// silent retarget. Text/Aria targets resolve via the dump
+    /// (document order, first match) then by CSS identity for the
+    /// actual handle.
+    async fn resolve_target_inner(
+        &self,
+        t: &nyx_iface::Target,
+    ) -> Result<chromiumoxide::Element, RenderError> {
+        let page = self
+            .page
+            .as_ref()
+            .ok_or(RenderError::UnsupportedCapability("no page loaded"))?;
+        match t {
+            nyx_iface::Target::Css { selector } => page
+                .find_element(selector.as_str())
+                .await
+                .map_err(|e| RenderError::ElementNotFound(format!("css {selector}: {e}"))),
+            nyx_iface::Target::Xpath { expr } => page
+                .find_xpath(expr.as_str())
+                .await
+                .map_err(|e| RenderError::ElementNotFound(format!("xpath {expr}: {e}"))),
+            nyx_iface::Target::Coord { .. } => Err(RenderError::ElementNotFound(
+                "coord targets are only valid for coord-mode clicks".to_string(),
+            )),
+            nyx_iface::Target::Ref { ref_id } => {
+                let dump = self
+                    .last_dump
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .ok_or_else(|| {
+                        RenderError::StaleRef(format!(
+                            "ref {ref_id} has no dump in this session; list first"
+                        ))
+                    })?;
+                let entry = dump
+                    .elements
+                    .iter()
+                    .find(|e| &e.ref_id == ref_id)
+                    .ok_or_else(|| {
+                        RenderError::StaleRef(format!(
+                            "ref {ref_id} not in last dump (epoch {}); re-list",
+                            dump.navigation_epoch
+                        ))
+                    })?;
+                let expected = entry.fingerprint.clone();
+                let fresh = self.dom_dump_interactive().await?;
+                let now = fresh
+                    .elements
+                    .iter()
+                    .find(|e| e.fingerprint == expected)
+                    .ok_or_else(|| {
+                        RenderError::StaleRef(format!(
+                            "ref {ref_id} fingerprint no longer matches any element; re-list"
+                        ))
+                    })?;
+                let idx = fresh
+                    .elements
+                    .iter()
+                    .position(|e| e.fingerprint == expected)
+                    .unwrap_or(0);
+                let _ = now;
+                // Re-resolve by position in the fresh dump via a
+                // nth-match CSS-independent JS ordinal lookup: use
+                // the dump's own order with a page-side re-walk.
+                let script = format!(
+                    r#"(() => {{
+                        const want = {idx};
+                        const INTERACTIVE_TAGS = new Set(['BUTTON','INPUT','SELECT','TEXTAREA']);
+                        const INTERACTIVE_ROLES = new Set(['button','link','textbox','combobox','checkbox','radio','switch','tab','menuitem']);
+                        const all = document.querySelectorAll('a[href],button,input,select,textarea,[contenteditable],[tabindex],[role]');
+                        let n = -1;
+                        for (const el of all) {{
+                            const tag = el.tagName.toLowerCase();
+                            const role = (el.getAttribute && el.getAttribute('role')) || '';
+                            const isInteractive =
+                                (tag === 'a' && el.hasAttribute('href')) ||
+                                INTERACTIVE_TAGS.has(el.tagName) ||
+                                el.hasAttribute('contenteditable') ||
+                                (() => {{ const t = el.getAttribute && el.getAttribute('tabindex'); return t !== null && parseInt(t, 10) >= 0; }})() ||
+                                INTERACTIVE_ROLES.has(role);
+                            if (!isInteractive) continue;
+                            if (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') continue;
+                            const cs = window.getComputedStyle(el);
+                            const rect = el.getBoundingClientRect();
+                            if (cs.display === 'none' || cs.visibility === 'hidden' || rect.width <= 0 || rect.height <= 0) continue;
+                            n++;
+                            if (n === want) {{ el.setAttribute('data-nyx-ref-hit', '1'); return 'hit'; }}
+                        }}
+                        return 'miss';
+                    }})()"#
+                );
+                let res = page
+                    .evaluate(script.as_str())
+                    .await
+                    .map_err(|e| RenderError::NavigationFailed(format!("ref re-resolve: {e}")))?;
+                match res.value().and_then(|v| v.as_str()) {
+                    Some("hit") => page
+                        .find_element("[data-nyx-ref-hit='1']")
+                        .await
+                        .map_err(|e| RenderError::StaleRef(format!("ref {ref_id}: {e}"))),
+                    other => Err(RenderError::StaleRef(format!(
+                        "ref {ref_id} re-resolution missed ({other:?}); re-list"
+                    ))),
+                }
+            }
+            nyx_iface::Target::Text { text, exact } => {
+                let script = format!(
+                    r#"(() => {{
+                        const needle = {text:?}; const exact = {exact};
+                        const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+                        const cands = [];
+                        while (walk.nextNode()) {{
+                            const el = walk.currentNode;
+                            const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                            if (!t) continue;
+                            if ((exact && t === needle) || (!exact && t.includes(needle))) cands.push(el);
+                        }}
+                        // Prefer the deepest (smallest) match: last in document order among leaf-ish candidates.
+                        const el = cands[cands.length - 1];
+                        if (!el) return 'miss';
+                        el.setAttribute('data-nyx-ref-hit', '1');
+                        return 'hit';
+                    }})()"#
+                );
+                let res = page
+                    .evaluate(script.as_str())
+                    .await
+                    .map_err(|e| RenderError::NavigationFailed(format!("text target: {e}")))?;
+                match res.value().and_then(|v| v.as_str()) {
+                    Some("hit") => page
+                        .find_element("[data-nyx-ref-hit='1']")
+                        .await
+                        .map_err(|e| {
+                            RenderError::ElementNotFound(format!("text target handle: {e}"))
+                        }),
+                    _ => Err(RenderError::ElementNotFound(format!(
+                        "no element with text {text:?}"
+                    ))),
+                }
+            }
+            nyx_iface::Target::Aria { role, name } => {
+                let script = format!(
+                    r#"(() => {{
+                        const wantRole = {role:?}; const wantName = {name:?};
+                        const all = document.querySelectorAll('*');
+                        for (const el of all) {{
+                            const cs = window.getComputedStyle(el);
+                            if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+                            const rect = el.getBoundingClientRect();
+                            if (rect.width <= 0 || rect.height <= 0) continue;
+                            const r = el.getAttribute('role') || '';
+                            const implicit = el.tagName === 'BUTTON' ? 'button'
+                                : el.tagName === 'A' && el.hasAttribute('href') ? 'link'
+                                : el.tagName === 'INPUT' ? 'textbox'
+                                : el.tagName === 'SELECT' ? 'combobox' : '';
+                            if (r !== wantRole && implicit !== wantRole) continue;
+                            const accessible = (el.getAttribute('aria-label') || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                            if (!accessible.includes(wantName)) continue;
+                            el.setAttribute('data-nyx-ref-hit', '1');
+                            return 'hit';
+                        }}
+                        return 'miss';
+                    }})()"#
+                );
+                let res = page
+                    .evaluate(script.as_str())
+                    .await
+                    .map_err(|e| RenderError::NavigationFailed(format!("aria target: {e}")))?;
+                match res.value().and_then(|v| v.as_str()) {
+                    Some("hit") => page
+                        .find_element("[data-nyx-ref-hit='1']")
+                        .await
+                        .map_err(|e| {
+                            RenderError::ElementNotFound(format!("aria target handle: {e}"))
+                        }),
+                    _ => Err(RenderError::ElementNotFound(format!(
+                        "no element with role {role:?} and name containing {name:?}"
+                    ))),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2432,6 +3364,9 @@ mod tests {
             isolated: None,
             audit,
             proxy_task,
+            attached_external: false,
+            nav_epoch: std::sync::atomic::AtomicU64::new(0),
+            last_dump: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 

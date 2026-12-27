@@ -553,6 +553,61 @@ pub struct SnapshotRecord {
     pub blob_relpath: String,
     /// Creation time (unix seconds).
     pub created_at: i64,
+    /// Session that created this snapshot, when session-attributed
+    /// (schema v7; R9: session-created snapshots always carry it).
+    pub session_id: Option<String>,
+    /// Creating principal id, when session-attributed.
+    pub principal_id: Option<String>,
+}
+
+fn session_row(r: &sqlx::sqlite::SqliteRow) -> SessionRecord {
+    let budget: SessionBudgetRecord =
+        serde_json::from_str(&r.get::<String, _>("budget_json")).unwrap_or_default();
+    SessionRecord {
+        id: r.get("id"),
+        principal_id: r.get("principal_id"),
+        state: r.get("state"),
+        engine: r.get("engine"),
+        profile_id: r.get("profile_id"),
+        budget,
+        idle_ttl_s: r.get("idle_ttl_s"),
+        hard_ttl_s: r.get("hard_ttl_s"),
+        created_at: r.get("created_at"),
+        last_active_at: r.get("last_active_at"),
+        closed_at: r.try_get("closed_at").ok().flatten(),
+        pages_used: r.get("pages_used"),
+        actions_run: r.get("actions_run"),
+        current_url: r.get("current_url"),
+    }
+}
+
+fn grant_row(r: &sqlx::sqlite::SqliteRow) -> SessionGrantRecord {
+    SessionGrantRecord {
+        session_id: r.get("session_id"),
+        principal_id: r.get("principal_id"),
+        scope: r.get("scope"),
+        constraint_json: r.get("constraint_json"),
+        issued_at: r.get("issued_at"),
+        expires_at: r.get("expires_at"),
+        revoked_at: r.try_get("revoked_at").ok().flatten(),
+    }
+}
+
+fn action_log_row(r: &sqlx::sqlite::SqliteRow) -> ActionLogRecord {
+    ActionLogRecord {
+        session_id: r.get("session_id"),
+        seq: r.get("seq"),
+        action: r.get("action"),
+        payload_json: r.get("payload_json"),
+        args_hash: r.get("args_hash"),
+        result_json: r.get("result_json"),
+        grant_scopes_used: serde_json::from_str(
+            &r.get::<String, _>("grant_scopes_json"),
+        )
+        .unwrap_or_default(),
+        actor_principal_id: r.get("actor_principal_id"),
+        created_at: r.get("created_at"),
+    }
 }
 
 fn row_to_principal(row: &sqlx::sqlite::SqliteRow) -> PrincipalRecord {
@@ -798,6 +853,149 @@ const SCHEMA_V5: [&str; 4] = [
         created_at INTEGER NOT NULL
     )",
     "CREATE INDEX IF NOT EXISTS idx_deliveries_created ON deliveries(created_at)",
+];
+
+/// Per-session budget caps as stored (mirrors the iface shape without
+/// the store depending on the interface crate — direction rule).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionBudgetRecord {
+    /// Maximum navigations in this session, when bounded.
+    pub pages: Option<u32>,
+    /// Maximum active minutes in this session, when bounded.
+    pub minutes: Option<u32>,
+}
+
+/// A browser-session row (schema v7, Phase 3 Batch 1): lifecycle state,
+/// owning principal, per-session caps, TTL bookkeeping. Times are unix
+/// seconds (store convention).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRecord {
+    /// Session identifier (`ses_…`).
+    pub id: String,
+    /// Owning principal id (never merge identities: cross-principal
+    /// access reads as not-found, corpus-scoping precedent).
+    pub principal_id: String,
+    /// Lifecycle state: active|paused|crashed|failed|closing|closed.
+    pub state: String,
+    /// Adapter/engine name (e.g. `"chromium"`).
+    pub engine: String,
+    /// Mounted profile id, when any (Batch 2).
+    pub profile_id: Option<String>,
+    /// Per-session budget caps.
+    pub budget: SessionBudgetRecord,
+    /// Idle TTL in seconds (default 600).
+    pub idle_ttl_s: i64,
+    /// Hard TTL in seconds (default 7200).
+    pub hard_ttl_s: i64,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Last activity touch (unix seconds).
+    pub last_active_at: i64,
+    /// Close instant (unix seconds), when closed.
+    pub closed_at: Option<i64>,
+    /// Navigations consumed this session.
+    pub pages_used: i64,
+    /// Actions executed this session.
+    pub actions_run: i64,
+    /// Current committed URL, when known.
+    pub current_url: Option<String>,
+}
+
+/// A per-session grant row (schema v7): attenuated copy of a held
+/// principal scope, optionally constrained (exact JSON of the
+/// constraint, e.g. `{"origin":"https://…"}` or `{"alias":"…"}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionGrantRecord {
+    /// Session identifier.
+    pub session_id: String,
+    /// Owning principal id.
+    pub principal_id: String,
+    /// Scope string (security §10 names).
+    pub scope: String,
+    /// Constraint JSON, when constrained.
+    pub constraint_json: String,
+    /// Issued instant (unix seconds).
+    pub issued_at: i64,
+    /// Expiry instant (unix seconds); 0 = dies with the session.
+    pub expires_at: i64,
+    /// Revocation instant (unix seconds), when revoked.
+    pub revoked_at: Option<i64>,
+}
+
+/// One durable ActionLog row (schema v7, data-model §2.5 extended):
+/// every executed action — allowed **and denied** — with the redacted
+/// payload and its hash. Secrets and script bodies never appear here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionLogRecord {
+    /// Session identifier.
+    pub session_id: String,
+    /// Monotone per-session sequence (1-based, append order).
+    pub seq: i64,
+    /// Action kind (`navigate`, `evaluate`, …).
+    pub action: String,
+    /// Redacted action payload JSON (fill values → `"<redacted>"`,
+    /// evaluate scripts → `{"sha256": "…"}`).
+    pub payload_json: String,
+    /// sha256 of the canonical redacted payload.
+    pub args_hash: String,
+    /// Result reference JSON (status/snapshot/screenshot/final URL ids).
+    pub result_json: String,
+    /// Grant scopes this action was checked against.
+    pub grant_scopes_used: Vec<String>,
+    /// Acting principal id.
+    pub actor_principal_id: String,
+    /// Append instant (unix seconds).
+    pub created_at: i64,
+}
+
+/// v7 (Phase 3 Batch 1): browser sessions, attenuated per-session
+/// grants, the durable ActionLog, and the snapshot-attribution index
+/// (R9: session-created snapshots always carry session + principal).
+const SCHEMA_V7: [&str; 9] = [
+    "CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        principal_id TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'active',
+        engine TEXT NOT NULL DEFAULT 'chromium',
+        profile_id TEXT,
+        budget_json TEXT NOT NULL DEFAULT '{}',
+        idle_ttl_s INTEGER NOT NULL DEFAULT 600,
+        hard_ttl_s INTEGER NOT NULL DEFAULT 7200,
+        created_at INTEGER NOT NULL,
+        last_active_at INTEGER NOT NULL,
+        closed_at INTEGER,
+        pages_used INTEGER NOT NULL DEFAULT 0,
+        actions_run INTEGER NOT NULL DEFAULT 0,
+        current_url TEXT
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_principal ON sessions(principal_id, state, created_at)",
+    "CREATE TABLE IF NOT EXISTS session_grants (
+        session_id TEXT NOT NULL REFERENCES sessions(id),
+        principal_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        constraint_json TEXT NOT NULL DEFAULT '{}',
+        issued_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL DEFAULT 0,
+        revoked_at INTEGER,
+        PRIMARY KEY (session_id, scope)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_session_grants_principal ON session_grants(principal_id, scope)",
+    "CREATE TABLE IF NOT EXISTS action_log (
+        session_id TEXT NOT NULL REFERENCES sessions(id),
+        seq INTEGER NOT NULL,
+        action TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        args_hash TEXT NOT NULL,
+        result_json TEXT NOT NULL DEFAULT '{}',
+        grant_scopes_json TEXT NOT NULL DEFAULT '[]',
+        actor_principal_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, seq)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_action_log_session ON action_log(session_id, seq)",
+    "CREATE INDEX IF NOT EXISTS idx_snapshots_session ON snapshots(session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_snapshots_principal ON snapshots(principal_id)",
+    "CREATE INDEX IF NOT EXISTS idx_snapshots_created ON snapshots(created_at DESC)",
 ];
 
 /// Snapshot-row parameters for [`Store::complete_page`]: the blob
@@ -1226,6 +1424,40 @@ impl SqliteStore {
                 }
                 sqlx::query(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(6, ?1)",
+                )
+                .bind(now_unix())
+                .execute(&pool)
+                .await?;
+            }
+            if !applied.contains(&7) {
+                // v7 (Phase 3 Batch 1): sessions, per-session grants,
+                // durable ActionLog, snapshot session attribution (R9).
+                for stmt in SCHEMA_V7 {
+                    sqlx::query(stmt).execute(&pool).await?;
+                }
+                // Attribution columns on existing snapshots tables
+                // (guarded ALTERs, same pattern as v5/v6): session-created
+                // snapshots MUST carry session+principal (R9 constraint).
+                let snap_cols: Vec<String> =
+                    sqlx::query_scalar("SELECT name FROM pragma_table_info('snapshots')")
+                        .fetch_all(&pool)
+                        .await?;
+                for (col, ddl) in [
+                    (
+                        "session_id",
+                        "ALTER TABLE snapshots ADD COLUMN session_id TEXT",
+                    ),
+                    (
+                        "principal_id",
+                        "ALTER TABLE snapshots ADD COLUMN principal_id TEXT",
+                    ),
+                ] {
+                    if !snap_cols.iter().any(|c| c == col) {
+                        sqlx::query(ddl).execute(&pool).await?;
+                    }
+                }
+                sqlx::query(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(7, ?1)",
                 )
                 .bind(now_unix())
                 .execute(&pool)
@@ -3793,13 +4025,16 @@ impl SqliteStore {
             size_bytes: r.get("size_bytes"),
             blob_relpath: r.get("blob_relpath"),
             created_at: r.get("created_at"),
+            session_id: r.try_get("session_id").ok().flatten(),
+            principal_id: r.try_get("principal_id").ok().flatten(),
         }))
     }
 
     /// Corpus-scoped recent snapshots: None caller = unscoped;
     /// Some(pid) keeps snapshots reachable from that principal's
-    /// jobs via pages or dataset items (sync-scrape snapshots with
-    /// no job attribution are owner-visible only).
+    /// jobs via pages or dataset items, plus snapshots attributed
+    /// directly to the principal (schema v7 session attribution, R9);
+    /// sync-scrape snapshots with no attribution are owner-visible only.
     pub async fn list_recent_snapshots_scoped(
         &self,
         caller: Option<&str>,
@@ -3815,6 +4050,7 @@ impl SqliteStore {
                            WHERE p.snapshot_id = s.snapshot_id AND j.submitted_by = ?1) \
                 OR EXISTS (SELECT 1 FROM dataset_items i JOIN jobs j ON j.id = i.job_id \
                            WHERE i.snapshot_id = s.snapshot_id AND j.submitted_by = ?1) \
+                OR s.principal_id = ?1 \
              ORDER BY s.created_at DESC, s.snapshot_id DESC LIMIT ?2",
         )
         .bind(pid)
@@ -3829,6 +4065,8 @@ impl SqliteStore {
                 size_bytes: r.get("size_bytes"),
                 blob_relpath: r.get("blob_relpath"),
                 created_at: r.get("created_at"),
+            session_id: r.try_get("session_id").ok().flatten(),
+            principal_id: r.try_get("principal_id").ok().flatten(),
             })
             .collect())
     }
@@ -3853,7 +4091,9 @@ impl SqliteStore {
                     "SELECT (EXISTS (SELECT 1 FROM pages p JOIN jobs j ON j.id = p.job_id \
                                      WHERE p.snapshot_id = ?1 AND j.submitted_by = ?2) \
                      OR EXISTS (SELECT 1 FROM dataset_items i JOIN jobs j ON j.id = i.job_id \
-                                WHERE i.snapshot_id = ?1 AND j.submitted_by = ?2)) AS v",
+                                WHERE i.snapshot_id = ?1 AND j.submitted_by = ?2) \
+                     OR EXISTS (SELECT 1 FROM snapshots s \
+                                WHERE s.snapshot_id = ?1 AND s.principal_id = ?2)) AS v",
                 )
                 .bind(snapshot_id)
                 .bind(pid)
@@ -3884,8 +4124,383 @@ impl SqliteStore {
                 size_bytes: r.get("size_bytes"),
                 blob_relpath: r.get("blob_relpath"),
                 created_at: r.get("created_at"),
+            session_id: r.try_get("session_id").ok().flatten(),
+            principal_id: r.try_get("principal_id").ok().flatten(),
             })
             .collect())
+    }
+
+    /// Store `bytes` as a snapshot attributed to a session + principal
+    /// (R9: session-created snapshots MUST carry both ids — this is the
+    /// only session snapshot insert path; there is no unattributed
+    /// session snapshot). Returns the content-addressed snapshot id.
+    pub async fn put_snapshot_attributed(
+        &self,
+        bytes: &[u8],
+        content_type: Option<&str>,
+        session_id: &str,
+        principal_id: &str,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        let snapshot_id = self.put_blob(bytes, now).await?;
+        let relpath = Self::blob_relpath(&snapshot_id)?;
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (ct, size) = (content_type.map(str::to_string), bytes.len() as i64);
+        let snapshot_id_rc = snapshot_id.clone();
+        let (session_id, principal_id) = (session_id.to_string(), principal_id.to_string());
+        self.retry_busy(|| async {
+            sqlx::query(
+                "INSERT INTO snapshots(snapshot_id, content_type, size_bytes, blob_relpath, \
+                 created_at, session_id, principal_id) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 ON CONFLICT(snapshot_id) DO NOTHING",
+            )
+            .bind(&snapshot_id_rc)
+            .bind(&ct)
+            .bind(size)
+            .bind(&relpath)
+            .bind(now)
+            .bind(&session_id)
+            .bind(&principal_id)
+            .execute(&pool)
+            .await?;
+            Ok::<(), sqlx::Error>(())
+        })
+        .await?;
+        Ok(snapshot_id)
+    }
+
+    // --- sessions (schema v7, Phase 3 Batch 1) ---
+
+    /// Insert a session row.
+    pub async fn create_session(&self, rec: &SessionRecord) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let budget_json = serde_json::to_string(&rec.budget).unwrap_or_else(|_| "{}".into());
+        let id = rec.id.clone();
+        let pid = rec.principal_id.clone();
+        let state = rec.state.clone();
+        let engine = rec.engine.clone();
+        let profile_id = rec.profile_id.clone();
+        let (idle, hard) = (rec.idle_ttl_s, rec.hard_ttl_s);
+        let (created, last) = (rec.created_at, rec.last_active_at);
+        self.retry_busy(|| async {
+            sqlx::query(
+                "INSERT INTO sessions(id, principal_id, state, engine, profile_id, \
+                 budget_json, idle_ttl_s, hard_ttl_s, created_at, last_active_at, \
+                 pages_used, actions_run, current_url) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )
+            .bind(&id)
+            .bind(&pid)
+            .bind(&state)
+            .bind(&engine)
+            .bind(&profile_id)
+            .bind(&budget_json)
+            .bind(idle)
+            .bind(hard)
+            .bind(created)
+            .bind(last)
+            .bind(rec.pages_used)
+            .bind(rec.actions_run)
+            .bind(&rec.current_url)
+            .execute(&pool)
+            .await?;
+            Ok::<(), sqlx::Error>(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Fetch a session row scoped to its owning principal (None = any
+    /// principal, owner paths only). Cross-principal reads return
+    /// `None` — not-found semantics, never existence leaks.
+    pub async fn get_session(
+        &self,
+        session_id: &str,
+        principal_id: Option<&str>,
+    ) -> Result<Option<SessionRecord>, StoreError> {
+        let row = match principal_id {
+            Some(pid) => {
+                sqlx::query(
+                    "SELECT id, principal_id, state, engine, profile_id, budget_json, \
+                     idle_ttl_s, hard_ttl_s, created_at, last_active_at, closed_at, \
+                     pages_used, actions_run, current_url \
+                     FROM sessions WHERE id = ?1 AND principal_id = ?2",
+                )
+                .bind(session_id)
+                .bind(pid)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "SELECT id, principal_id, state, engine, profile_id, budget_json, \
+                     idle_ttl_s, hard_ttl_s, created_at, last_active_at, closed_at, \
+                     pages_used, actions_run, current_url \
+                     FROM sessions WHERE id = ?1",
+                )
+                .bind(session_id)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+        };
+        Ok(row.map(|r| session_row(&r)))
+    }
+
+    /// Live (non-closed, non-failed) sessions for a principal, oldest first.
+    pub async fn list_live_sessions(
+        &self,
+        principal_id: &str,
+    ) -> Result<Vec<SessionRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, principal_id, state, engine, profile_id, budget_json, \
+             idle_ttl_s, hard_ttl_s, created_at, last_active_at, closed_at, \
+             pages_used, actions_run, current_url \
+             FROM sessions WHERE principal_id = ?1 AND state NOT IN ('closed','failed') \
+             ORDER BY created_at ASC",
+        )
+        .bind(principal_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(session_row).collect())
+    }
+
+    /// Update lifecycle state (and stamp `closed_at` when terminal).
+    pub async fn set_session_state(
+        &self,
+        session_id: &str,
+        state: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (sid, state) = (session_id.to_string(), state.to_string());
+        let closed_at: Option<i64> = if state == "closed" || state == "failed" {
+            Some(now)
+        } else {
+            None
+        };
+        let updated = self
+            .retry_busy(|| async {
+                let res = sqlx::query(
+                    "UPDATE sessions SET state = ?1, closed_at = COALESCE(?2, closed_at) \
+                     WHERE id = ?3 AND state NOT IN ('closed')",
+                )
+                .bind(&state)
+                .bind(closed_at)
+                .bind(&sid)
+                .execute(&pool)
+                .await?;
+                Ok::<u64, sqlx::Error>(res.rows_affected())
+            })
+            .await?;
+        Ok(updated > 0)
+    }
+
+    /// Touch activity + usage counters + current URL in one guarded update.
+    pub async fn touch_session(
+        &self,
+        session_id: &str,
+        now: i64,
+        pages_delta: i64,
+        actions_delta: i64,
+        current_url: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (sid, url) = (session_id.to_string(), current_url.map(str::to_string));
+        self.retry_busy(|| async {
+            sqlx::query(
+                "UPDATE sessions SET last_active_at = ?1, \
+                 pages_used = pages_used + ?2, actions_run = actions_run + ?3, \
+                 current_url = COALESCE(?4, current_url) WHERE id = ?5",
+            )
+            .bind(now)
+            .bind(pages_delta)
+            .bind(actions_delta)
+            .bind(&url)
+            .bind(&sid)
+            .execute(&pool)
+            .await?;
+            Ok::<(), sqlx::Error>(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Issue (or replace) an attenuated per-session grant.
+    pub async fn issue_session_grant(
+        &self,
+        rec: &SessionGrantRecord,
+    ) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (sid, pid, scope, constraint) = (
+            rec.session_id.clone(),
+            rec.principal_id.clone(),
+            rec.scope.clone(),
+            rec.constraint_json.clone(),
+        );
+        self.retry_busy(|| async {
+            sqlx::query(
+                "INSERT INTO session_grants(session_id, principal_id, scope, \
+                 constraint_json, issued_at, expires_at, revoked_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, NULL) \
+                 ON CONFLICT(session_id, scope) DO UPDATE SET \
+                 principal_id = excluded.principal_id, \
+                 constraint_json = excluded.constraint_json, \
+                 issued_at = excluded.issued_at, expires_at = excluded.expires_at, \
+                 revoked_at = NULL",
+            )
+            .bind(&sid)
+            .bind(&pid)
+            .bind(&scope)
+            .bind(&constraint)
+            .bind(rec.issued_at)
+            .bind(rec.expires_at)
+            .execute(&pool)
+            .await?;
+            Ok::<(), sqlx::Error>(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Live grants for a session at `now` (unrevoked, unexpired;
+    /// `expires_at = 0` means dies-with-session).
+    pub async fn list_session_grants(
+        &self,
+        session_id: &str,
+        now: i64,
+    ) -> Result<Vec<SessionGrantRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT session_id, principal_id, scope, constraint_json, issued_at, \
+             expires_at, revoked_at FROM session_grants \
+             WHERE session_id = ?1 AND revoked_at IS NULL \
+             AND (expires_at = 0 OR expires_at > ?2)",
+        )
+        .bind(session_id)
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(grant_row).collect())
+    }
+
+    /// Revoke one session grant (or all when `scope` is None).
+    pub async fn revoke_session_grant(
+        &self,
+        session_id: &str,
+        scope: Option<&str>,
+        now: i64,
+    ) -> Result<u64, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (sid, scope) = (session_id.to_string(), scope.map(str::to_string));
+        let updated = self
+            .retry_busy(|| async {
+                let res = match &scope {
+                    Some(s) => {
+                        sqlx::query(
+                            "UPDATE session_grants SET revoked_at = ?1 \
+                             WHERE session_id = ?2 AND scope = ?3 AND revoked_at IS NULL",
+                        )
+                        .bind(now)
+                        .bind(&sid)
+                        .bind(s)
+                        .execute(&pool)
+                        .await?
+                    }
+                    None => {
+                        sqlx::query(
+                            "UPDATE session_grants SET revoked_at = ?1 \
+                             WHERE session_id = ?2 AND revoked_at IS NULL",
+                        )
+                        .bind(now)
+                        .bind(&sid)
+                        .execute(&pool)
+                        .await?
+                    }
+                };
+                Ok::<u64, sqlx::Error>(res.rows_affected())
+            })
+            .await?;
+        Ok(updated)
+    }
+
+    /// Append one ActionLog row; `seq` is allocated atomically from the
+    /// current max so concurrent writers cannot collide (gaps are
+    /// acceptable, duplicates are not).
+    pub async fn append_action_log(
+        &self,
+        session_id: &str,
+        action: &str,
+        payload_json: &str,
+        args_hash: &str,
+        result_json: &str,
+        grant_scopes_used: &[String],
+        actor_principal_id: &str,
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let scopes_json =
+            serde_json::to_string(grant_scopes_used).unwrap_or_else(|_| "[]".into());
+        let (sid, action, payload, hash, result, actor) = (
+            session_id.to_string(),
+            action.to_string(),
+            payload_json.to_string(),
+            args_hash.to_string(),
+            result_json.to_string(),
+            actor_principal_id.to_string(),
+        );
+        let seq = self
+            .retry_busy(|| async {
+                let mut tx = pool.begin().await?;
+                let next: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM action_log WHERE session_id = ?1",
+                )
+                .bind(&sid)
+                .fetch_one(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO action_log(session_id, seq, action, payload_json, \
+                     args_hash, result_json, grant_scopes_json, actor_principal_id, created_at) \
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .bind(&sid)
+                .bind(next)
+                .bind(&action)
+                .bind(&payload)
+                .bind(&hash)
+                .bind(&result)
+                .bind(&scopes_json)
+                .bind(&actor)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok::<i64, sqlx::Error>(next)
+            })
+            .await?;
+        Ok(seq)
+    }
+
+    /// Full ActionLog for a session in seq order (recording export).
+    pub async fn list_action_log(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<ActionLogRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT session_id, seq, action, payload_json, args_hash, result_json, \
+             grant_scopes_json, actor_principal_id, created_at \
+             FROM action_log WHERE session_id = ?1 ORDER BY seq ASC",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(action_log_row).collect())
     }
 
     /// Latest page URL recorded for a snapshot (recall corpus join).
@@ -4383,6 +4998,87 @@ pub trait StateStore: Send + Sync {
     async fn list_snapshot_relpaths(&self) -> Result<Vec<String>, StoreError>;
 }
 
+/// Browser-session storage surface (schema v7, Phase 3 Batch 1).
+#[async_trait::async_trait]
+pub trait SessionStore: Send + Sync {
+    /// Insert a session row.
+    async fn create_session(&self, rec: &SessionRecord) -> Result<(), StoreError>;
+    /// Fetch a session, optionally scoped to its owning principal
+    /// (cross-principal reads return `None` — not-found semantics).
+    async fn get_session_scoped(
+        &self,
+        session_id: &str,
+        principal_id: Option<&str>,
+    ) -> Result<Option<SessionRecord>, StoreError>;
+    /// Live (non-closed, non-failed) sessions for a principal.
+    async fn list_live_sessions(
+        &self,
+        principal_id: &str,
+    ) -> Result<Vec<SessionRecord>, StoreError>;
+    /// Update lifecycle state (stamps `closed_at` when terminal).
+    async fn set_session_state(
+        &self,
+        session_id: &str,
+        state: &str,
+        now: i64,
+    ) -> Result<bool, StoreError>;
+    /// Touch activity + usage counters + current URL.
+    async fn touch_session(
+        &self,
+        session_id: &str,
+        now: i64,
+        pages_delta: i64,
+        actions_delta: i64,
+        current_url: Option<&str>,
+    ) -> Result<(), StoreError>;
+    /// Issue (or replace) an attenuated per-session grant.
+    async fn issue_session_grant(
+        &self,
+        rec: &SessionGrantRecord,
+    ) -> Result<(), StoreError>;
+    /// Live grants for a session at `now` (unrevoked, unexpired).
+    async fn list_session_grants(
+        &self,
+        session_id: &str,
+        now: i64,
+    ) -> Result<Vec<SessionGrantRecord>, StoreError>;
+    /// Revoke one grant (or all when `scope` is None); returns rows hit.
+    async fn revoke_session_grant(
+        &self,
+        session_id: &str,
+        scope: Option<&str>,
+        now: i64,
+    ) -> Result<u64, StoreError>;
+    /// Append one ActionLog row (atomic per-session seq); returns seq.
+    #[allow(clippy::too_many_arguments)]
+    async fn append_action_log(
+        &self,
+        session_id: &str,
+        action: &str,
+        payload_json: &str,
+        args_hash: &str,
+        result_json: &str,
+        grant_scopes_used: &[String],
+        actor_principal_id: &str,
+        now: i64,
+    ) -> Result<i64, StoreError>;
+    /// Full ActionLog for a session in seq order.
+    async fn list_action_log(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<ActionLogRecord>, StoreError>;
+    /// Snapshot insert carrying mandatory session+principal attribution
+    /// (R9). Session-created snapshots MUST go through this path.
+    async fn put_snapshot_attributed(
+        &self,
+        bytes: &[u8],
+        content_type: Option<&str>,
+        session_id: &str,
+        principal_id: &str,
+        now: i64,
+    ) -> Result<String, StoreError>;
+}
+
 /// Identity storage surface (principals/keys/audit/usage).
 #[async_trait::async_trait]
 pub trait AuthStore: Send + Sync {
@@ -4877,6 +5573,115 @@ impl StateStore for SqliteStore {
 }
 
 #[async_trait::async_trait]
+#[async_trait::async_trait]
+impl SessionStore for SqliteStore {
+    async fn create_session(&self, rec: &SessionRecord) -> Result<(), StoreError> {
+        SqliteStore::create_session(self, rec).await
+    }
+    async fn get_session_scoped(
+        &self,
+        session_id: &str,
+        principal_id: Option<&str>,
+    ) -> Result<Option<SessionRecord>, StoreError> {
+        SqliteStore::get_session(self, session_id, principal_id).await
+    }
+    async fn list_live_sessions(
+        &self,
+        principal_id: &str,
+    ) -> Result<Vec<SessionRecord>, StoreError> {
+        SqliteStore::list_live_sessions(self, principal_id).await
+    }
+    async fn set_session_state(
+        &self,
+        session_id: &str,
+        state: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        SqliteStore::set_session_state(self, session_id, state, now).await
+    }
+    async fn touch_session(
+        &self,
+        session_id: &str,
+        now: i64,
+        pages_delta: i64,
+        actions_delta: i64,
+        current_url: Option<&str>,
+    ) -> Result<(), StoreError> {
+        SqliteStore::touch_session(self, session_id, now, pages_delta, actions_delta, current_url)
+            .await
+    }
+    async fn issue_session_grant(
+        &self,
+        rec: &SessionGrantRecord,
+    ) -> Result<(), StoreError> {
+        SqliteStore::issue_session_grant(self, rec).await
+    }
+    async fn list_session_grants(
+        &self,
+        session_id: &str,
+        now: i64,
+    ) -> Result<Vec<SessionGrantRecord>, StoreError> {
+        SqliteStore::list_session_grants(self, session_id, now).await
+    }
+    async fn revoke_session_grant(
+        &self,
+        session_id: &str,
+        scope: Option<&str>,
+        now: i64,
+    ) -> Result<u64, StoreError> {
+        SqliteStore::revoke_session_grant(self, session_id, scope, now).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn append_action_log(
+        &self,
+        session_id: &str,
+        action: &str,
+        payload_json: &str,
+        args_hash: &str,
+        result_json: &str,
+        grant_scopes_used: &[String],
+        actor_principal_id: &str,
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        SqliteStore::append_action_log(
+            self,
+            session_id,
+            action,
+            payload_json,
+            args_hash,
+            result_json,
+            grant_scopes_used,
+            actor_principal_id,
+            now,
+        )
+        .await
+    }
+    async fn list_action_log(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<ActionLogRecord>, StoreError> {
+        SqliteStore::list_action_log(self, session_id).await
+    }
+    async fn put_snapshot_attributed(
+        &self,
+        bytes: &[u8],
+        content_type: Option<&str>,
+        session_id: &str,
+        principal_id: &str,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        SqliteStore::put_snapshot_attributed(
+            self,
+            bytes,
+            content_type,
+            session_id,
+            principal_id,
+            now,
+        )
+        .await
+    }
+}
+
 impl AuthStore for SqliteStore {
     async fn create_principal(&self, rec: &PrincipalRecord) -> Result<(), StoreError> {
         SqliteStore::create_principal(self, rec).await
@@ -5755,6 +6560,178 @@ impl StateStore for AnyStore {
         match self {
             AnyStore::Sqlite(s) => StateStore::list_snapshot_relpaths(s).await,
             AnyStore::Postgres(p) => StateStore::list_snapshot_relpaths(p).await,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionStore for AnyStore {
+    async fn create_session(&self, rec: &SessionRecord) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => SessionStore::create_session(s, rec).await,
+            AnyStore::Postgres(p) => SessionStore::create_session(p, rec).await,
+        }
+    }
+    async fn get_session_scoped(
+        &self,
+        session_id: &str,
+        principal_id: Option<&str>,
+    ) -> Result<Option<SessionRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                SessionStore::get_session_scoped(s, session_id, principal_id).await
+            }
+            AnyStore::Postgres(p) => {
+                SessionStore::get_session_scoped(p, session_id, principal_id).await
+            }
+        }
+    }
+    async fn list_live_sessions(
+        &self,
+        principal_id: &str,
+    ) -> Result<Vec<SessionRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => SessionStore::list_live_sessions(s, principal_id).await,
+            AnyStore::Postgres(p) => SessionStore::list_live_sessions(p, principal_id).await,
+        }
+    }
+    async fn set_session_state(
+        &self,
+        session_id: &str,
+        state: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                SessionStore::set_session_state(s, session_id, state, now).await
+            }
+            AnyStore::Postgres(p) => {
+                SessionStore::set_session_state(p, session_id, state, now).await
+            }
+        }
+    }
+    async fn touch_session(
+        &self,
+        session_id: &str,
+        now: i64,
+        pages_delta: i64,
+        actions_delta: i64,
+        current_url: Option<&str>,
+    ) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                SessionStore::touch_session(s, session_id, now, pages_delta, actions_delta, current_url)
+                    .await
+            }
+            AnyStore::Postgres(p) => {
+                SessionStore::touch_session(p, session_id, now, pages_delta, actions_delta, current_url)
+                    .await
+            }
+        }
+    }
+    async fn issue_session_grant(
+        &self,
+        rec: &SessionGrantRecord,
+    ) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => SessionStore::issue_session_grant(s, rec).await,
+            AnyStore::Postgres(p) => SessionStore::issue_session_grant(p, rec).await,
+        }
+    }
+    async fn list_session_grants(
+        &self,
+        session_id: &str,
+        now: i64,
+    ) -> Result<Vec<SessionGrantRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => SessionStore::list_session_grants(s, session_id, now).await,
+            AnyStore::Postgres(p) => SessionStore::list_session_grants(p, session_id, now).await,
+        }
+    }
+    async fn revoke_session_grant(
+        &self,
+        session_id: &str,
+        scope: Option<&str>,
+        now: i64,
+    ) -> Result<u64, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                SessionStore::revoke_session_grant(s, session_id, scope, now).await
+            }
+            AnyStore::Postgres(p) => {
+                SessionStore::revoke_session_grant(p, session_id, scope, now).await
+            }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn append_action_log(
+        &self,
+        session_id: &str,
+        action: &str,
+        payload_json: &str,
+        args_hash: &str,
+        result_json: &str,
+        grant_scopes_used: &[String],
+        actor_principal_id: &str,
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                SessionStore::append_action_log(
+                    s,
+                    session_id,
+                    action,
+                    payload_json,
+                    args_hash,
+                    result_json,
+                    grant_scopes_used,
+                    actor_principal_id,
+                    now,
+                )
+                .await
+            }
+            AnyStore::Postgres(p) => {
+                SessionStore::append_action_log(
+                    p,
+                    session_id,
+                    action,
+                    payload_json,
+                    args_hash,
+                    result_json,
+                    grant_scopes_used,
+                    actor_principal_id,
+                    now,
+                )
+                .await
+            }
+        }
+    }
+    async fn list_action_log(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<ActionLogRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => SessionStore::list_action_log(s, session_id).await,
+            AnyStore::Postgres(p) => SessionStore::list_action_log(p, session_id).await,
+        }
+    }
+    async fn put_snapshot_attributed(
+        &self,
+        bytes: &[u8],
+        content_type: Option<&str>,
+        session_id: &str,
+        principal_id: &str,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                SessionStore::put_snapshot_attributed(s, bytes, content_type, session_id, principal_id, now)
+                    .await
+            }
+            AnyStore::Postgres(p) => {
+                SessionStore::put_snapshot_attributed(p, bytes, content_type, session_id, principal_id, now)
+                    .await
+            }
         }
     }
 }

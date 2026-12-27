@@ -15,6 +15,7 @@ members = [
     "crates/nyx-store",
     "crates/nyx-auth",
     "crates/nyx-monitors",
+    "crates/nyx-session",
     "crates/nyx-plugin-api",
     "crates/nyx-mcp",
     "crates/nyx-server",

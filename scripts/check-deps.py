@@ -30,7 +30,10 @@ ALLOWED: dict[str, set[str]] = {
     "nyx-fetch": set(),
     # nyx-render -> nyx-fetch: render-path requests are classified by the
     # fetch SSRF classifier (security M1; engine -> engine downward).
-    "nyx-render": {"nyx-fetch"},
+    # nyx-render -> nyx-iface (Phase 3 Batch 1, architecture §8.1):
+    # the Chromium adapter consumes the shared typed action/target/dump
+    # schemas; no tokio/engine types enter nyx-iface (hygiene enforced).
+    "nyx-render": {"nyx-fetch", "nyx-iface"},
     "nyx-extract": {"nyx-plugin-api"},
     "nyx-plugin-api": {"nyx-iface"},
     "nyx-crawl": {"nyx-fetch", "nyx-render", "nyx-extract", "nyx-store"},
@@ -38,14 +41,58 @@ ALLOWED: dict[str, set[str]] = {
     # (budget/audit at submit) and nyx-crawl (execution) + nyx-fetch
     # (worker fetch options) — same-layer platform edges, documented in
     # PHASE2 WS1/WS2 (jobs <-> auth composition owned by JobService).
-    "nyx-jobs": {"nyx-store", "nyx-iface", "nyx-auth", "nyx-crawl", "nyx-fetch", "nyx-extract"},
+    "nyx-jobs": {
+        "nyx-store",
+        "nyx-iface",
+        "nyx-auth",
+        "nyx-crawl",
+        "nyx-fetch",
+        "nyx-extract",
+    },
     "nyx-auth": {"nyx-store", "nyx-iface"},
-    "nyx-monitors": {"nyx-store", "nyx-extract", "nyx-jobs", "nyx-iface", "nyx-crawl", "nyx-fetch"},
+    # Phase 3 Batch 1: nyx-session is the platform session service
+    # composing store+auth+render+extract (the nyx-jobs pattern);
+    # surfaces depend on it, never the reverse (architecture §8.1).
+    "nyx-session": {
+        "nyx-iface",
+        "nyx-store",
+        "nyx-auth",
+        "nyx-render",
+        "nyx-extract",
+        "nyx-fetch",
+    },
+    "nyx-monitors": {
+        "nyx-store",
+        "nyx-extract",
+        "nyx-jobs",
+        "nyx-iface",
+        "nyx-crawl",
+        "nyx-fetch",
+    },
     # Batch 2: the REST surface hosts platform services (jobs/auth/store)
     # in-process; edges point surface -> platform only.
-    "nyx-server": {"nyx-iface", "nyx-store", "nyx-jobs", "nyx-auth", "nyx-fetch", "nyx-extract", "nyx-monitors", "nyx-mcp"},
+    "nyx-server": {
+        "nyx-iface",
+        "nyx-store",
+        "nyx-jobs",
+        "nyx-auth",
+        "nyx-fetch",
+        "nyx-extract",
+        "nyx-monitors",
+        "nyx-mcp",
+        "nyx-session",
+    },
     # Batch 4: MCP is a surface over the same platform services as REST.
-    "nyx-mcp": {"nyx-iface", "nyx-store", "nyx-jobs", "nyx-auth", "nyx-monitors", "nyx-fetch", "nyx-extract"},
+    "nyx-mcp": {
+        "nyx-iface",
+        "nyx-store",
+        "nyx-jobs",
+        "nyx-auth",
+        "nyx-monitors",
+        "nyx-fetch",
+        "nyx-extract",
+        "nyx-session",
+    },
     # nyx-cli is the binary shell: direct personalities (embedded engine,
     # architecture §4.1) may call engine crates; serve/mcp personalities
     # go through their own surface crates.
@@ -62,12 +109,22 @@ ALLOWED: dict[str, set[str]] = {
         "nyx-crawl",
         "nyx-store",
         "nyx-render",
+        "nyx-session",
     },
     # nyx-bench is a top-of-tree test surface (bench-v0-plan §1.1): it may
     # link engine crates directly for embedded replay measurement.
     # Batch 9 agent-experiment additionally links nyx-mcp/nyx-auth for
     # the in-process MCP surface (measurement only, bench-v0 §1.1).
-    "nyx-bench": {"nyx-iface", "nyx-extract", "nyx-fetch", "nyx-crawl", "nyx-store", "nyx-mcp", "nyx-auth", "nyx-jobs"},
+    "nyx-bench": {
+        "nyx-iface",
+        "nyx-extract",
+        "nyx-fetch",
+        "nyx-crawl",
+        "nyx-store",
+        "nyx-mcp",
+        "nyx-auth",
+        "nyx-jobs",
+    },
 }
 
 IFACE_DEFAULT_ALLOWED_EXTERNAL = {"serde", "serde_json", "schemars"}

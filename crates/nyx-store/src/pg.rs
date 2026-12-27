@@ -20,10 +20,11 @@ use sqlx::Row;
 
 use crate::blob::{blob_relpath, AnyBlobStore, BlobStore};
 use crate::{
-    AuditRecord, BudgetRecord, CompletePage, CompletePageResult, DatasetItemRecord, DatasetRecord,
-    DatasetVersionRecord, DeliveryRecord, DiffRecord, FrontierClaim, FrontierCounts,
-    FrontierOutcome, JobClaim, JobEventRecord, JobRecord, MonitorRecord, PageBaseline,
-    PrincipalRecord, PurgeOutcome, RecipeRecord, ScheduleRecord, SnapshotRecord, StateStore,
+    ActionLogRecord, AuditRecord, BudgetRecord, CompletePage, CompletePageResult,
+    DatasetItemRecord, DatasetRecord, DatasetVersionRecord, DeliveryRecord, DiffRecord,
+    FrontierClaim, FrontierCounts, FrontierOutcome, JobClaim, JobEventRecord, JobRecord,
+    MonitorRecord, PageBaseline, PrincipalRecord, PurgeOutcome, RecipeRecord, ScheduleRecord,
+    SessionBudgetRecord, SessionGrantRecord, SessionRecord, SnapshotRecord, StateStore,
     StoreError, StoreHealth, UsageRecord, WebhookRecord, DEFAULT_MAX_RETRIES,
 };
 
@@ -342,6 +343,58 @@ const PG_SCHEMA_V5: [&str; 4] = [
     "CREATE INDEX IF NOT EXISTS idx_deliveries_created ON deliveries(created_at)",
 ];
 
+const PG_SCHEMA_V7: [&str; 9] = [
+    "CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        principal_id TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'active',
+        engine TEXT NOT NULL DEFAULT 'chromium',
+        profile_id TEXT,
+        budget_json TEXT NOT NULL DEFAULT '{}',
+        idle_ttl_s BIGINT NOT NULL DEFAULT 600,
+        hard_ttl_s BIGINT NOT NULL DEFAULT 7200,
+        created_at BIGINT NOT NULL,
+        last_active_at BIGINT NOT NULL,
+        closed_at BIGINT,
+        pages_used BIGINT NOT NULL DEFAULT 0,
+        actions_run BIGINT NOT NULL DEFAULT 0,
+        current_url TEXT
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_principal ON sessions(principal_id, state, created_at)",
+    "CREATE TABLE IF NOT EXISTS session_grants (
+        session_id TEXT NOT NULL REFERENCES sessions(id),
+        principal_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        constraint_json TEXT NOT NULL DEFAULT '{}',
+        issued_at BIGINT NOT NULL,
+        expires_at BIGINT NOT NULL DEFAULT 0,
+        revoked_at BIGINT,
+        PRIMARY KEY (session_id, scope)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_session_grants_principal ON session_grants(principal_id, scope)",
+    "CREATE TABLE IF NOT EXISTS action_log (
+        session_id TEXT NOT NULL REFERENCES sessions(id),
+        seq BIGINT NOT NULL,
+        action TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        args_hash TEXT NOT NULL,
+        result_json TEXT NOT NULL DEFAULT '{}',
+        grant_scopes_json TEXT NOT NULL DEFAULT '[]',
+        actor_principal_id TEXT NOT NULL,
+        created_at BIGINT NOT NULL,
+        PRIMARY KEY (session_id, seq)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_action_log_session ON action_log(session_id, seq)",
+    "CREATE INDEX IF NOT EXISTS idx_snapshots_session ON snapshots(session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_snapshots_principal ON snapshots(principal_id)",
+    "CREATE INDEX IF NOT EXISTS idx_snapshots_created ON snapshots(created_at DESC)",
+];
+
+const PG_V7_ALTERS: [&str; 2] = [
+    "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS session_id TEXT",
+    "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS principal_id TEXT",
+];
+
 const PG_V5_ALTERS: [&str; 6] = [
     "ALTER TABLE dataset_items ADD COLUMN IF NOT EXISTS payload TEXT",
     "ALTER TABLE monitors ADD COLUMN IF NOT EXISTS check_interval_secs BIGINT NOT NULL DEFAULT 3600",
@@ -350,6 +403,54 @@ const PG_V5_ALTERS: [&str; 6] = [
     "ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS secret TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS allow_private BIGINT NOT NULL DEFAULT 0",
 ];
+
+fn pg_session_row(r: &PgRow) -> SessionRecord {
+    let budget: SessionBudgetRecord =
+        serde_json::from_str(&r.get::<String, _>("budget_json")).unwrap_or_default();
+    SessionRecord {
+        id: r.get("id"),
+        principal_id: r.get("principal_id"),
+        state: r.get("state"),
+        engine: r.get("engine"),
+        profile_id: r.get("profile_id"),
+        budget,
+        idle_ttl_s: r.get("idle_ttl_s"),
+        hard_ttl_s: r.get("hard_ttl_s"),
+        created_at: r.get("created_at"),
+        last_active_at: r.get("last_active_at"),
+        closed_at: r.try_get("closed_at").ok().flatten(),
+        pages_used: r.get("pages_used"),
+        actions_run: r.get("actions_run"),
+        current_url: r.get("current_url"),
+    }
+}
+
+fn pg_grant_row(r: &PgRow) -> SessionGrantRecord {
+    SessionGrantRecord {
+        session_id: r.get("session_id"),
+        principal_id: r.get("principal_id"),
+        scope: r.get("scope"),
+        constraint_json: r.get("constraint_json"),
+        issued_at: r.get("issued_at"),
+        expires_at: r.get("expires_at"),
+        revoked_at: r.try_get("revoked_at").ok().flatten(),
+    }
+}
+
+fn pg_action_log_row(r: &PgRow) -> ActionLogRecord {
+    ActionLogRecord {
+        session_id: r.get("session_id"),
+        seq: r.get("seq"),
+        action: r.get("action"),
+        payload_json: r.get("payload_json"),
+        args_hash: r.get("args_hash"),
+        result_json: r.get("result_json"),
+        grant_scopes_used: serde_json::from_str(&r.get::<String, _>("grant_scopes_json"))
+            .unwrap_or_default(),
+        actor_principal_id: r.get("actor_principal_id"),
+        created_at: r.get("created_at"),
+    }
+}
 
 // --- Row mappers (mirror the SQLite shapes) ---
 
@@ -567,6 +668,17 @@ impl PgStore {
                 .execute(pool)
                 .await?;
             mark(6).await?;
+        }
+        if !applied.contains(&7) {
+            // v7 (Phase 3 Batch 1): sessions/grants/action_log +
+            // snapshot attribution columns (R9; see lib.rs).
+            for stmt in PG_V7_ALTERS {
+                sqlx::query(stmt).execute(pool).await?;
+            }
+            for stmt in PG_SCHEMA_V7 {
+                sqlx::query(stmt).execute(pool).await?;
+            }
+            mark(7).await?;
         }
         Ok(())
     }
@@ -1562,6 +1674,7 @@ impl StateStore for PgStore {
                            WHERE p.snapshot_id = s.snapshot_id AND j.submitted_by = $1) \
                 OR EXISTS (SELECT 1 FROM dataset_items i JOIN jobs j ON j.id = i.job_id \
                            WHERE i.snapshot_id = s.snapshot_id AND j.submitted_by = $1) \
+                OR s.principal_id = $1 \
              ORDER BY s.created_at DESC, s.snapshot_id DESC LIMIT $2",
         )
         .bind(pid)
@@ -1588,7 +1701,9 @@ impl StateStore for PgStore {
                     "SELECT (EXISTS (SELECT 1 FROM pages p JOIN jobs j ON j.id = p.job_id \
                                      WHERE p.snapshot_id = $1 AND j.submitted_by = $2) \
                      OR EXISTS (SELECT 1 FROM dataset_items i JOIN jobs j ON j.id = i.job_id \
-                                WHERE i.snapshot_id = $1 AND j.submitted_by = $2)) AS v",
+                                WHERE i.snapshot_id = $1 AND j.submitted_by = $2) \
+                     OR EXISTS (SELECT 1 FROM snapshots s \
+                                WHERE s.snapshot_id = $1 AND s.principal_id = $2)) AS v",
                 )
                 .bind(snapshot_id)
                 .bind(pid)
@@ -2360,6 +2475,292 @@ fn pg_snapshot_row(r: &PgRow) -> SnapshotRecord {
         size_bytes: r.get("size_bytes"),
         blob_relpath: r.get("blob_relpath"),
         created_at: r.get("created_at"),
+        session_id: r.try_get("session_id").ok().flatten(),
+        principal_id: r.try_get("principal_id").ok().flatten(),
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::SessionStore for PgStore {
+    async fn create_session(&self, rec: &SessionRecord) -> Result<(), StoreError> {
+        let budget_json = serde_json::to_string(&rec.budget).unwrap_or_else(|_| "{}".into());
+        sqlx::query(
+            "INSERT INTO sessions(id, principal_id, state, engine, profile_id, \
+             budget_json, idle_ttl_s, hard_ttl_s, created_at, last_active_at, \
+             pages_used, actions_run, current_url) \
+             VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+        )
+        .bind(&rec.id)
+        .bind(&rec.principal_id)
+        .bind(&rec.state)
+        .bind(&rec.engine)
+        .bind(&rec.profile_id)
+        .bind(&budget_json)
+        .bind(rec.idle_ttl_s)
+        .bind(rec.hard_ttl_s)
+        .bind(rec.created_at)
+        .bind(rec.last_active_at)
+        .bind(rec.pages_used)
+        .bind(rec.actions_run)
+        .bind(&rec.current_url)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_session_scoped(
+        &self,
+        session_id: &str,
+        principal_id: Option<&str>,
+    ) -> Result<Option<SessionRecord>, StoreError> {
+        let row = match principal_id {
+            Some(pid) => {
+                sqlx::query(
+                    "SELECT id, principal_id, state, engine, profile_id, budget_json, \
+                     idle_ttl_s, hard_ttl_s, created_at, last_active_at, closed_at, \
+                     pages_used, actions_run, current_url \
+                     FROM sessions WHERE id = $1 AND principal_id = $2",
+                )
+                .bind(session_id)
+                .bind(pid)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "SELECT id, principal_id, state, engine, profile_id, budget_json, \
+                     idle_ttl_s, hard_ttl_s, created_at, last_active_at, closed_at, \
+                     pages_used, actions_run, current_url \
+                     FROM sessions WHERE id = $1",
+                )
+                .bind(session_id)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+        };
+        Ok(row.map(|r| pg_session_row(&r)))
+    }
+
+    async fn list_live_sessions(
+        &self,
+        principal_id: &str,
+    ) -> Result<Vec<SessionRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, principal_id, state, engine, profile_id, budget_json, \
+             idle_ttl_s, hard_ttl_s, created_at, last_active_at, closed_at, \
+             pages_used, actions_run, current_url \
+             FROM sessions WHERE principal_id = $1 AND state NOT IN ('closed','failed') \
+             ORDER BY created_at ASC",
+        )
+        .bind(principal_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(pg_session_row).collect())
+    }
+
+    async fn set_session_state(
+        &self,
+        session_id: &str,
+        state: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let closed_at: Option<i64> = if state == "closed" || state == "failed" {
+            Some(now)
+        } else {
+            None
+        };
+        let res = sqlx::query(
+            "UPDATE sessions SET state = $1, closed_at = COALESCE($2, closed_at) \
+             WHERE id = $3 AND state <> 'closed'",
+        )
+        .bind(state)
+        .bind(closed_at)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn touch_session(
+        &self,
+        session_id: &str,
+        now: i64,
+        pages_delta: i64,
+        actions_delta: i64,
+        current_url: Option<&str>,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE sessions SET last_active_at = $1, \
+             pages_used = pages_used + $2, actions_run = actions_run + $3, \
+             current_url = COALESCE($4, current_url) WHERE id = $5",
+        )
+        .bind(now)
+        .bind(pages_delta)
+        .bind(actions_delta)
+        .bind(current_url)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn issue_session_grant(
+        &self,
+        rec: &SessionGrantRecord,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO session_grants(session_id, principal_id, scope, \
+             constraint_json, issued_at, expires_at, revoked_at) \
+             VALUES($1, $2, $3, $4, $5, $6, NULL) \
+             ON CONFLICT(session_id, scope) DO UPDATE SET \
+             principal_id = EXCLUDED.principal_id, \
+             constraint_json = EXCLUDED.constraint_json, \
+             issued_at = EXCLUDED.issued_at, expires_at = EXCLUDED.expires_at, \
+             revoked_at = NULL",
+        )
+        .bind(&rec.session_id)
+        .bind(&rec.principal_id)
+        .bind(&rec.scope)
+        .bind(&rec.constraint_json)
+        .bind(rec.issued_at)
+        .bind(rec.expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_session_grants(
+        &self,
+        session_id: &str,
+        now: i64,
+    ) -> Result<Vec<SessionGrantRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT session_id, principal_id, scope, constraint_json, issued_at, \
+             expires_at, revoked_at FROM session_grants \
+             WHERE session_id = $1 AND revoked_at IS NULL \
+             AND (expires_at = 0 OR expires_at > $2)",
+        )
+        .bind(session_id)
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(pg_grant_row).collect())
+    }
+
+    async fn revoke_session_grant(
+        &self,
+        session_id: &str,
+        scope: Option<&str>,
+        now: i64,
+    ) -> Result<u64, StoreError> {
+        let res = match scope {
+            Some(s) => {
+                sqlx::query(
+                    "UPDATE session_grants SET revoked_at = $1 \
+                     WHERE session_id = $2 AND scope = $3 AND revoked_at IS NULL",
+                )
+                .bind(now)
+                .bind(session_id)
+                .bind(s)
+                .execute(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "UPDATE session_grants SET revoked_at = $1 \
+                     WHERE session_id = $2 AND revoked_at IS NULL",
+                )
+                .bind(now)
+                .bind(session_id)
+                .execute(&self.pool)
+                .await?
+            }
+        };
+        Ok(res.rows_affected())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn append_action_log(
+        &self,
+        session_id: &str,
+        action: &str,
+        payload_json: &str,
+        args_hash: &str,
+        result_json: &str,
+        grant_scopes_used: &[String],
+        actor_principal_id: &str,
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        let scopes_json =
+            serde_json::to_string(grant_scopes_used).unwrap_or_else(|_| "[]".into());
+        let mut tx = self.pool.begin().await?;
+        let next: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM action_log WHERE session_id = $1 FOR UPDATE",
+        )
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO action_log(session_id, seq, action, payload_json, \
+             args_hash, result_json, grant_scopes_json, actor_principal_id, created_at) \
+             VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(session_id)
+        .bind(next)
+        .bind(action)
+        .bind(payload_json)
+        .bind(args_hash)
+        .bind(result_json)
+        .bind(&scopes_json)
+        .bind(actor_principal_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(next)
+    }
+
+    async fn list_action_log(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<ActionLogRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT session_id, seq, action, payload_json, args_hash, result_json, \
+             grant_scopes_json, actor_principal_id, created_at \
+             FROM action_log WHERE session_id = $1 ORDER BY seq ASC",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(pg_action_log_row).collect())
+    }
+
+    async fn put_snapshot_attributed(
+        &self,
+        bytes: &[u8],
+        content_type: Option<&str>,
+        session_id: &str,
+        principal_id: &str,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        let snapshot_id = self.blobs.put(None, bytes).await?;
+        let relpath = blob_relpath(&snapshot_id)?;
+        sqlx::query(
+            "INSERT INTO snapshots(snapshot_id, content_type, size_bytes, blob_relpath, \
+             created_at, session_id, principal_id) \
+             VALUES($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT(snapshot_id) DO NOTHING",
+        )
+        .bind(&snapshot_id)
+        .bind(content_type)
+        .bind(bytes.len() as i64)
+        .bind(&relpath)
+        .bind(now)
+        .bind(session_id)
+        .bind(principal_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(snapshot_id)
     }
 }
 
