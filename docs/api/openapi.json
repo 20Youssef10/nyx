@@ -1329,6 +1329,126 @@
         }
       }
     },
+    "/v1/profiles": {
+      "get": {
+        "tags": [],
+        "summary": "REST `GET /v1/profiles` (owner-only, describe-only).",
+        "operationId": "profiles_list",
+        "responses": {
+          "200": {
+            "description": "Profile metadata list",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": "Owner principal required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "summary": "REST `POST /v1/profiles` (owner-only).",
+        "operationId": "profiles_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProfileCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Profile created (describe-only)",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": "Owner principal required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/profiles/{id}/grant": {
+      "post": {
+        "tags": [],
+        "summary": "REST `POST /v1/profiles/{id}/grant` (owner-only).",
+        "operationId": "profiles_grant",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Profile id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProfileGrantRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Grant recorded",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": "Owner principal required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Profile not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/recall": {
       "get": {
         "tags": [],
@@ -1796,6 +1916,182 @@
           },
           "503": {
             "description": "Sessions not configured on this host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/vault/rotate": {
+      "post": {
+        "tags": [],
+        "summary": "REST `POST /v1/vault/rotate` (owner-only).",
+        "operationId": "vault_rotate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VaultRotateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Passphrase rotated",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": "Owner principal required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Vault locked or not initialised",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/vault/secrets": {
+      "get": {
+        "tags": [],
+        "summary": "REST `GET /v1/vault/secrets` (owner-only, describe-only).",
+        "operationId": "vault_secrets_list",
+        "responses": {
+          "200": {
+            "description": "Secret references (no values)",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": "Owner principal required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "summary": "REST `POST /v1/vault/secrets` (owner-only).",
+        "operationId": "vault_secrets_set",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VaultSecretSetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Secret sealed (describe-only response)",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": "Owner principal required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Vault locked or not initialised",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/vault/secrets/{alias}/{key}": {
+      "delete": {
+        "tags": [],
+        "summary": "REST `DELETE /v1/vault/secrets/{alias}/{key}` (owner-only).",
+        "operationId": "vault_secrets_delete",
+        "parameters": [
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Credential alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "description": "Key within the record",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deletion result",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": "Owner principal required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Vault locked",
             "content": {
               "application/json": {
                 "schema": {
@@ -3271,6 +3567,40 @@
           "server"
         ]
       },
+      "ProfileCreateRequest": {
+        "type": "object",
+        "description": "`POST /v1/profiles` request (owner-only).",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "credentialed": {
+            "type": "boolean",
+            "description": "Credentialed profile (process isolation; never over CDP)."
+          },
+          "experimental_indexeddb": {
+            "type": "boolean",
+            "description": "Experimental IndexedDB label (off by default; unclaimed)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Unique profile name."
+          }
+        }
+      },
+      "ProfileGrantRequest": {
+        "type": "object",
+        "description": "`POST /v1/profiles/{id}/grant` request (owner-only).",
+        "required": [
+          "principal_id"
+        ],
+        "properties": {
+          "principal_id": {
+            "type": "string",
+            "description": "Principal id to grant mount access."
+          }
+        }
+      },
       "Provenance": {
         "type": "object",
         "description": "Per-field extraction provenance (extraction-spec §3).",
@@ -4558,6 +4888,50 @@
             "format": "int64",
             "description": "Estimated tokens in the Markdown, when produced.",
             "minimum": 0
+          }
+        }
+      },
+      "VaultRotateRequest": {
+        "type": "object",
+        "description": "`POST /v1/vault/rotate` request (owner-only).",
+        "required": [
+          "new_passphrase"
+        ],
+        "properties": {
+          "new_passphrase": {
+            "type": "string",
+            "description": "New vault passphrase (re-wraps the master key; KDF params ratchet)."
+          }
+        }
+      },
+      "VaultSecretSetRequest": {
+        "type": "object",
+        "description": "`POST /v1/vault/secrets` request (owner-only; value in-body only).",
+        "required": [
+          "alias",
+          "key",
+          "value",
+          "origins"
+        ],
+        "properties": {
+          "alias": {
+            "type": "string",
+            "description": "Credential alias (reference name)."
+          },
+          "key": {
+            "type": "string",
+            "description": "Key within the record."
+          },
+          "origins": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Bound exact origins; at least one required."
+          },
+          "value": {
+            "type": "string",
+            "description": "Secret value (sealed before it touches the store; never echoed)."
           }
         }
       },

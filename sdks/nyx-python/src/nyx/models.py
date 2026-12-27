@@ -341,6 +341,18 @@ class PrincipalKind(Enum):
 
 
 @dataclass
+class ProfileCreateRequest:
+    name: str
+    credentialed: bool | None = None
+    experimental_indexeddb: bool | None = None
+
+
+@dataclass
+class ProfileGrantRequest:
+    principal_id: str
+
+
+@dataclass
 class Provenance:
     confidence: float
     strategy: str
@@ -664,6 +676,19 @@ class Usage:
     retries: int
     token_estimate: int
     render_reason: str | None = None
+
+
+@dataclass
+class VaultRotateRequest:
+    new_passphrase: str
+
+
+@dataclass
+class VaultSecretSetRequest:
+    alias: str
+    key: str
+    origins: list[str]
+    value: str
 
 
 class Kind19(Enum):

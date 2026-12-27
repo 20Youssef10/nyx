@@ -401,6 +401,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** REST `GET /v1/profiles` (owner-only, describe-only). */
+        get: operations["profiles_list"];
+        put?: never;
+        /** REST `POST /v1/profiles` (owner-only). */
+        post: operations["profiles_create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/profiles/{id}/grant": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** REST `POST /v1/profiles/{id}/grant` (owner-only). */
+        post: operations["profiles_grant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/recall": {
         parameters: {
             query?: never;
@@ -536,6 +571,58 @@ export interface paths {
         /** REST `POST /v1/sessions/{id}/close`. */
         post: operations["sessions_close"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vault/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** REST `POST /v1/vault/rotate` (owner-only). */
+        post: operations["vault_rotate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vault/secrets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** REST `GET /v1/vault/secrets` (owner-only, describe-only). */
+        get: operations["vault_secrets_list"];
+        put?: never;
+        /** REST `POST /v1/vault/secrets` (owner-only). */
+        post: operations["vault_secrets_set"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/vault/secrets/{alias}/{key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** REST `DELETE /v1/vault/secrets/{alias}/{key}` (owner-only). */
+        delete: operations["vault_secrets_delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1167,6 +1254,20 @@ export interface components {
          * @enum {string}
          */
         PrincipalKind: "owner" | "agent" | "server";
+        /** @description `POST /v1/profiles` request (owner-only). */
+        ProfileCreateRequest: {
+            /** @description Credentialed profile (process isolation; never over CDP). */
+            credentialed?: boolean;
+            /** @description Experimental IndexedDB label (off by default; unclaimed). */
+            experimental_indexeddb?: boolean;
+            /** @description Unique profile name. */
+            name: string;
+        };
+        /** @description `POST /v1/profiles/{id}/grant` request (owner-only). */
+        ProfileGrantRequest: {
+            /** @description Principal id to grant mount access. */
+            principal_id: string;
+        };
         /** @description Per-field extraction provenance (extraction-spec §3). */
         Provenance: {
             /**
@@ -1626,6 +1727,22 @@ export interface components {
              * @description Estimated tokens in the Markdown, when produced.
              */
             token_estimate: number;
+        };
+        /** @description `POST /v1/vault/rotate` request (owner-only). */
+        VaultRotateRequest: {
+            /** @description New vault passphrase (re-wraps the master key; KDF params ratchet). */
+            new_passphrase: string;
+        };
+        /** @description `POST /v1/vault/secrets` request (owner-only; value in-body only). */
+        VaultSecretSetRequest: {
+            /** @description Credential alias (reference name). */
+            alias: string;
+            /** @description Key within the record. */
+            key: string;
+            /** @description Bound exact origins; at least one required. */
+            origins: string[];
+            /** @description Secret value (sealed before it touches the store; never echoed). */
+            value: string;
         };
         /** @description What `wait_for` waits for. */
         WaitSpec: {
@@ -2815,6 +2932,113 @@ export interface operations {
             };
         };
     };
+    profiles_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Profile metadata list */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Owner principal required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    profiles_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProfileCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Profile created (describe-only) */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Owner principal required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    profiles_grant: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProfileGrantRequest"];
+            };
+        };
+        responses: {
+            /** @description Grant recorded */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Owner principal required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Profile not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     recall_handler: {
         parameters: {
             query: {
@@ -3208,6 +3432,162 @@ export interface operations {
                 };
             };
             /** @description Sessions not configured on this host */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    vault_rotate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VaultRotateRequest"];
+            };
+        };
+        responses: {
+            /** @description Passphrase rotated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Owner principal required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Vault locked or not initialised */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    vault_secrets_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Secret references (no values) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Owner principal required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    vault_secrets_set: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VaultSecretSetRequest"];
+            };
+        };
+        responses: {
+            /** @description Secret sealed (describe-only response) */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Owner principal required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Vault locked or not initialised */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    vault_secrets_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Credential alias */
+                alias: string;
+                /** @description Key within the record */
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deletion result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Owner principal required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Vault locked */
             503: {
                 headers: {
                     [name: string]: unknown;
