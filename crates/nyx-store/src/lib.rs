@@ -991,9 +991,8 @@ const SCHEMA_V7: [&str; 9] = [
         PRIMARY KEY (session_id, seq)
     )",
     "CREATE INDEX IF NOT EXISTS idx_action_log_session ON action_log(session_id, seq)",
-    "CREATE INDEX IF NOT EXISTS idx_snapshots_session ON snapshots(session_id)",
-    "CREATE INDEX IF NOT EXISTS idx_snapshots_principal ON snapshots(principal_id)",
-    "CREATE INDEX IF NOT EXISTS idx_snapshots_created ON snapshots(created_at DESC)",
+    // Snapshot attribution indexes are created conditionally in
+    // init_schema (synthetic partial DBs may lack the table yet).
 ];
 
 /// Snapshot-row parameters for [`Store::complete_page`]: the blob
@@ -1433,46 +1432,47 @@ impl SqliteStore {
                 // Attribution columns FIRST (guarded ALTERs): SCHEMA_V7
                 // indexes reference them, and a fresh DB creates
                 // `snapshots` in v2 without the columns.
-                let snap_cols_early: Vec<String> =
-                    sqlx::query_scalar("SELECT name FROM pragma_table_info('snapshots')")
-                        .fetch_all(&pool)
-                        .await?;
-                for (col, ddl) in [
-                    (
-                        "session_id",
-                        "ALTER TABLE snapshots ADD COLUMN session_id TEXT",
-                    ),
-                    (
-                        "principal_id",
-                        "ALTER TABLE snapshots ADD COLUMN principal_id TEXT",
-                    ),
-                ] {
-                    if !snap_cols_early.iter().any(|c| c == col) {
-                        sqlx::query(ddl).execute(&pool).await?;
+                // Snapshot attribution columns + indexes, only when the
+                // snapshots table exists (v2 creates it in-order on real
+                // DBs; synthetic partial fixtures may omit it — v2's
+                // CREATE then runs on the next init... in practice the
+                // upgrade tests carry a snapshots table or not; guard so
+                // a missing table never fails the whole migration).
+                let snap_exists: Vec<String> = sqlx::query_scalar(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='snapshots'",
+                )
+                .fetch_all(&pool)
+                .await?;
+                if !snap_exists.is_empty() {
+                    let snap_cols_early: Vec<String> =
+                        sqlx::query_scalar("SELECT name FROM pragma_table_info('snapshots')")
+                            .fetch_all(&pool)
+                            .await?;
+                    for (col, ddl) in [
+                        (
+                            "session_id",
+                            "ALTER TABLE snapshots ADD COLUMN session_id TEXT",
+                        ),
+                        (
+                            "principal_id",
+                            "ALTER TABLE snapshots ADD COLUMN principal_id TEXT",
+                        ),
+                    ] {
+                        if !snap_cols_early.iter().any(|c| c == col) {
+                            sqlx::query(ddl).execute(&pool).await?;
+                        }
                     }
                 }
                 for stmt in SCHEMA_V7 {
                     sqlx::query(stmt).execute(&pool).await?;
                 }
-                // Attribution columns on existing snapshots tables
-                // (guarded ALTERs, same pattern as v5/v6): session-created
-                // snapshots MUST carry session+principal (R9 constraint).
-                let snap_cols: Vec<String> =
-                    sqlx::query_scalar("SELECT name FROM pragma_table_info('snapshots')")
-                        .fetch_all(&pool)
-                        .await?;
-                for (col, ddl) in [
-                    (
-                        "session_id",
-                        "ALTER TABLE snapshots ADD COLUMN session_id TEXT",
-                    ),
-                    (
-                        "principal_id",
-                        "ALTER TABLE snapshots ADD COLUMN principal_id TEXT",
-                    ),
-                ] {
-                    if !snap_cols.iter().any(|c| c == col) {
-                        sqlx::query(ddl).execute(&pool).await?;
+                if !snap_exists.is_empty() {
+                    for stmt in [
+                        "CREATE INDEX IF NOT EXISTS idx_snapshots_session ON snapshots(session_id)",
+                        "CREATE INDEX IF NOT EXISTS idx_snapshots_principal ON snapshots(principal_id)",
+                        "CREATE INDEX IF NOT EXISTS idx_snapshots_created ON snapshots(created_at DESC)",
+                    ] {
+                        sqlx::query(stmt).execute(&pool).await?;
                     }
                 }
                 sqlx::query(
