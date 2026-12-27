@@ -53,6 +53,25 @@ fn serve_site() -> String {
                            <script>document.getElementById('counter-btn').addEventListener('click',()=>{document.getElementById('counter').textContent=String(Number(document.getElementById('counter').textContent)+1);});</script>"#,
                     ),
                     "/next" => page("Next", "<p>second page content here</p>"),
+                    "/profile-fixture" => page(
+                        "Profile Fixture",
+                        r#"<button id="set-btn">set state</button>
+                           <input id="pass" type="password" />
+                           <pre id="state"></pre>
+                           <script>
+                           function renderState() {
+                             document.getElementById('state').textContent =
+                               'ls:' + localStorage.getItem('nyx-profile') +
+                               ' cookie:' + document.cookie;
+                           }
+                           document.getElementById('set-btn').addEventListener('click', () => {
+                             localStorage.setItem('nyx-profile', 'persisted');
+                             document.cookie = 'nyx-cookie=from-browser; path=/';
+                             renderState();
+                           });
+                           renderState();
+                           </script>"#,
+                    ),
                     _ => "not found".to_string(),
                 };
                 let status = if body == "not found" { 404 } else { 200 };
@@ -171,6 +190,82 @@ async fn service_with_browser(
         SessionConfig::default(),
     ));
     (service, auth, store, db)
+}
+
+/// Browser service with the Batch 2 vault attached (unlocked,
+/// one origin-bound secret) — same launch/grants as
+/// [`service_with_browser`].
+async fn service_with_browser_and_vault(
+    tag: &str,
+    extra_grants: &[String],
+    secret_origin: &str,
+) -> (
+    Arc<SessionService<AnyStore>>,
+    Arc<PrincipalService<AnyStore>>,
+    Arc<AnyStore>,
+    PathBuf,
+    Arc<nyx_vault::VaultService<AnyStore>>,
+) {
+    let db = temp_db(tag);
+    let store = Arc::new(AnyStore::Sqlite(SqliteStore::connect(&db).await.unwrap()));
+    store.init_schema().await.unwrap();
+    let auth = Arc::new(PrincipalService::new(Arc::clone(&store)));
+    let audit = Arc::new(PrincipalAuditSink::new(Arc::clone(&auth)));
+    let executable = std::env::var_os("NYX_CHROMIUM_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut factory = ChromiumDriverFactory::new(
+        executable,
+        std::env::var("NYX_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1"),
+    );
+    for host in extra_grants {
+        for scheme in ["http", "https"] {
+            factory.private_grants.push(nyx_render::RenderGrant {
+                scheme: scheme.to_string(),
+                host: host.clone(),
+                port: None,
+                reason: format!("session contract fixture grant principal contract-{tag}"),
+            });
+        }
+    }
+    let vault = Arc::new(nyx_vault::VaultService::new(Arc::clone(&store)));
+    vault
+        .initialise(
+            "contract-passphrase",
+            nyx_vault::KdfParams {
+                m_cost_kib: 1024,
+                t_cost: 1,
+                p_lanes: 1,
+            },
+            T0,
+        )
+        .await
+        .unwrap();
+    let owner = auth.bootstrap_owner(T0).await.unwrap();
+    vault
+        .set_secret(
+            &owner,
+            "shop-admin",
+            "password",
+            "SENTINEL-CRED-CONTRACT-5",
+            &[secret_origin.to_string()],
+            T0,
+        )
+        .await
+        .unwrap();
+    let credentials: Arc<dyn nyx_vault::CredentialProvider> = Arc::clone(&vault);
+    let profiles: Arc<dyn nyx_vault::ProfileProvider> = Arc::clone(&vault);
+    let service = Arc::new(
+        SessionService::new(
+            Arc::clone(&store),
+            Arc::clone(&auth),
+            audit,
+            Arc::new(factory),
+            SessionConfig::default(),
+        )
+        .with_vault_providers(credentials, profiles),
+    );
+    (service, auth, store, db, vault)
 }
 
 fn act(id: &str, actions: Vec<SessionAction>) -> SessionActRequest {
@@ -526,5 +621,217 @@ async fn session_core_actions_contract() {
         .await
         .unwrap();
     assert_eq!(again.id, info.id);
+    let _ = std::fs::remove_dir_all(db.parent().unwrap());
+}
+
+/// Batch 2 contract legs on pinned Chromium through the proxy:
+/// cookie+localStorage storage-state roundtrip through a sealed
+/// profile (Spike S3 claim) and a live origin-bound credential
+/// fill whose sentinel appears in no durable/output surface.
+#[tokio::test]
+async fn profile_storage_roundtrip_and_credential_fill_contract() {
+    if !require_browser_or_skip("profile_storage_roundtrip_and_credential_fill_contract") {
+        return;
+    }
+    const SENTINEL: &str = "SENTINEL-CRED-CONTRACT-5";
+    let base = serve_site();
+    let host_only = "127.0.0.1".to_string();
+    let (service, auth, store, db, vault) =
+        service_with_browser_and_vault("profile", &[host_only], &base).await;
+    let owner = auth.bootstrap_owner(T0).await.unwrap();
+    let profile = vault
+        .create_profile(&owner, "contract-profile", false, false, T0)
+        .await
+        .unwrap();
+
+    let state_text = |r: &[nyx_iface::ActionResult]| {
+        r[0].value
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let read_state = SessionAction::Evaluate {
+        script: "document.getElementById('state').textContent".to_string(),
+    };
+
+    // Session 1: seed localStorage + a JS-visible cookie, save on close.
+    let info1 = service
+        .create_session(
+            &owner,
+            &CreateSessionRequest {
+                profile: Some("contract-profile".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let r = service
+        .act(
+            &owner,
+            &act(
+                &info1.id,
+                vec![
+                    SessionAction::Navigate {
+                        url: format!("{base}/profile-fixture"),
+                        timeout_ms: None,
+                    },
+                    SessionAction::Click {
+                        target: Some(Target::Css {
+                            selector: "#set-btn".into(),
+                        }),
+                        selector: None,
+                        mode: nyx_iface::ClickMode::Dom,
+                    },
+                    read_state.clone(),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r[0].status, "ok", "{r:?}");
+    assert_eq!(r[1].status, "ok", "{r:?}");
+    let seeded = state_text(&r[2..]);
+    assert!(
+        seeded.contains("persisted") && seeded.contains("nyx-cookie=from-browser"),
+        "fixture state must seed: {seeded:?}"
+    );
+    let summary = service
+        .close_session(
+            &owner,
+            &info1.id,
+            &nyx_iface::CloseSessionRequest {
+                save_profile: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(summary.save_profile);
+
+    // Session 2: sealed snapshot imported into a fresh browser;
+    // both cookie and localStorage survive (the S3 claim).
+    let info2 = service
+        .create_session(
+            &owner,
+            &CreateSessionRequest {
+                profile: Some("contract-profile".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(info2.profile_id.as_deref(), Some(profile.id.as_str()));
+    let r = service
+        .act(
+            &owner,
+            &act(
+                &info2.id,
+                vec![
+                    SessionAction::Navigate {
+                        url: format!("{base}/profile-fixture"),
+                        timeout_ms: None,
+                    },
+                    read_state.clone(),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r[0].status, "ok", "{r:?}");
+    let restored = state_text(&r[1..]);
+    assert!(
+        restored.contains("persisted"),
+        "localStorage must survive mount import: {restored:?}"
+    );
+    assert!(
+        restored.contains("nyx-cookie=from-browser"),
+        "cookie must survive mount import: {restored:?}"
+    );
+
+    // Live credential fill on the bound origin (owner principal;
+    // agent-grant denial legs are hermetic in vault_profile.rs).
+    let r = service
+        .act(
+            &owner,
+            &act(
+                &info2.id,
+                vec![SessionAction::FillCredential {
+                    target: Target::Css {
+                        selector: "#pass".into(),
+                    },
+                    alias: "shop-admin".to_string(),
+                    key: "password".to_string(),
+                }],
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r[0].status, "ok", "credential fill: {r:?}");
+    // The password field really holds the value (browser-masked);
+    // read it back through the granted evaluate to prove delivery…
+    let r = service
+        .act(
+            &owner,
+            &act(
+                &info2.id,
+                vec![SessionAction::Evaluate {
+                    script: "document.getElementById('pass').value".to_string(),
+                }],
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r[0].value,
+        Some(serde_json::json!(SENTINEL)),
+        "trusted fill must land in the field"
+    );
+    // …but no durable surface echoes it: ActionLog, audit, export.
+    let log = service.action_log(&owner, &info2.id).await.unwrap();
+    let joined: String = log
+        .iter()
+        .map(|row| format!("{}|{}|{}", row.payload_json, row.args_hash, row.result_json))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!joined.contains(SENTINEL), "sentinel leaked into ActionLog");
+    let export = nyx_session::script::export_recording_to_script(&log);
+    assert!(
+        !export.yaml.contains(SENTINEL),
+        "sentinel leaked into recording export"
+    );
+    assert!(export
+        .gaps
+        .iter()
+        .any(|g| g.action == "fill_credential"));
+    use nyx_store::AuthStore as _;
+    let audit = store.list_audit(500).await.unwrap();
+    let audit_text: String = audit
+        .iter()
+        .map(|a| format!("{}|{}", a.action, a.detail_json))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!audit_text.contains(SENTINEL), "sentinel leaked into audit");
+    // Element dump after the fill must not echo the value either.
+    let r = service
+        .act(
+            &owner,
+            &act(
+                &info2.id,
+                vec![SessionAction::List {
+                    interactive_only: true,
+                }],
+            ),
+        )
+        .await
+        .unwrap();
+    let dump_json = serde_json::to_string(&r[0].dump).unwrap();
+    assert!(
+        !dump_json.contains(SENTINEL),
+        "sentinel leaked into element dump: {dump_json}"
+    );
+    let _ = service
+        .close_session(&owner, &info2.id, &nyx_iface::CloseSessionRequest::default())
+        .await
+        .unwrap();
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }

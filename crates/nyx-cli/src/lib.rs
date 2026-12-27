@@ -2350,13 +2350,31 @@ pub async fn session_service_for_cli(
             .unwrap_or_default(),
         ..nyx_session::SessionConfig::default()
     };
-    let service = std::sync::Arc::new(nyx_session::SessionService::new(
-        std::sync::Arc::clone(&store),
-        Arc::clone(&auth),
-        audit_sink,
-        Arc::new(factory),
-        config,
-    ));
+    // Batch 2: attach the vault lease/profile surfaces. The owner
+    // passphrase comes from NYX_VAULT_PASSPHRASE (owner-local host
+    // processes only); unlock failure leaves the vault locked and
+    // credential/profile actions deny typed — never a prompt here.
+    let vault = std::sync::Arc::new(nyx_vault::VaultService::new(std::sync::Arc::clone(
+        &store,
+    )));
+    if let Ok(passphrase) = std::env::var("NYX_VAULT_PASSPHRASE") {
+        if let Err(e) = vault.unlock(&passphrase).await {
+            eprintln!("warning: nyx CLI session host: vault remains locked: {e}");
+        }
+    }
+    let credentials: std::sync::Arc<dyn nyx_vault::CredentialProvider> =
+        std::sync::Arc::clone(&vault);
+    let profiles: std::sync::Arc<dyn nyx_vault::ProfileProvider> = vault;
+    let service = std::sync::Arc::new(
+        nyx_session::SessionService::new(
+            std::sync::Arc::clone(&store),
+            Arc::clone(&auth),
+            audit_sink,
+            Arc::new(factory),
+            config,
+        )
+        .with_vault_providers(credentials, profiles),
+    );
     Ok((service, owner))
 }
 
@@ -2388,6 +2406,182 @@ pub async fn session_run_cli(
         .run_script(&owner, &script)
         .await
         .map_err(session_cli_error)
+}
+
+fn vault_cli_error(e: nyx_vault::VaultError) -> PlatformCliError {
+    match &e {
+        nyx_vault::VaultError::Store(s) => PlatformCliError::Store(s.clone()),
+        nyx_vault::VaultError::PermissionDenied(_) => PlatformCliError::Auth(
+            nyx_auth::AuthError::ScopeMissing {
+                scope: "owner".to_string(),
+            },
+        ),
+        nyx_vault::VaultError::NotFound => PlatformCliError::Target(e.to_string()),
+        _ if e.code() == "configuration_required" => {
+            PlatformCliError::ConfigRequired(e.to_string())
+        }
+        _ => PlatformCliError::Message(e.to_string()),
+    }
+}
+
+/// Vault service + owner principal for `nyx vault …` / `nyx profile …`
+/// (Batch 2): the CLI runs as the local owner; the passphrase is
+/// resolved by the binary (env `NYX_VAULT_PASSPHRASE` or TTY prompt)
+/// and never logged. `passphrase = None` leaves the vault locked
+/// (describe/list paths still work).
+pub async fn vault_service_for_cli(
+    db_path: &Path,
+    passphrase: Option<&str>,
+) -> PlatformResult<(Arc<nyx_vault::VaultService<AnyStore>>, Principal)> {
+    let store = open_platform_store(db_path).await?;
+    let auth = Arc::new(PrincipalService::new(Arc::clone(&store)));
+    let owner = auth.bootstrap_owner(nyx_store::now_unix()).await?;
+    let service = Arc::new(nyx_vault::VaultService::new(store));
+    if let Some(passphrase) = passphrase {
+        service
+            .unlock(passphrase)
+            .await
+            .map_err(vault_cli_error)?;
+    }
+    Ok((service, owner))
+}
+
+/// `nyx vault init`: create the vault header (production KDF params).
+pub async fn vault_init_cli(db_path: &Path, passphrase: &str) -> PlatformResult<()> {
+    let (service, _owner) = vault_service_for_cli(db_path, None).await?;
+    service
+        .initialise(passphrase, nyx_vault::KdfParams::default(), nyx_store::now_unix())
+        .await
+        .map_err(vault_cli_error)
+}
+
+/// `nyx vault set`: seal one origin-bound secret (value resolved by
+/// the binary from env/TTY — never an argv string, never logged).
+#[allow(clippy::too_many_arguments)]
+pub async fn vault_set_cli(
+    db_path: &Path,
+    passphrase: &str,
+    alias: &str,
+    key_name: &str,
+    value: &str,
+    origins: &[String],
+) -> PlatformResult<nyx_vault::SecretDescribe> {
+    let (service, owner) = vault_service_for_cli(db_path, Some(passphrase)).await?;
+    service
+        .set_secret(
+            &owner,
+            alias,
+            key_name,
+            value,
+            origins,
+            nyx_store::now_unix(),
+        )
+        .await
+        .map_err(vault_cli_error)
+}
+
+/// `nyx vault list`: describe-only references (no values exist to show).
+pub async fn vault_list_cli(
+    db_path: &Path,
+) -> PlatformResult<Vec<nyx_vault::SecretDescribe>> {
+    let (service, owner) = vault_service_for_cli(db_path, None).await?;
+    service
+        .list_secrets(&owner)
+        .await
+        .map_err(vault_cli_error)
+}
+
+/// `nyx vault delete`: remove one secret by reference.
+pub async fn vault_delete_cli(
+    db_path: &Path,
+    passphrase: &str,
+    alias: &str,
+    key_name: &str,
+) -> PlatformResult<bool> {
+    let (service, owner) = vault_service_for_cli(db_path, Some(passphrase)).await?;
+    service
+        .delete_secret(&owner, alias, key_name)
+        .await
+        .map_err(vault_cli_error)
+}
+
+/// `nyx vault rotate`: re-wrap under a new passphrase (params upgrade).
+pub async fn vault_rotate_cli(
+    db_path: &Path,
+    passphrase: &str,
+    new_passphrase: &str,
+) -> PlatformResult<()> {
+    let (service, owner) = vault_service_for_cli(db_path, Some(passphrase)).await?;
+    service
+        .rotate_passphrase(
+            &owner,
+            new_passphrase,
+            nyx_vault::KdfParams::default(),
+            nyx_store::now_unix(),
+        )
+        .await
+        .map_err(vault_cli_error)
+}
+
+/// `nyx profile create`: new profile (owner principal). The
+/// IndexedDB flag is a stored label only — no claim, no restore.
+pub async fn profile_create_cli(
+    db_path: &Path,
+    name: &str,
+    credentialed: bool,
+    experimental_indexeddb: bool,
+) -> PlatformResult<nyx_vault::ProfileMeta> {
+    let (service, owner) = vault_service_for_cli(db_path, None).await?;
+    service
+        .create_profile(
+            &owner,
+            name,
+            credentialed,
+            experimental_indexeddb,
+            nyx_store::now_unix(),
+        )
+        .await
+        .map_err(vault_cli_error)
+}
+
+/// `nyx profile ls`: describe-only profile metadata.
+pub async fn profile_list_cli(db_path: &Path) -> PlatformResult<Vec<nyx_vault::ProfileMeta>> {
+    let (service, owner) = vault_service_for_cli(db_path, None).await?;
+    service
+        .list_profiles(&owner)
+        .await
+        .map_err(vault_cli_error)
+}
+
+/// `nyx profile grant <profile> <principal>`: ACL-grant mount access.
+pub async fn profile_grant_cli(
+    db_path: &Path,
+    profile_ref: &str,
+    principal_ref: &str,
+) -> PlatformResult<nyx_vault::ProfileMeta> {
+    let (service, owner) = vault_service_for_cli(db_path, None).await?;
+    let meta = service
+        .profile_meta(profile_ref)
+        .await
+        .map_err(vault_cli_error)?
+        .ok_or_else(|| PlatformCliError::Target("profile not found".to_string()))?;
+    let store = open_platform_store(db_path).await?;
+    let principal_id = match store.get_principal_by_name(principal_ref).await? {
+        Some(rec) => rec.id,
+        None => match store.get_principal(principal_ref).await? {
+            Some(rec) => rec.id,
+            None => {
+                return Err(PlatformCliError::Target(
+                    "principal not found".to_string(),
+                ))
+            }
+        },
+    };
+    service
+        .grant_profile(&owner, &meta.id, &principal_id)
+        .await
+        .map_err(vault_cli_error)?;
+    Ok(meta)
 }
 
 fn session_cli_error(e: nyx_session::SessionError) -> PlatformCliError {

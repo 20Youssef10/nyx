@@ -18,6 +18,7 @@ nyx-extract = { path = "../nyx-extract" }
 nyx-monitors = { path = "../nyx-monitors" }
 nyx-mcp = { path = "../nyx-mcp" }
 nyx-session = { path = "../nyx-session" }
+nyx-vault = { path = "../nyx-vault" }
 rmcp.workspace = true
 rust-embed.workspace = true
 rand.workspace = true

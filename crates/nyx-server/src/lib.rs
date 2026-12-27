@@ -84,7 +84,14 @@ const STUB_TIMESTAMP: &str = "2026-12-13T00:00:00Z";
         screenshot,
         sessions_create,
         sessions_act,
-        sessions_close
+        sessions_close,
+        vault_secrets_set,
+        vault_secrets_list,
+        vault_secrets_delete,
+        vault_rotate,
+        profiles_create,
+        profiles_list,
+        profiles_grant
     ),
     components(schemas(
         ScrapeRequest,
@@ -127,7 +134,11 @@ const STUB_TIMESTAMP: &str = "2026-12-13T00:00:00Z";
         nyx_iface::Principal,
         nyx_iface::CreatedPrincipal,
         nyx_iface::Budget,
-        nyx_iface::RecallHit
+        nyx_iface::RecallHit,
+        VaultSecretSetRequest,
+        VaultRotateRequest,
+        ProfileCreateRequest,
+        ProfileGrantRequest
     )),
     tags((name = "nyx", description = "Nyx operations (projections of nyx-iface)"))
 )]
@@ -686,6 +697,385 @@ async fn sessions_close(
         .map_err(|e| session_err("session.close", e))?;
     state.metrics.requests.fetch_add(1, Ordering::Relaxed);
     Ok(Json(summary))
+}
+
+// ---------------------------------------------------------------------------
+// Vault + profiles (Phase 3 Batch 2): owner-only lifecycle over REST.
+// Secret values travel only in the set/rotate request bodies on this
+// authenticated surface — never in responses, audit rows, or logs
+// (ids, origins, and sealed fingerprints only). There are no vault
+// MCP tools by design: secrets never traverse MCP.
+// ---------------------------------------------------------------------------
+
+/// `POST /v1/vault/secrets` request (owner-only; value in-body only).
+#[derive(Debug, Clone, serde::Deserialize, utoipa::ToSchema)]
+pub struct VaultSecretSetRequest {
+    /// Credential alias (reference name).
+    pub alias: String,
+    /// Key within the record.
+    pub key: String,
+    /// Secret value (sealed before it touches the store; never echoed).
+    pub value: String,
+    /// Bound exact origins; at least one required.
+    pub origins: Vec<String>,
+}
+
+/// `POST /v1/vault/rotate` request (owner-only).
+#[derive(Debug, Clone, serde::Deserialize, utoipa::ToSchema)]
+pub struct VaultRotateRequest {
+    /// New vault passphrase (re-wraps the master key; KDF params ratchet).
+    pub new_passphrase: String,
+}
+
+/// `POST /v1/profiles` request (owner-only).
+#[derive(Debug, Clone, serde::Deserialize, utoipa::ToSchema)]
+pub struct ProfileCreateRequest {
+    /// Unique profile name.
+    pub name: String,
+    /// Credentialed profile (process isolation; never over CDP).
+    #[serde(default)]
+    pub credentialed: bool,
+    /// Experimental IndexedDB label (off by default; unclaimed).
+    #[serde(default)]
+    pub experimental_indexeddb: bool,
+}
+
+/// `POST /v1/profiles/{id}/grant` request (owner-only).
+#[derive(Debug, Clone, serde::Deserialize, utoipa::ToSchema)]
+pub struct ProfileGrantRequest {
+    /// Principal id to grant mount access.
+    pub principal_id: String,
+}
+
+fn vault_err(op: &str, e: nyx_vault::VaultError) -> ApiErrorResponse {
+    match &e {
+        nyx_vault::VaultError::Store(s) => err(op, JobError::Store(s.clone())),
+        nyx_vault::VaultError::NotFound => not_found(op, "vault secret or profile"),
+        nyx_vault::VaultError::PermissionDenied(_) => err(
+            op,
+            JobError::Auth(nyx_auth::AuthError::ScopeMissing {
+                scope: "owner".to_string(),
+            }),
+        ),
+        _ if e.code() == "configuration_required" => {
+            err(op, JobError::ConfigurationRequired(e.to_string()))
+        }
+        _ if e.code() == "invalid_request" => err(op, JobError::InvalidRequest(e.to_string())),
+        _ => err(op, JobError::Internal(e.to_string())),
+    }
+}
+
+/// Per-request vault service: unlocks from `NYX_VAULT_PASSPHRASE`
+/// (owner-local host processes only) when present; otherwise the
+/// vault stays locked and writes deny typed (`configuration_required`).
+async fn vault_for_request(
+    state: &AppState,
+    op: &str,
+) -> Result<Arc<nyx_vault::VaultService<AnyStore>>, ApiErrorResponse> {
+    let service = Arc::new(nyx_vault::VaultService::new(Arc::clone(&state.store)));
+    if let Ok(passphrase) = std::env::var("NYX_VAULT_PASSPHRASE") {
+        service
+            .unlock(&passphrase)
+            .await
+            .map_err(|e| vault_err(op, e))?;
+    }
+    Ok(service)
+}
+
+async fn authorize_vault_owner(
+    state: &AppState,
+    headers: &HeaderMap,
+    op: &str,
+) -> ApiResult<Principal> {
+    let principal = authorize(state, headers, scopes::ADMIN)
+        .await
+        .map_err(|e| err(op, e))?;
+    if principal.kind != nyx_iface::PrincipalKind::Owner {
+        return Err(err(
+            op,
+            JobError::Auth(nyx_auth::AuthError::ScopeMissing {
+                scope: "owner".to_string(),
+            }),
+        ));
+    }
+    Ok(principal)
+}
+
+/// REST `POST /v1/vault/secrets` (owner-only).
+#[utoipa::path(
+    post,
+    path = "/v1/vault/secrets",
+    request_body = VaultSecretSetRequest,
+    responses(
+        (status = 201, description = "Secret sealed (describe-only response)", body = Value),
+        (status = 503, description = "Vault locked or not initialised", body = ErrorBody),
+        (status = 403, description = "Owner principal required", body = ErrorBody)
+    )
+)]
+async fn vault_secrets_set(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<VaultSecretSetRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let op = "vault.secret_set";
+    let principal = authorize_vault_owner(&state, &headers, op).await?;
+    let service = vault_for_request(&state, op).await?;
+    let describe = service
+        .set_secret(
+            &principal,
+            &req.alias,
+            &req.key,
+            &req.value,
+            &req.origins,
+            now_unix(),
+        )
+        .await
+        .map_err(|e| vault_err(op, e))?;
+    state
+        .auth
+        .audit_best_effort(
+            &principal.id,
+            op,
+            &req.alias,
+            "allow",
+            &serde_json::json!({
+                "alias": req.alias,
+                "key": req.key,
+                "origins": req.origins,
+                "fingerprint": describe.fingerprint,
+            })
+            .to_string(),
+            now_unix(),
+        )
+        .await;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(&describe).unwrap_or(serde_json::Value::Null)),
+    ))
+}
+
+/// REST `GET /v1/vault/secrets` (owner-only, describe-only).
+#[utoipa::path(
+    get,
+    path = "/v1/vault/secrets",
+    responses(
+        (status = 200, description = "Secret references (no values)", body = Value),
+        (status = 403, description = "Owner principal required", body = ErrorBody)
+    )
+)]
+async fn vault_secrets_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let op = "vault.secret_list";
+    let principal = authorize_vault_owner(&state, &headers, op).await?;
+    let service = vault_for_request(&state, op).await?;
+    let secrets = service
+        .list_secrets(&principal)
+        .await
+        .map_err(|e| vault_err(op, e))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(serde_json::json!({ "secrets": secrets })))
+}
+
+/// REST `DELETE /v1/vault/secrets/{alias}/{key}` (owner-only).
+#[utoipa::path(
+    delete,
+    path = "/v1/vault/secrets/{alias}/{key}",
+    params(
+        ("alias" = String, Path, description = "Credential alias"),
+        ("key" = String, Path, description = "Key within the record")
+    ),
+    responses(
+        (status = 200, description = "Deletion result", body = Value),
+        (status = 403, description = "Owner principal required", body = ErrorBody),
+        (status = 503, description = "Vault locked", body = ErrorBody)
+    )
+)]
+async fn vault_secrets_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath((alias, key)): AxumPath<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let op = "vault.secret_delete";
+    let principal = authorize_vault_owner(&state, &headers, op).await?;
+    let service = vault_for_request(&state, op).await?;
+    let deleted = service
+        .delete_secret(&principal, &alias, &key)
+        .await
+        .map_err(|e| vault_err(op, e))?;
+    state
+        .auth
+        .audit_best_effort(
+            &principal.id,
+            op,
+            &alias,
+            "allow",
+            &serde_json::json!({ "alias": alias, "key": key, "deleted": deleted }).to_string(),
+            now_unix(),
+        )
+        .await;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+/// REST `POST /v1/vault/rotate` (owner-only).
+#[utoipa::path(
+    post,
+    path = "/v1/vault/rotate",
+    request_body = VaultRotateRequest,
+    responses(
+        (status = 200, description = "Passphrase rotated", body = Value),
+        (status = 503, description = "Vault locked or not initialised", body = ErrorBody),
+        (status = 403, description = "Owner principal required", body = ErrorBody)
+    )
+)]
+async fn vault_rotate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<VaultRotateRequest>,
+) -> ApiResult<Json<Value>> {
+    let op = "vault.rotate";
+    let principal = authorize_vault_owner(&state, &headers, op).await?;
+    let service = vault_for_request(&state, op).await?;
+    service
+        .rotate_passphrase(
+            &principal,
+            &req.new_passphrase,
+            nyx_vault::KdfParams::default(),
+            now_unix(),
+        )
+        .await
+        .map_err(|e| vault_err(op, e))?;
+    state
+        .auth
+        .audit_best_effort(
+            &principal.id,
+            op,
+            "vault",
+            "allow",
+            &serde_json::json!({ "rotated": true }).to_string(),
+            now_unix(),
+        )
+        .await;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(serde_json::json!({ "rotated": true })))
+}
+
+/// REST `POST /v1/profiles` (owner-only).
+#[utoipa::path(
+    post,
+    path = "/v1/profiles",
+    request_body = ProfileCreateRequest,
+    responses(
+        (status = 201, description = "Profile created (describe-only)", body = Value),
+        (status = 403, description = "Owner principal required", body = ErrorBody)
+    )
+)]
+async fn profiles_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ProfileCreateRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let op = "profile.create";
+    let principal = authorize_vault_owner(&state, &headers, op).await?;
+    let service = vault_for_request(&state, op).await?;
+    let meta = service
+        .create_profile(
+            &principal,
+            &req.name,
+            req.credentialed,
+            req.experimental_indexeddb,
+            now_unix(),
+        )
+        .await
+        .map_err(|e| vault_err(op, e))?;
+    state
+        .auth
+        .audit_best_effort(
+            &principal.id,
+            op,
+            &meta.id,
+            "allow",
+            &serde_json::json!({
+                "profile_id": meta.id,
+                "name": req.name,
+                "credentialed": req.credentialed,
+            })
+            .to_string(),
+            now_unix(),
+        )
+        .await;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(&meta).unwrap_or(serde_json::Value::Null)),
+    ))
+}
+
+/// REST `GET /v1/profiles` (owner-only, describe-only).
+#[utoipa::path(
+    get,
+    path = "/v1/profiles",
+    responses(
+        (status = 200, description = "Profile metadata list", body = Value),
+        (status = 403, description = "Owner principal required", body = ErrorBody)
+    )
+)]
+async fn profiles_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let op = "profile.list";
+    let principal = authorize_vault_owner(&state, &headers, op).await?;
+    let service = vault_for_request(&state, op).await?;
+    let profiles = service
+        .list_profiles(&principal)
+        .await
+        .map_err(|e| vault_err(op, e))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(serde_json::json!({ "profiles": profiles })))
+}
+
+/// REST `POST /v1/profiles/{id}/grant` (owner-only).
+#[utoipa::path(
+    post,
+    path = "/v1/profiles/{id}/grant",
+    params(("id" = String, Path, description = "Profile id")),
+    request_body = ProfileGrantRequest,
+    responses(
+        (status = 200, description = "Grant recorded", body = Value),
+        (status = 403, description = "Owner principal required", body = ErrorBody),
+        (status = 404, description = "Profile not found", body = ErrorBody)
+    )
+)]
+async fn profiles_grant(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ProfileGrantRequest>,
+) -> ApiResult<Json<Value>> {
+    let op = "profile.grant";
+    let principal = authorize_vault_owner(&state, &headers, op).await?;
+    let service = vault_for_request(&state, op).await?;
+    service
+        .grant_profile(&principal, &id, &req.principal_id)
+        .await
+        .map_err(|e| vault_err(op, e))?;
+    state
+        .auth
+        .audit_best_effort(
+            &principal.id,
+            op,
+            &id,
+            "allow",
+            &serde_json::json!({ "profile_id": id, "principal_id": req.principal_id }).to_string(),
+            now_unix(),
+        )
+        .await;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(serde_json::json!({ "granted": true, "profile_id": id })))
 }
 
 fn not_found(op: &str, what: &str) -> ApiErrorResponse {
@@ -2887,6 +3277,16 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/v1/sessions", post(sessions_create))
         .route("/v1/sessions/{id}/actions", post(sessions_act))
         .route("/v1/sessions/{id}/close", post(sessions_close))
+        .route("/v1/vault/secrets", post(vault_secrets_set))
+        .route("/v1/vault/secrets", get(vault_secrets_list))
+        .route(
+            "/v1/vault/secrets/{alias}/{key}",
+            delete(vault_secrets_delete),
+        )
+        .route("/v1/vault/rotate", post(vault_rotate))
+        .route("/v1/profiles", post(profiles_create))
+        .route("/v1/profiles", get(profiles_list))
+        .route("/v1/profiles/{id}/grant", post(profiles_grant))
         .route("/ui", get(studio_index))
         .route("/ui/", get(studio_index))
         .route("/ui/{*path}", get(studio_asset))
@@ -3011,7 +3411,7 @@ pub async fn serve_with_db(addr: &str, db_path: &StdPath) -> std::io::Result<()>
     let state = state_for(db_path, implicit_owner)
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-    serve_state(addr, attach_default_sessions(state)).await
+    serve_state(addr, attach_default_sessions(state).await).await
 }
 
 /// Attach the production session service to `state` when a Chromium
@@ -3019,7 +3419,7 @@ pub async fn serve_with_db(addr: &str, db_path: &StdPath) -> std::io::Result<()>
 /// architecture §1.6); otherwise leave sessions unconfigured so the
 /// routes stay honest 503s. Discovery mirrors the CLI render path
 /// (`$NYX_CHROMIUM_PATH` → PATH → managed runtimes).
-pub fn attach_default_sessions(mut state: AppState) -> AppState {
+pub async fn attach_default_sessions(mut state: AppState) -> AppState {
     let executable = std::env::var_os("NYX_CHROMIUM_PATH")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -3068,14 +3468,28 @@ pub fn attach_default_sessions(mut state: AppState) -> AppState {
     let audit_sink = std::sync::Arc::new(nyx_session::PrincipalAuditSink::new(Arc::clone(
         &state.auth,
     )));
-    let service: Arc<nyx_session::SessionService<AnyStore>> =
-        Arc::new(nyx_session::SessionService::new(
+    // Batch 2: attach vault lease/profile surfaces. Owner unlock
+    // from NYX_VAULT_PASSPHRASE (owner-local host processes only);
+    // failure leaves the vault locked and credential/profile
+    // actions deny typed, audited.
+    let vault = Arc::new(nyx_vault::VaultService::new(Arc::clone(&state.store)));
+    if let Ok(passphrase) = std::env::var("NYX_VAULT_PASSPHRASE") {
+        if let Err(e) = vault.unlock(&passphrase).await {
+            eprintln!("warning: nyx serve: vault remains locked: {e}");
+        }
+    }
+    let credentials: Arc<dyn nyx_vault::CredentialProvider> = Arc::clone(&vault);
+    let profiles: Arc<dyn nyx_vault::ProfileProvider> = vault;
+    let service: Arc<nyx_session::SessionService<AnyStore>> = Arc::new(
+        nyx_session::SessionService::new(
             Arc::clone(&state.store),
             Arc::clone(&state.auth),
             audit_sink,
             Arc::new(factory),
             config,
-        ));
+        )
+        .with_vault_providers(credentials, profiles),
+    );
     state.sessions = Some(service);
     state
 }
@@ -3087,7 +3501,7 @@ pub async fn serve_with_backend(addr: &str, config: &BackendConfig) -> std::io::
     let state = state_for_backend(config, implicit_owner, FetchOptions::default())
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-    serve_state(addr, attach_default_sessions(state)).await
+    serve_state(addr, attach_default_sessions(state).await).await
 }
 
 async fn serve_state(addr: &str, state: AppState) -> std::io::Result<()> {

@@ -5,9 +5,10 @@
 //! action is grant-checked per session and per navigation, every action
 //! (allowed *and* denied) is appended to both the persistent audit log
 //! and the durable ActionLog, and the consequential classes
-//! (`evaluate`, cdp attach) **fail closed** when the audit append
-//! fails. Credential/profile classes fail closed (deny + counter)
-//! until Batch 2 lands the vault/profile machinery.
+//! (`evaluate`, cdp attach, credential fills, profile mounts)
+//! **fail closed** when the audit append fails — on allows and on
+//! denials alike. Batch 2 wires the credential/profile classes to
+//! the `nyx-vault` lease surfaces behind those same gates.
 //!
 //! Hosting (architecture §1.6): `nyx serve` is the primary pool owner;
 //! stdio `nyx mcp` hosts sessions engine-direct for its process
@@ -639,6 +640,31 @@ impl Default for SessionConfig {
             default_hard_ttl_s: DEFAULT_HARD_TTL_S,
         }
     }
+}
+
+/// One journal step crash-replay deliberately did not re-execute
+/// (redacted values, evaluate bodies, credential injections).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayGap {
+    /// ActionLog seq the gap refers to.
+    pub seq: i64,
+    /// Action kind.
+    pub kind: String,
+    /// Why it was not replayed.
+    pub reason: String,
+}
+
+/// Outcome of [`SessionService::recover_session`].
+#[derive(Debug, Clone)]
+pub struct ReplayReport {
+    /// Recovered session id.
+    pub session_id: String,
+    /// Action kinds replayed from the journal, in order.
+    pub replayed_kinds: Vec<String>,
+    /// Steps recorded as gaps (never auto-replayed).
+    pub gaps: Vec<ReplayGap>,
+    /// Per-action results of the replayed batch.
+    pub results: Vec<ActionResult>,
 }
 
 /// The session platform service (Gate B enforcement point).
@@ -1548,6 +1574,198 @@ where
         Ok(())
     }
 
+    /// Supervisor hook: mark a session `crashed` and drop its live
+    /// driver (host personalities call this when the browser process
+    /// dies). The durable row + ActionLog persist for
+    /// [`Self::recover_session`].
+    pub async fn crash_session(
+        &self,
+        actor: &Principal,
+        session_id: &str,
+    ) -> Result<(), SessionError> {
+        let rec = self.load_owned(actor, session_id).await?;
+        if matches!(
+            SessionState::from_stored(&rec.state),
+            SessionState::Closed
+        ) {
+            return Err(SessionError::Closed);
+        }
+        let now = now_unix();
+        if let Some(mut entry) = self.live.lock().await.remove(session_id) {
+            let _ = entry.driver.close_driver().await;
+        }
+        let _ = self.store.set_session_state(session_id, "crashed", now).await;
+        self.audit_row(
+            &actor.id,
+            "session.crash",
+            session_id,
+            "allow",
+            serde_json::json!({ "session_id": session_id }),
+            now,
+            false,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Crash recovery (architecture §3.4, Batch 2 v0 semantics):
+    /// respawn the driver, re-import the mounted profile snapshot,
+    /// then replay the journal's **declared-safe** actions in order
+    /// through the normal `act` path (grants/budgets re-checked per
+    /// action; old element refs are invalid — agents re-`list`).
+    ///
+    /// Never auto-replayed, recorded as gaps in the report:
+    /// `fill`/`type` (values redacted in the journal), `evaluate`
+    /// (side-effecting), and `fill_credential` (credential
+    /// injections are never re-injected without a fresh lease
+    /// flow). Replay is best-effort against a live site — no
+    /// exactly-once claim for side effects.
+    pub async fn recover_session(
+        &self,
+        actor: &Principal,
+        session_id: &str,
+    ) -> Result<ReplayReport, SessionError> {
+        let rec = self.load_owned(actor, session_id).await?;
+        if SessionState::from_stored(&rec.state) != SessionState::Crashed {
+            return Err(SessionError::InvalidRequest(format!(
+                "session in state '{}' cannot be recovered (expected 'crashed')",
+                rec.state
+            )));
+        }
+        {
+            let live = self.live.lock().await;
+            if live.contains_key(session_id) {
+                return Err(SessionError::InvalidRequest(
+                    "session driver is live; nothing to recover".to_string(),
+                ));
+            }
+        }
+        let now = now_unix();
+        let live_principal = self.live_principal(actor).await?;
+        let mut driver = self.factory.launch(&live_principal, &rec.engine).await?;
+        if let Some(profile_id) = &rec.profile_id {
+            let Some(provider) = self.profile_provider.clone() else {
+                let _ = driver.close_driver().await;
+                return Err(SessionError::ConfigurationRequired(
+                    "profile provider is not configured on this host".to_string(),
+                ));
+            };
+            let meta = match provider.profile_meta(profile_id).await {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    let _ = driver.close_driver().await;
+                    return Err(SessionError::InvalidRequest(
+                        "mounted profile no longer exists".to_string(),
+                    ));
+                }
+                Err(e) => {
+                    let _ = driver.close_driver().await;
+                    return Err(SessionError::from(e));
+                }
+            };
+            if let Err(e) = self.import_profile_into(&mut driver, &meta).await {
+                let _ = driver.close_driver().await;
+                return Err(e);
+            }
+        }
+        self.live.lock().await.insert(
+            session_id.to_string(),
+            LiveSession {
+                driver,
+                principal_id: rec.principal_id.clone(),
+                navigation_epoch: 0,
+                started: Instant::now(),
+                last_dump: None,
+            },
+        );
+        let _ = self
+            .store
+            .set_session_state(session_id, "active", now)
+            .await;
+
+        // Journal replay plan: safe kinds round-trip from the
+        // redacted payload; everything value-bearing is a gap.
+        let rows = self.store.list_action_log(session_id).await?;
+        let mut actions: Vec<SessionAction> = Vec::new();
+        let mut replayed_kinds: Vec<String> = Vec::new();
+        let mut gaps: Vec<ReplayGap> = Vec::new();
+        for row in &rows {
+            let gap = |reason: &str, gaps: &mut Vec<ReplayGap>| {
+                gaps.push(ReplayGap {
+                    seq: row.seq,
+                    kind: row.action.clone(),
+                    reason: reason.to_string(),
+                });
+            };
+            match row.action.as_str() {
+                "navigate" | "click" | "select" | "hover" | "scroll" | "press_key"
+                | "wait_for" | "extract" | "screenshot" | "assert" | "list" => {
+                    match serde_json::from_str::<SessionAction>(&row.payload_json) {
+                        Ok(a) => {
+                            replayed_kinds.push(row.action.clone());
+                            actions.push(a);
+                        }
+                        Err(_) => {
+                            gap("payload did not deserialize as a session action", &mut gaps)
+                        }
+                    }
+                }
+                "checkpoint" => {}
+                "fill" => gap(
+                    "fill value is redacted in the journal; not auto-replayed",
+                    &mut gaps,
+                ),
+                "type" => gap(
+                    "typed text is redacted in the journal; not auto-replayed",
+                    &mut gaps,
+                ),
+                "evaluate" => gap(
+                    "evaluate is never auto-replayed (side-effecting)",
+                    &mut gaps,
+                ),
+                "fill_credential" => gap(
+                    "credential injection is never auto-replayed; fresh lease requires re-authorisation",
+                    &mut gaps,
+                ),
+                _ => gap("unknown action kind recorded as gap", &mut gaps),
+            }
+        }
+        // Recovery is consequential: fail-closed audit before replay.
+        self.audit_row(
+            &actor.id,
+            "session.recover",
+            session_id,
+            "allow",
+            serde_json::json!({
+                "session_id": session_id,
+                "replayed": replayed_kinds.len(),
+                "gaps": gaps.len(),
+            }),
+            now,
+            true,
+        )
+        .await?;
+        let results = if actions.is_empty() {
+            Vec::new()
+        } else {
+            self.act(
+                actor,
+                &SessionActRequest {
+                    session_id: Some(session_id.to_string()),
+                    actions,
+                    on_failure: Some("continue".to_string()),
+                },
+            )
+            .await?
+        };
+        Ok(ReplayReport {
+            session_id: session_id.to_string(),
+            replayed_kinds,
+            gaps,
+            results,
+        })
+    }
+
     /// Run a parsed script: create → act steps (in order) → close.
     /// One-shot embedded host semantics (CLI `session run`).
     pub async fn run_script(
@@ -1731,24 +1949,16 @@ where
                 )
                 .await;
         }
-        // Batch-2 class: credential use — fail closed (deny+counter+audited)
+        // Credential class (Batch 2): grant + origin-bound one-time
+        // lease + fail-closed audit; value materialises only into
+        // the trusted-input fill (never a page-visible holding).
         if action.is_credential_class() {
-            self.denied_counter.fetch_add(1, Ordering::Relaxed);
-            return self.deny(
-                actor,
-                session_id,
-                kind,
-                &payload,
-                &args_hash,
-                "configuration_required",
-                "credential vault lands in Batch 2 (credential:use class unavailable; denied fail-closed)",
-                origin,
-                now,
-                rec,
-                started,
-                true,
-            )
-            .await;
+            return self
+                .execute_credential(
+                    actor, &live, session_id, rec, action, &payload, &args_hash, origin, now,
+                    started,
+                )
+                .await;
         }
 
         // ordinary classes: base session scope re-checked above; net/robots
@@ -1932,6 +2142,204 @@ where
             args_hash,
             &result,
             &[scopes::SESSION_EVALUATE.to_string()],
+            &actor.id,
+            now,
+            rec,
+        )
+        .await;
+        Ok(result)
+    }
+
+    /// The `credential:use` consequential class (Batch 2): live
+    /// grant re-check → vault lease (origin-bound, one-time) →
+    /// fail-closed audit → trusted-input fill. The secret value
+    /// exists only in host memory between lease and fill; it never
+    /// enters the ActionLog, audit detail (alias/key/origin/lease
+    /// id + sealed fingerprint only), results, or error strings,
+    /// and element dumps never carry input values.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_credential(
+        &self,
+        actor: &Principal,
+        live_principal: &Principal,
+        session_id: &str,
+        rec: &nyx_store::SessionRecord,
+        action: &SessionAction,
+        payload: &serde_json::Value,
+        args_hash: &str,
+        origin: String,
+        now: i64,
+        started: Instant,
+    ) -> Result<ActionResult, SessionError> {
+        let kind = action.kind();
+        let (target, alias, key_name) = credential_parts(action);
+        // Grant re-check: live principal holds credential:use AND the
+        // attenuated session grant is live (revocation effective now).
+        let basis = self
+            .grant_allows(session_id, live_principal, scopes::CREDENTIAL_USE, now)
+            .await?;
+        let Some(basis) = basis else {
+            self.denied_counter.fetch_add(1, Ordering::Relaxed);
+            return self
+                .deny(
+                    actor,
+                    session_id,
+                    kind,
+                    payload,
+                    args_hash,
+                    "authz_scope_missing",
+                    "credential:use grant required",
+                    origin,
+                    now,
+                    rec,
+                    started,
+                    true,
+                )
+                .await;
+        };
+        // Current committed origin from the live driver (the stored
+        // row lags the batch); fall back to the row's URL origin.
+        let current_origin = {
+            let mut live_map = self.live.lock().await;
+            match live_map.get_mut(session_id) {
+                Some(entry) => entry
+                    .driver
+                    .current_url()
+                    .await
+                    .map(|u| origin_of(&u))
+                    .filter(|o| !o.is_empty())
+                    .unwrap_or_else(|| origin.clone()),
+                None => origin.clone(),
+            }
+        };
+        let Some(provider) = self.credential_provider.clone() else {
+            self.denied_counter.fetch_add(1, Ordering::Relaxed);
+            return self
+                .deny(
+                    actor,
+                    session_id,
+                    kind,
+                    payload,
+                    args_hash,
+                    "configuration_required",
+                    "credential vault is not configured on this host",
+                    current_origin,
+                    now,
+                    rec,
+                    started,
+                    true,
+                )
+                .await;
+        };
+        let lease = match provider
+            .lease_credential(&alias, &key_name, &current_origin, now)
+            .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                self.denied_counter.fetch_add(1, Ordering::Relaxed);
+                let (code, message) = match &e {
+                    nyx_vault::VaultError::Locked | nyx_vault::VaultError::NotInitialised => (
+                        "configuration_required",
+                        "credential vault is locked; owner unlock required \
+                         (agent principals never hold the passphrase)",
+                    ),
+                    nyx_vault::VaultError::OriginMismatch => (
+                        "credential_origin_mismatch",
+                        "credential origin binding does not match the current page origin",
+                    ),
+                    nyx_vault::VaultError::NotFound => {
+                        ("credential_not_found", "credential reference not found")
+                    }
+                    _ => (
+                        "credential_unavailable",
+                        "sealed credential could not be leased",
+                    ),
+                };
+                return self
+                    .deny(
+                        actor,
+                        session_id,
+                        kind,
+                        payload,
+                        args_hash,
+                        code,
+                        message,
+                        current_origin,
+                        now,
+                        rec,
+                        started,
+                        true,
+                    )
+                    .await;
+            }
+        };
+        if lease.expires_at <= now {
+            self.denied_counter.fetch_add(1, Ordering::Relaxed);
+            return self
+                .deny(
+                    actor,
+                    session_id,
+                    kind,
+                    payload,
+                    args_hash,
+                    "credential_unavailable",
+                    "credential lease expired before use",
+                    current_origin,
+                    now,
+                    rec,
+                    started,
+                    true,
+                )
+                .await;
+        }
+        // Fail-closed audit BEFORE the fill: references + sealed
+        // fingerprint only — never the value.
+        self.audit_row(
+            &actor.id,
+            "session.action.credential_fill",
+            session_id,
+            "allow",
+            serde_json::json!({
+                "session_id": session_id,
+                "action": kind,
+                "alias": alias,
+                "key": key_name,
+                "origin": lease.origin,
+                "lease_id": lease.lease_id,
+                "fingerprint": lease.fingerprint,
+                "grant": basis,
+                "args_hash": args_hash,
+                "source_trust": "untrusted_web_content",
+            }),
+            now,
+            true,
+        )
+        .await?;
+        // Trusted-input fill only: the value goes straight into the
+        // driver's input dispatch; no page JS variable ever holds it.
+        let outcome = {
+            let mut live_map = self.live.lock().await;
+            let entry = live_map.get_mut(session_id).ok_or(SessionError::NotFound)?;
+            entry
+                .driver
+                .fill(&target, lease.value.as_str())
+                .await
+                .map_err(SessionError::from)
+        };
+        let mut result = match outcome {
+            Ok(()) => ActionResult::ok(kind),
+            Err(e) => ActionResult::failed(kind, e.detail()),
+        };
+        result.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+        result.source_trust = nyx_iface::SOURCE_TRUST.to_string();
+        self.append_log_best_effort(
+            session_id,
+            kind,
+            payload,
+            args_hash,
+            &result,
+            &[scopes::CREDENTIAL_USE.to_string()],
             &actor.id,
             now,
             rec,
@@ -2424,6 +2832,38 @@ where
     }
 }
 
+/// Extract `(target, alias, key)` from a credential-class action
+/// (`fill_credential`, or `fill` with a credential value). References
+/// only — a value never exists at this layer.
+fn credential_parts(action: &SessionAction) -> (Target, String, String) {
+    match action {
+        SessionAction::FillCredential {
+            target,
+            alias,
+            key,
+        } => (target.clone(), alias.clone(), key.clone()),
+        SessionAction::Fill {
+            target,
+            selector,
+            value: Some(FillValue::Credential { alias, key }),
+            ..
+        } => (
+            legacy_target(target, selector).unwrap_or(Target::Css {
+                selector: String::new(),
+            }),
+            alias.clone(),
+            key.clone(),
+        ),
+        _ => (
+            Target::Css {
+                selector: String::new(),
+            },
+            String::new(),
+            String::new(),
+        ),
+    }
+}
+
 fn legacy_target(target: &Option<Target>, selector: &Option<String>) -> Option<Target> {
     target
         .clone()
@@ -2466,6 +2906,16 @@ fn redact_value(v: &mut serde_json::Value, action: &SessionAction) {
                 }
             }
         }
+        SessionAction::FillCredential { .. } => {
+            // Batch 2: the payload is reference-only by construction
+            // (target/alias/key). Defence in depth: strip any stray
+            // value-bearing keys so a future shape change cannot
+            // smuggle a secret into the log.
+            if let Some(obj) = v.as_object_mut() {
+                obj.remove("value");
+                obj.remove("text");
+            }
+        }
         _ => {}
     }
 }
@@ -2484,6 +2934,12 @@ fn redact_fill_value(v: &mut serde_json::Value) {
                     "var".to_string(),
                     serde_json::Value::String("<redacted>".into()),
                 );
+            }
+            Some("credential") => {
+                // Reference-only by construction (alias/key stay);
+                // strip stray value keys defensively (Batch 2).
+                obj.remove("value");
+                obj.remove("text");
             }
             _ => {}
         }

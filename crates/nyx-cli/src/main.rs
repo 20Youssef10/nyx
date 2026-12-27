@@ -182,6 +182,20 @@ enum Command {
         #[command(subcommand)]
         session: SessionCommand,
     },
+    /// Passphrase-sealed credentials vault (Batch 2; owner-only
+    /// management; secrets never traverse MCP).
+    Vault {
+        /// Vault subcommand.
+        #[command(subcommand)]
+        vault: VaultCommand,
+    },
+    /// Persistent browser profiles (Batch 2; cookie+localStorage
+    /// only — IndexedDB is experimental-off and unclaimed).
+    Profile {
+        /// Profile subcommand.
+        #[command(subcommand)]
+        profile: ProfileCommand,
+    },
     /// Diagnose environment, browser runtime, and storage (`nyx doctor`).
     Doctor {
         /// Emit machine-readable JSON.
@@ -407,6 +421,109 @@ enum JobCommand {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
+    },
+}
+
+/// Resolve the vault passphrase: `NYX_VAULT_PASSPHRASE` env, else a
+/// TTY line (echo remains on — env is preferred for scripts). Never
+/// an argv value, never logged.
+fn vault_passphrase() -> String {
+    if let Ok(pw) = std::env::var("NYX_VAULT_PASSPHRASE") {
+        if !pw.is_empty() {
+            return pw;
+        }
+    }
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        eprint!("Vault passphrase: ");
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        eprintln!();
+        let pw = line.trim_end_matches(['\r', '\n']).to_string();
+        if !pw.is_empty() {
+            return pw;
+        }
+    }
+    eprintln!(
+        "error: vault passphrase unavailable: set NYX_VAULT_PASSPHRASE \
+         (owner-local processes only) or run interactively on a TTY"
+    );
+    std::process::exit(2);
+}
+
+/// Resolve a new passphrase for rotation (`NYX_VAULT_PASSPHRASE_NEW`
+/// env, else the TTY prompt).
+fn vault_new_passphrase() -> String {
+    if let Ok(pw) = std::env::var("NYX_VAULT_PASSPHRASE_NEW") {
+        if !pw.is_empty() {
+            return pw;
+        }
+    }
+    vault_passphrase()
+}
+
+#[derive(Subcommand)]
+enum VaultCommand {
+    /// Initialise the vault (once; refuses when a header exists).
+    Init,
+    /// Set one origin-bound secret. The value comes from
+    /// `--value-env <VAR>` or a TTY line — never argv.
+    Set {
+        /// Credential alias (reference name).
+        alias: String,
+        /// Key within the record.
+        key: String,
+        /// Bound exact origin (`scheme://host[:port]`); repeatable,
+        /// at least one required.
+        #[arg(long = "origin", required = true)]
+        origins: Vec<String>,
+        /// Env var holding the secret value in this process.
+        #[arg(long = "value-env")]
+        value_env: Option<String>,
+    },
+    /// List secret references (describe-only; never values).
+    List {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete one secret by reference.
+    Delete {
+        /// Credential alias.
+        alias: String,
+        /// Key within the record.
+        key: String,
+    },
+    /// Rotate the passphrase (KDF parameters ratchet to production).
+    Rotate,
+}
+
+#[derive(Subcommand)]
+enum ProfileCommand {
+    /// Create a profile (owner principal).
+    Create {
+        /// Unique profile name.
+        name: String,
+        /// Credentialed profile (process isolation; never over CDP).
+        #[arg(long)]
+        credentialed: bool,
+        /// Experimental IndexedDB label only (off by default; no
+        /// restore implemented and nothing claimed).
+        #[arg(long = "experimental-indexeddb")]
+        experimental_indexeddb: bool,
+    },
+    /// List profiles (describe-only).
+    Ls {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Grant a principal mount access to a profile.
+    Grant {
+        /// Profile id or name.
+        profile: String,
+        /// Principal id or name.
+        principal: String,
     },
 }
 
@@ -1321,6 +1438,221 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 config_required_exit(
                     "session watch is v1.1 (api-spec §5); live view lands with Phase 3 sessions",
                 )
+            }
+        },
+        Some(Command::Vault { vault }) => match vault {
+            VaultCommand::Init => {
+                let db_path = nyx_cli::default_db_path();
+                let passphrase = vault_passphrase();
+                match nyx_cli::vault_init_cli(&db_path, &passphrase).await {
+                    Ok(()) => {
+                        println!("{}", serde_json::json!({ "vault": "initialised" }));
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx vault init failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                }
+            }
+            VaultCommand::Set {
+                alias,
+                key,
+                origins,
+                value_env,
+            } => {
+                let value = match &value_env {
+                    Some(var) => match std::env::var(var) {
+                        Ok(v) if !v.is_empty() => v,
+                        _ => {
+                            eprintln!("nyx vault set: env var {var} is unset or empty");
+                            std::process::exit(2);
+                        }
+                    },
+                    None => {
+                        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                            eprintln!(
+                                "nyx vault set: pass --value-env <VAR> for non-interactive use"
+                            );
+                            std::process::exit(2);
+                        }
+                        eprint!("Secret value: ");
+                        let _ = std::io::Write::flush(&mut std::io::stderr());
+                        let mut line = String::new();
+                        let _ = std::io::stdin().read_line(&mut line);
+                        eprintln!();
+                        line.trim_end_matches(['\r', '\n']).to_string()
+                    }
+                };
+                let db_path = nyx_cli::default_db_path();
+                let passphrase = vault_passphrase();
+                match nyx_cli::vault_set_cli(&db_path, &passphrase, &alias, &key, &value, &origins)
+                    .await
+                {
+                    Ok(describe) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &serde_json::to_value(&describe).unwrap_or_default()
+                            )
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx vault set failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                }
+            }
+            VaultCommand::List { json } => {
+                let db_path = nyx_cli::default_db_path();
+                match nyx_cli::vault_list_cli(&db_path).await {
+                    Ok(secrets) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "secrets": secrets,
+                                }))
+                                .unwrap_or_else(|_| "{}".into())
+                            );
+                        } else {
+                            for s in &secrets {
+                                println!(
+                                    "{}/{} origins={} fingerprint={}",
+                                    s.alias,
+                                    s.key_name,
+                                    s.origins.join(","),
+                                    s.fingerprint
+                                );
+                            }
+                            if secrets.is_empty() {
+                                println!("(no secrets)");
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx vault list failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                }
+            }
+            VaultCommand::Delete { alias, key } => {
+                let db_path = nyx_cli::default_db_path();
+                let passphrase = vault_passphrase();
+                match nyx_cli::vault_delete_cli(&db_path, &passphrase, &alias, &key).await {
+                    Ok(deleted) => {
+                        println!("{}", serde_json::json!({ "deleted": deleted }));
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx vault delete failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                }
+            }
+            VaultCommand::Rotate => {
+                let db_path = nyx_cli::default_db_path();
+                let passphrase = vault_passphrase();
+                let new_passphrase = vault_new_passphrase();
+                match nyx_cli::vault_rotate_cli(&db_path, &passphrase, &new_passphrase).await {
+                    Ok(()) => {
+                        println!("{}", serde_json::json!({ "rotated": true }));
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx vault rotate failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                }
+            }
+        },
+        Some(Command::Profile { profile }) => match profile {
+            ProfileCommand::Create {
+                name,
+                credentialed,
+                experimental_indexeddb,
+            } => {
+                let db_path = nyx_cli::default_db_path();
+                match nyx_cli::profile_create_cli(
+                    &db_path,
+                    &name,
+                    credentialed,
+                    experimental_indexeddb,
+                )
+                .await
+                {
+                    Ok(meta) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &serde_json::to_value(&meta).unwrap_or_default()
+                            )
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx profile create failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                }
+            }
+            ProfileCommand::Ls { json } => {
+                let db_path = nyx_cli::default_db_path();
+                match nyx_cli::profile_list_cli(&db_path).await {
+                    Ok(profiles) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "profiles": profiles,
+                                }))
+                                .unwrap_or_else(|_| "{}".into())
+                            );
+                        } else {
+                            for p in &profiles {
+                                println!(
+                                    "{} {} credentialed={} indexeddb_experimental={} snapshot_version={}",
+                                    p.id,
+                                    p.name,
+                                    p.credentialed,
+                                    p.experimental_indexeddb,
+                                    p.snapshot_version
+                                );
+                            }
+                            if profiles.is_empty() {
+                                println!("(no profiles)");
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx profile ls failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                }
+            }
+            ProfileCommand::Grant {
+                profile,
+                principal,
+            } => {
+                let db_path = nyx_cli::default_db_path();
+                match nyx_cli::profile_grant_cli(&db_path, &profile, &principal).await {
+                    Ok(meta) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({ "granted": true, "profile_id": meta.id })
+                        );
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx profile grant failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                }
             }
         },
         Some(Command::Doctor { json }) => match nyx_cli::doctor().await {

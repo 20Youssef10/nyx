@@ -3213,11 +3213,25 @@ impl BrowserRuntime for ChromiumCdpRuntime {
     ) -> impl std::future::Future<Output = Result<nyx_iface::StorageState, RenderError>> + Send
     {
         async move {
-            let page = self
-                .page
-                .as_ref()
-                .ok_or(RenderError::UnsupportedCapability("no page loaded"))?
-                .clone();
+            // Storage ops can precede the first navigation (profile
+            // import at mount): create the blank page lazily, exactly
+            // as `navigate` does.
+            let page = match self.page.clone() {
+                Some(p) => p,
+                None => {
+                    let browser = self
+                        .browser
+                        .as_ref()
+                        .ok_or(RenderError::UnsupportedCapability("no browser"))?
+                        .clone();
+                    let page = browser
+                        .new_page("about:blank")
+                        .await
+                        .map_err(|e| RenderError::NavigationFailed(format!("new page: {e}")))?;
+                    self.page = Some(page.clone());
+                    page
+                }
+            };
             // Cookies (all contexts domains, incl. HttpOnly) via the
             // CDP Storage domain below the trait.
             use chromiumoxide::cdp::browser_protocol::storage::GetCookiesParams;
@@ -3301,11 +3315,25 @@ impl BrowserRuntime for ChromiumCdpRuntime {
     ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
         let cookies = cookies.to_vec();
         async move {
-            let page = self
-                .page
-                .as_ref()
-                .ok_or(RenderError::UnsupportedCapability("no page loaded"))?
-                .clone();
+            // Storage ops can precede the first navigation (profile
+            // import at mount): create the blank page lazily, exactly
+            // as `navigate` does.
+            let page = match self.page.clone() {
+                Some(p) => p,
+                None => {
+                    let browser = self
+                        .browser
+                        .as_ref()
+                        .ok_or(RenderError::UnsupportedCapability("no browser"))?
+                        .clone();
+                    let page = browser
+                        .new_page("about:blank")
+                        .await
+                        .map_err(|e| RenderError::NavigationFailed(format!("new page: {e}")))?;
+                    self.page = Some(page.clone());
+                    page
+                }
+            };
             use chromiumoxide::cdp::browser_protocol::storage::SetCookiesParams;
             let params_json: Vec<serde_json::Value> = cookies
                 .iter()
@@ -3345,11 +3373,25 @@ impl BrowserRuntime for ChromiumCdpRuntime {
         let origin = origin.to_string();
         let entries = entries.to_vec();
         async move {
-            let page = self
-                .page
-                .as_ref()
-                .ok_or(RenderError::UnsupportedCapability("no page loaded"))?
-                .clone();
+            // Storage ops can precede the first navigation (profile
+            // import at mount): create the blank page lazily, exactly
+            // as `navigate` does.
+            let page = match self.page.clone() {
+                Some(p) => p,
+                None => {
+                    let browser = self
+                        .browser
+                        .as_ref()
+                        .ok_or(RenderError::UnsupportedCapability("no browser"))?
+                        .clone();
+                    let page = browser
+                        .new_page("about:blank")
+                        .await
+                        .map_err(|e| RenderError::NavigationFailed(format!("new page: {e}")))?;
+                    self.page = Some(page.clone());
+                    page
+                }
+            };
             let current = page.url().await.ok().flatten().unwrap_or_default();
             let current_origin = match url::Url::parse(&current) {
                 Ok(u) => match u.port() {

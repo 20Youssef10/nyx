@@ -13,6 +13,7 @@ name = "nyx"
 path = "src/main.rs"
 
 [dependencies]
+nyx-vault = { path = "../nyx-vault" }
 nyx-iface = { path = "../nyx-iface" }
 nyx-server = { path = "../nyx-server" }
 nyx-mcp = { path = "../nyx-mcp" }
