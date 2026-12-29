@@ -34,7 +34,13 @@ ALLOWED: dict[str, set[str]] = {
     # the Chromium adapter consumes the shared typed action/target/dump
     # schemas; no tokio/engine types enter nyx-iface (hygiene enforced).
     "nyx-render": {"nyx-fetch", "nyx-iface"},
-    "nyx-extract": {"nyx-plugin-api"},
+    # Batch 4: nyx-extract -> nyx-llm is the injected trait object
+    # only (architecture §5.1: the llm: rung depends on the trait,
+    # never on HTTP/config inside nyx-extract).
+    "nyx-extract": {"nyx-plugin-api", "nyx-llm"},
+    # Batch 4: provider abstraction only; HTTP (workspace reqwest,
+    # rustls) lives here, budgets/audit are composed by callers.
+    "nyx-llm": {"nyx-iface"},
     "nyx-plugin-api": {"nyx-iface"},
     "nyx-crawl": {"nyx-fetch", "nyx-render", "nyx-extract", "nyx-store"},
     # Batch 1: nyx-jobs is a platform service cooperating with nyx-auth
