@@ -1,0 +1,85 @@
+name: Golden Determinism (Batch 6)
+
+# Phase 3 Batch 6 golden determinism replay (docs/phase3/PHASE3.md
+# Batch 6 entry pre-registration, 29 Dec 2026). Dispatch-only: exact
+# Chrome-for-Testing builds are downloaded per run with sha256
+# asserted (no floating channels) and `--version` recorded. Pass =
+# every pre-registered page: snapshot DOM bytes sha256 equal across
+# versions AND downstream deterministic extraction artefacts
+# byte-equal given identical snapshot bytes. Screenshot hashes are
+# diagnostics only (font/antialiasing varies by build).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: golden-determinism-batch6
+  cancel-in-progress: false
+
+jobs:
+  replay:
+    name: golden replay (159.0.8154.59 + 159.0.8154.33)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CFT_PRIMARY_VERSION: "159.0.8154.59"
+      CFT_PRIMARY_SHA256: "90a50ae501264dcba9ebacf3986475a8ca4fc42c455d06e431da85bea4cca423"
+      CFT_SECONDARY_VERSION: "159.0.8154.33"
+      CFT_SECONDARY_SHA256: "892ea184f6738de789b1e3fc18f66ac8d7a1f55b473f688cb27fe0b1b55f409e"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build nyx-bench (release, locked)
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo build --release --locked -p nyx-bench
+          else
+            echo "::warning::Cargo.lock not committed yet - resolving fresh."
+            cargo build --release -p nyx-bench
+          fi
+
+      - name: Download exact Chrome-for-Testing builds (sha256 asserted)
+        shell: bash
+        run: |
+          fetch() {
+            version="$1"; sha="$2"; dir="$3"
+            url="https://storage.googleapis.com/chrome-for-testing-public/${version}/linux64/chrome-linux64.zip"
+            echo "Downloading $url"
+            curl -fsSL -o "chrome-${version}.zip" "$url"
+            echo "$sha  chrome-${version}.zip" | sha256sum -c -
+            unzip -q "chrome-${version}.zip" -d "$dir"
+            "$dir/chrome-linux64/chrome" --version | tee "${dir}-version.txt"
+          }
+          fetch "$CFT_PRIMARY_VERSION" "$CFT_PRIMARY_SHA256" "chrome-primary"
+          fetch "$CFT_SECONDARY_VERSION" "$CFT_SECONDARY_SHA256" "chrome-secondary"
+
+      - name: Golden replay (12 pages × 2 exact versions)
+        shell: bash
+        run: |
+          set +e
+          NYX_CHROMIUM_NO_SANDBOX=1 \
+            ./target/release/nyx-bench golden-replay \
+              --browser "${CFT_PRIMARY_VERSION}=$PWD/chrome-primary/chrome-linux64/chrome" \
+              --browser "${CFT_SECONDARY_VERSION}=$PWD/chrome-secondary/chrome-linux64/chrome" \
+              --suite-dir bench/corpora/f1-suite \
+              --fixture-site bench/corpora/fixture-site \
+              --out bench/results/golden-replay
+          rc=$?
+          set -e
+          echo "GOLDEN_REPLAY_EXIT=$rc" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f bench/results/golden-replay/methodology.md ]; then
+            cat bench/results/golden-replay/methodology.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit $rc
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: golden-replay-${{ github.run_id }}
+          path: bench/results/golden-replay/
+          retention-days: 90
+          if-no-files-found: warn
