@@ -291,12 +291,10 @@ impl LiveHarness {
     }
 }
 
-async fn connect_subprotocol(
-    url: &str,
-    ticket: &str,
-) -> impl SinkExt<WsMessage>
-       + StreamExt<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
-       + Unpin {
+type TestWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_subprotocol(url: &str, ticket: &str) -> TestWs {
     let mut req = url.into_client_request().unwrap();
     req.headers_mut().insert(
         HeaderName::from_static("sec-websocket-protocol"),
