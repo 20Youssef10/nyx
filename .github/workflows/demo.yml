@@ -1,0 +1,135 @@
+name: Demo (Batch 6, hermetic)
+
+# Phase 3 Batch 6 thirty-second demo, hermetic CI leg
+# (docs/phase3/PHASE3.md Batch 6 entry pre-registration, 29 Dec 2026;
+# reproduction steps in docs/phase3/demo/README.md).
+#
+# Timing: MCP launch -> answer result <= 30s (build/install excluded,
+# timed separately). The LLM endpoint is a labelled local STUB
+# (docs/phase3/demo/stub_llm.py) — this leg proves Nyx's real
+# scrape->answer->citation->llm_usage pipeline hermetically; it is
+# NOT a Claude Code run and NOT a real-model run.
+#
+# R11: the Python wheel is built locally from sdks/nyx-python
+# (distribution name `nyx-py`, import `nyx`) and installed from the
+# local wheel FILE into a fresh venv. Never `pip install nyx`.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demo-batch6
+  cancel-in-progress: false
+
+jobs:
+  demo:
+    name: hermetic demo (local wheel + stub LLM + stdio MCP)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build nyx binary (release, locked)
+        shell: bash
+        run: |
+          build_started=$(date +%s)
+          if [ -f Cargo.lock ]; then
+            cargo build --release --locked -p nyx-cli
+          else
+            echo "::warning::Cargo.lock not committed yet - resolving fresh."
+            cargo build --release -p nyx-cli
+          fi
+          echo "BUILD_NYX_SECS=$(( $(date +%s) - build_started ))" >> "$GITHUB_STEP_SUMMARY"
+          echo "NYX_BINARY=$PWD/target/release/nyx" >> "$GITHUB_ENV"
+
+      - name: Build + install LOCAL nyx-py wheel into a fresh venv
+        shell: bash
+        run: |
+          install_started=$(date +%s)
+          python3 --version | tee python-version.txt
+          python3 -m venv .venv
+          .venv/bin/python --version
+          .venv/bin/pip --version | tee pip-version.txt
+          .venv/bin/pip wheel ./sdks/nyx-python -w dist
+          ls -l dist/
+          .venv/bin/pip install dist/nyx_py-*.whl
+          .venv/bin/python -c "import nyx; print('nyx-py import ok')"
+          echo "WHEEL_INSTALL_SECS=$(( $(date +%s) - install_started ))" >> "$GITHUB_STEP_SUMMARY"
+          cat python-version.txt pip-version.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Start docs fixture + stub LLM (loopback only)
+        shell: bash
+        run: |
+          nohup python3 docs/phase3/demo/fixture_server.py > "$RUNNER_TEMP/demo-fixture.log" 2>&1 &
+          nohup python3 docs/phase3/demo/stub_llm.py > "$RUNNER_TEMP/demo-stub.log" 2>&1 &
+          wait_port() {
+            log="$1"; key="$2"; label="$3"
+            port=""
+            deadline=$((SECONDS + 30))
+            while [ -z "$port" ] && [ "$SECONDS" -lt "$deadline" ]; do
+              port=$(sed -n "s/.*${key}=\\([0-9]*\\).*/\\1/p" "$log" 2>/dev/null | head -n 1)
+              [ -z "$port" ] && sleep 0.5
+            done
+            if [ -z "$port" ]; then
+              echo "::error::$label did not publish $key within 30s"
+              cat "$log" || true
+              exit 1
+            fi
+            echo "$port"
+          }
+          FIXTURE_PORT=$(wait_port "$RUNNER_TEMP/demo-fixture.log" NYX_FIXTURE_PORT fixture)
+          STUB_PORT=$(wait_port "$RUNNER_TEMP/demo-stub.log" NYX_STUB_LLM_PORT stub)
+          echo "DEMO_FIXTURE_URL=http://127.0.0.1:$FIXTURE_PORT" >> "$GITHUB_ENV"
+          echo "DEMO_STUB_URL=http://127.0.0.1:$STUB_PORT" >> "$GITHUB_ENV"
+          # Health waits (fail fast, never hang the leg).
+          curl -fsS "http://127.0.0.1:$FIXTURE_PORT/__healthz" > /dev/null
+          curl -fsS "http://127.0.0.1:$STUB_PORT/healthz" > /dev/null
+          echo "fixture=$DEMO_FIXTURE_URL stub=$DEMO_STUB_URL" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run demo client (MCP launch -> answer <= 30s, asserted in-client)
+        shell: bash
+        run: |
+          set +e
+          NYX_DB="$RUNNER_TEMP/demo.db" \
+          NYX_LLM_PROVIDER=openai-compat \
+          NYX_LLM_BASE_URL="$DEMO_STUB_URL" \
+          NYX_LLM_MODEL=nyx-stub \
+          NYX_LLM_API_KEY=stub-key-not-a-secret \
+          NYX_BINARY="$NYX_BINARY" \
+            .venv/bin/python docs/phase3/demo/demo_client.py \
+              --fixture-base "$DEMO_FIXTURE_URL" \
+              --out demo-transcript.json
+          rc=$?
+          set -e
+          echo "DEMO_EXIT=$rc" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f demo-transcript.json ]; then
+            cat demo-transcript.json >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit $rc
+
+      - name: Dump server logs on failure
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## demo fixture log (tail)"
+            tail -50 "$RUNNER_TEMP/demo-fixture.log" || true
+            echo
+            echo "## stub llm log (tail)"
+            tail -50 "$RUNNER_TEMP/demo-stub.log" || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: demo-transcript-${{ github.run_id }}
+          path: demo-transcript.json
+          retention-days: 90
+          if-no-files-found: warn
