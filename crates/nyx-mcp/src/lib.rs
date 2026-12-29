@@ -448,6 +448,27 @@ fn ok_json<T: Serialize>(value: &T) -> CallToolResult {
 
 /// Map a session-service failure onto the shared §8 JobError model.
 fn session_err(op: &str, e: nyx_session::SessionError) -> CallToolResult {
+    // Batch 5: input-owner conflicts keep their typed `conflict`
+    // code (422) on this surface too, and ticket refusal stays
+    // generic — neither flattens into invalid_request.
+    if let nyx_session::SessionError::InputOwnerConflict(m)
+    | nyx_session::SessionError::InputNotOwner(m) = &e
+    {
+        let mut detail = ErrorDetail::new("conflict", m, 422);
+        detail.op = Some(op.to_string());
+        let text = serde_json::to_string(&ErrorBody::new(detail)).unwrap_or_else(|_| "{}".into());
+        return CallToolResult::error(vec![ContentBlock::text(text)]);
+    }
+    if matches!(e, nyx_session::SessionError::ViewTicketInvalid) {
+        let mut detail = ErrorDetail::new(
+            "view_ticket_invalid",
+            "view ticket invalid, expired or already used",
+            401,
+        );
+        detail.op = Some(op.to_string());
+        let text = serde_json::to_string(&ErrorBody::new(detail)).unwrap_or_else(|_| "{}".into());
+        return CallToolResult::error(vec![ContentBlock::text(text)]);
+    }
     let je = match &e {
         nyx_session::SessionError::ConfigurationRequired(m)
         | nyx_session::SessionError::NotYetAvailable(m) => {
@@ -481,6 +502,13 @@ fn session_err(op: &str, e: nyx_session::SessionError) -> CallToolResult {
         | nyx_session::SessionError::Closed
         | nyx_session::SessionError::Expired(_) => {
             JobError::InvalidRequest(e.detail().message.clone())
+        }
+        // Batch 5 variants are handled by the typed early returns
+        // above; these arms keep the match exhaustive.
+        nyx_session::SessionError::InputOwnerConflict(m)
+        | nyx_session::SessionError::InputNotOwner(m) => JobError::InvalidRequest(m.clone()),
+        nyx_session::SessionError::ViewTicketInvalid => {
+            JobError::Auth(AuthError::InvalidCredentials)
         }
         nyx_session::SessionError::Render(_) => JobError::Internal(e.detail().message.clone()),
         nyx_session::SessionError::Vault(v) => match v.code() {

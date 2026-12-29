@@ -1046,7 +1046,7 @@ pub trait ErasedSessionService: Send + Sync {
 
 impl<S> SessionService<S>
 where
-    S: SessionStore + nyx_store::AuthStore + nyx_store::StateStore + Send + Sync + 'static,
+    S: SessionStore + nyx_store::AuthStore + StateStore + Send + Sync + 'static,
 {
     /// Build over store + principal service + audit sink + factory.
     pub fn new(
@@ -4006,7 +4006,7 @@ where
 #[async_trait]
 impl<S> ErasedSessionService for SessionService<S>
 where
-    S: SessionStore + nyx_store::AuthStore + nyx_store::StateStore + Send + Sync + 'static,
+    S: SessionStore + nyx_store::AuthStore + StateStore + Send + Sync + 'static,
 {
     async fn create(
         &self,
