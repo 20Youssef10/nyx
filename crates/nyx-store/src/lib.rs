@@ -1296,7 +1296,17 @@ const SCHEMA_V9: [&str; 2] = [
 /// v10 (Phase 3 Batch 4): `llm_usage` ledger + LLM counters on
 /// `usage_daily`. The ALTERs run only inside the v10 migration
 /// branch, so they are not repeated on later inits.
-const SCHEMA_V10: [&str; 4] = [
+const SCHEMA_V10: [&str; 5] = [
+    // Guard for handmade/minimal pre-v4 fixtures that never
+    // created usage_daily (the v4→v5 upgrade test shape): the
+    // ALTERs below must have a table to alter.
+    "CREATE TABLE IF NOT EXISTS usage_daily (
+        principal_id TEXT NOT NULL,
+        day TEXT NOT NULL,
+        pages INTEGER NOT NULL DEFAULT 0,
+        requests INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (principal_id, day)
+    )",
     "CREATE TABLE IF NOT EXISTS llm_usage (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         principal_id TEXT NOT NULL,

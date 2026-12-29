@@ -443,7 +443,14 @@ const PG_SCHEMA_V9: [&str; 2] = [
 ];
 
 /// v10 (Phase 3 Batch 4): `llm_usage` ledger + LLM counters.
-const PG_SCHEMA_V10: [&str; 4] = [
+const PG_SCHEMA_V10: [&str; 5] = [
+    "CREATE TABLE IF NOT EXISTS usage_daily (
+        principal_id TEXT NOT NULL,
+        day TEXT NOT NULL,
+        pages BIGINT NOT NULL DEFAULT 0,
+        requests BIGINT NOT NULL DEFAULT 0,
+        PRIMARY KEY (principal_id, day)
+    )",
     "CREATE TABLE IF NOT EXISTS llm_usage (
         id BIGSERIAL PRIMARY KEY,
         principal_id TEXT NOT NULL,

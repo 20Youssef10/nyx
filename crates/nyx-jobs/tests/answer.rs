@@ -3,7 +3,7 @@
 //! endpoint; misbehaving variants (bogus citation, unreported
 //! usage, provider error) are first-class modes here.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -11,7 +11,7 @@ use nyx_auth::PrincipalService;
 use nyx_iface::{AnswerRequest, Budget, CreatePrincipalRequest, Principal, PrincipalKind};
 use nyx_jobs::{AnswerError, JobService, REFUSAL_TEXT};
 use nyx_llm::{Completion, CompletionRequest, LlmError, LlmProvider, Usage};
-use nyx_store::{AuthStore, StateStore, Store};
+use nyx_store::Store;
 
 const T0: i64 = 1_782_000_000;
 
@@ -93,7 +93,7 @@ fn temp_db(tag: &str) -> PathBuf {
     dir.join("test.db")
 }
 
-fn cleanup(db: &PathBuf) {
+fn cleanup(db: &Path) {
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
