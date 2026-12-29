@@ -28,7 +28,7 @@ pub mod export;
 pub mod llm_extract;
 pub use llm_extract::LlmExtractResult;
 pub mod recall;
-pub use answer::AnswerError;
+pub use answer::{AnswerError, REFUSAL_TEXT};
 pub mod reprocess;
 pub mod scrape;
 pub mod webhooks;
