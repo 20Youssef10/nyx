@@ -51,7 +51,7 @@ async fn v3_database_upgrades_preserving_rows() {
             .fetch_all(store.pool())
             .await
             .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
     let job = store
         .get_job("job-old")
@@ -315,7 +315,7 @@ async fn v4_database_upgrades_to_v5() {
             .fetch_all(store.pool())
             .await
             .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
     let mon = store.get_monitor("mon-v4").await.unwrap().expect("monitor");
     assert_eq!(mon.check_interval_secs, 3600);
@@ -375,5 +375,50 @@ async fn v4_database_upgrades_to_v5() {
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].delivered_at, Some(201));
     assert_eq!(store.delete_old_deliveries(1000).await.unwrap(), 1);
+    cleanup(&db);
+}
+
+/// v9 upgrade (Batch 3): a database at schema v8 (migration row 9
+/// absent, `recipe_versions` absent, a legacy v5 `recipes` row
+/// present) upgrades cleanly on re-init, preserving the legacy
+/// row; a second init is a no-op.
+#[tokio::test]
+async fn v8_database_upgrades_to_v9_recipes() {
+    let db = temp_db("v8up9");
+    {
+        let store = Store::connect(&db).await.unwrap();
+        store.init_schema().await.unwrap();
+        let pool = store.pool().clone();
+        sqlx::query("DELETE FROM schema_migrations WHERE version = 9")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE recipe_versions")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO recipes(id, name, schema_json, created_at) VALUES('rec-legacy', 'legacy', '{}', 100)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let store = Store::connect(&db).await.unwrap();
+    store.init_schema().await.unwrap();
+    store.init_schema().await.unwrap(); // idempotent
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let legacy = store
+        .get_recipe("rec-legacy")
+        .await
+        .unwrap()
+        .expect("legacy row");
+    assert_eq!(legacy.name, "legacy");
+    assert!(store.list_recipe_versions().await.unwrap().is_empty());
     cleanup(&db);
 }

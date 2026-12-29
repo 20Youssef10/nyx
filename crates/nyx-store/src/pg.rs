@@ -19,14 +19,15 @@ use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::Row;
 
 use crate::blob::{blob_relpath, AnyBlobStore, BlobStore};
+use crate::validate_recipe_artefact_json;
 use crate::{
     ActionLogRecord, AuditRecord, BudgetRecord, CompletePage, CompletePageResult,
     DatasetItemRecord, DatasetRecord, DatasetVersionRecord, DeliveryRecord, DiffRecord,
     FrontierClaim, FrontierCounts, FrontierOutcome, JobClaim, JobEventRecord, JobRecord,
     MonitorRecord, PageBaseline, PrincipalRecord, ProfileRecord, PurgeOutcome, RecipeRecord,
-    ScheduleRecord, SessionBudgetRecord, SessionGrantRecord, SessionRecord, SnapshotRecord,
-    StateStore, StoreError, StoreHealth, UsageRecord, VaultSecretRecord, WebhookRecord,
-    DEFAULT_MAX_RETRIES,
+    RecipeVersionRecord, ScheduleRecord, SessionBudgetRecord, SessionGrantRecord, SessionRecord,
+    SnapshotRecord, StateStore, StoreError, StoreHealth, UsageRecord, VaultSecretRecord,
+    WebhookRecord, DEFAULT_MAX_RETRIES,
 };
 
 /// Default Postgres pool size for `connect` (single-node server mode).
@@ -428,6 +429,19 @@ const PG_SCHEMA_V8: [&str; 6] = [
     "CREATE INDEX IF NOT EXISTS idx_profile_principals_principal ON profile_principals(principal_id)",
 ];
 
+const PG_SCHEMA_V9: [&str; 2] = [
+    "CREATE TABLE IF NOT EXISTS recipe_versions (
+        id TEXT NOT NULL,
+        version BIGINT NOT NULL,
+        recipe_hash TEXT NOT NULL,
+        artefact_json TEXT NOT NULL,
+        provenance_json TEXT NOT NULL DEFAULT '{}',
+        created_at BIGINT NOT NULL,
+        PRIMARY KEY (id, version)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_recipe_versions_id ON recipe_versions(id, version)",
+];
+
 const PG_V7_ALTERS: [&str; 2] = [
     "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS session_id TEXT",
     "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS principal_id TEXT",
@@ -724,6 +738,13 @@ impl PgStore {
                 sqlx::query(stmt).execute(pool).await?;
             }
             mark(8).await?;
+        }
+        if !applied.contains(&9) {
+            // v9 (Phase 3 Batch 3): versioned recipe artefacts.
+            for stmt in PG_SCHEMA_V9 {
+                sqlx::query(stmt).execute(pool).await?;
+            }
+            mark(9).await?;
         }
         Ok(())
     }
@@ -1683,6 +1704,62 @@ impl StateStore for PgStore {
         }))
     }
 
+    async fn create_recipe_version(&self, rec: &RecipeVersionRecord) -> Result<(), StoreError> {
+        validate_recipe_artefact_json(rec)?;
+        sqlx::query(
+            "INSERT INTO recipe_versions(id, version, recipe_hash, artefact_json, provenance_json, created_at) VALUES($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT(id, version) DO UPDATE SET recipe_hash = EXCLUDED.recipe_hash, \
+                 artefact_json = EXCLUDED.artefact_json, provenance_json = EXCLUDED.provenance_json, \
+                 created_at = EXCLUDED.created_at",
+        )
+        .bind(&rec.id)
+        .bind(rec.version)
+        .bind(&rec.recipe_hash)
+        .bind(&rec.artefact_json)
+        .bind(&rec.provenance_json)
+        .bind(rec.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_recipe_version(
+        &self,
+        id: &str,
+        version: i64,
+    ) -> Result<Option<RecipeVersionRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, version, recipe_hash, artefact_json, provenance_json, created_at FROM recipe_versions WHERE id = $1 AND version = $2",
+        )
+        .bind(id)
+        .bind(version)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| pg_recipe_version_row(&r)))
+    }
+
+    async fn latest_recipe_version(
+        &self,
+        id: &str,
+    ) -> Result<Option<RecipeVersionRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, version, recipe_hash, artefact_json, provenance_json, created_at FROM recipe_versions WHERE id = $1 ORDER BY version DESC LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| pg_recipe_version_row(&r)))
+    }
+
+    async fn list_recipe_versions(&self) -> Result<Vec<RecipeVersionRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, version, recipe_hash, artefact_json, provenance_json, created_at FROM recipe_versions ORDER BY id, version",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(pg_recipe_version_row).collect())
+    }
+
     async fn page_url_by_snapshot(&self, snapshot_id: &str) -> Result<Option<String>, StoreError> {
         let row = sqlx::query_scalar(
             "SELECT url FROM pages WHERE snapshot_id = $1 ORDER BY fetched_at DESC LIMIT 1",
@@ -2496,6 +2573,17 @@ fn pg_version_row(r: &PgRow) -> DatasetVersionRecord {
         pipeline_version: r.get("pipeline_version"),
         options_hash: r.get("options_hash"),
         coverage_json: r.get("coverage_json"),
+        created_at: r.get("created_at"),
+    }
+}
+
+fn pg_recipe_version_row(r: &PgRow) -> RecipeVersionRecord {
+    RecipeVersionRecord {
+        id: r.get("id"),
+        version: r.get("version"),
+        recipe_hash: r.get("recipe_hash"),
+        artefact_json: r.get("artefact_json"),
+        provenance_json: r.get("provenance_json"),
         created_at: r.get("created_at"),
     }
 }

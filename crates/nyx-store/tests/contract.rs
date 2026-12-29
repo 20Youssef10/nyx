@@ -21,7 +21,7 @@ use std::sync::Arc;
 use nyx_store::{
     AnyBlobStore, AnyStore, AuthStore, BlobStore, BudgetRecord, CompletePage, DiffRecord,
     FrontierOutcome, LocalBlobStore, MonitorRecord, PageSnapshot, PgStore, PrincipalRecord,
-    S3BlobStore, S3Config, ScheduleRecord, SqliteStore, StateStore,
+    RecipeVersionRecord, S3BlobStore, S3Config, ScheduleRecord, SqliteStore, StateStore,
 };
 
 const T0: i64 = 1_782_000_000;
@@ -698,14 +698,15 @@ async fn fresh_schema_version_is_current() {
                     .unwrap();
             assert_eq!(
                 versions,
-                vec![1, 2, 3, 4, 5, 6, 7, 8],
-                "fresh SQLite DB must apply v1..=v8 in order"
+                vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+                "fresh SQLite DB must apply v1..=v9 in order"
             );
             for table in [
                 "vault_meta",
                 "vault_secrets",
                 "profiles",
                 "profile_principals",
+                "recipe_versions",
             ] {
                 let name: Option<String> = sqlx::query_scalar(
                     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -724,16 +725,89 @@ async fn fresh_schema_version_is_current() {
                     .await
                     .unwrap();
             assert!(
-                versions.contains(&8),
-                "fresh Postgres DB must have applied v8: {versions:?}"
+                versions.contains(&9),
+                "fresh Postgres DB must have applied v9: {versions:?}"
             );
             assert_eq!(
                 versions.iter().max(),
-                Some(&8),
-                "v8 must be the current schema version: {versions:?}"
+                Some(&9),
+                "v9 must be the current schema version: {versions:?}"
             );
         }
     }
+}
+
+/// v9 (Batch 3): recipe artefact rows round-trip on both
+/// backends; off-allowlist artefacts (plugin strategy, script
+/// keys) are rejected at write and never land.
+#[tokio::test]
+async fn recipe_versions_roundtrip_and_allowlist() {
+    let h = harness("recipev9").await;
+    let id = uid("rec");
+    let hash = format!("sha256:{}", "a".repeat(64));
+    let artefact = |strategy: &str, extra: &str| -> String {
+        format!(
+            "{{\"recipe_id\":\"{id}\",\"recipe_hash\":\"{hash}\",\"version\":1,\"pipeline_version\":\"0.3.0\",\"schema_hash\":\"{hash}\",\"source_snapshots\":[],\"learner_version\":\"heuristic-learner-v1\",\"licence\":\"Apache-2.0\",\"fields\":{{\"price\":{{\"selector\":\".p\",\"strategy\":\"{strategy}\",\"confidence\":0.9,\"support\":\"1/1\"}}}}{extra}}}"
+        )
+    };
+    let rec = RecipeVersionRecord {
+        id: id.clone(),
+        version: 1,
+        recipe_hash: hash.clone(),
+        artefact_json: artefact("css", ""),
+        provenance_json: "{\"learner_version\":\"heuristic-learner-v1\"}".to_string(),
+        created_at: T0,
+    };
+    h.store.create_recipe_version(&rec).await.unwrap();
+    let got = h
+        .store
+        .get_recipe_version(&id, 1)
+        .await
+        .unwrap()
+        .expect("row");
+    assert_eq!(got, rec);
+    let latest = h
+        .store
+        .latest_recipe_version(&id)
+        .await
+        .unwrap()
+        .expect("latest");
+    assert_eq!(latest.version, 1);
+    assert_eq!(latest.recipe_hash, hash);
+    let listed: Vec<i64> = h
+        .store
+        .list_recipe_versions()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.id == id)
+        .map(|r| r.version)
+        .collect();
+    assert_eq!(listed, vec![1]);
+    // Plugin strategy: rejected at write, nothing lands.
+    let mut bad_plugin = RecipeVersionRecord {
+        artefact_json: artefact("plugin:evil", ""),
+        ..rec.clone()
+    };
+    bad_plugin.version = 2;
+    let err = h.store.create_recipe_version(&bad_plugin).await;
+    assert!(
+        matches!(err, Err(nyx_store::StoreError::InvalidRequest(_))),
+        "{err:?}"
+    );
+    assert!(h.store.get_recipe_version(&id, 2).await.unwrap().is_none());
+    // Script-bearing artefact: rejected at write.
+    let mut bad_script = RecipeVersionRecord {
+        artefact_json: artefact("css", ",\"script\":\"alert(1)\""),
+        ..rec.clone()
+    };
+    bad_script.version = 3;
+    let err = h.store.create_recipe_version(&bad_script).await;
+    assert!(
+        matches!(err, Err(nyx_store::StoreError::InvalidRequest(_))),
+        "{err:?}"
+    );
+    assert!(h.store.get_recipe_version(&id, 3).await.unwrap().is_none());
 }
 
 #[cfg(unix)]

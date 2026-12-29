@@ -89,6 +89,9 @@ pub enum StoreError {
     InvalidSnapshotId(String),
     /// Blob backend failure (S3/local io at the blob layer).
     Blob(String),
+    /// Caller-supplied data failed validation before any write
+    /// (e.g. a recipe artefact off the strategy allowlist).
+    InvalidRequest(String),
 }
 
 impl std::fmt::Display for StoreError {
@@ -102,6 +105,7 @@ impl std::fmt::Display for StoreError {
                 write!(f, "invalid snapshot id (want sha256:<64 hex>): {id}")
             }
             StoreError::Blob(m) => write!(f, "blob store error: {m}"),
+            StoreError::InvalidRequest(m) => write!(f, "invalid request: {m}"),
         }
     }
 }
@@ -525,6 +529,119 @@ pub struct RecipeRecord {
     pub schema_json: String,
     /// Creation time (unix seconds).
     pub created_at: i64,
+}
+
+/// One versioned recipe artefact row (schema v9, Phase 3 Batch 3):
+/// recipes are DATA (serialised selectors + provenance JSON) —
+/// there is no executable/script/plugin column by construction,
+/// and writes are validated against the deterministic strategy
+/// allowlist before any row lands (see
+/// `validate_recipe_artefact_json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipeVersionRecord {
+    /// Recipe identifier (matches the artefact's `recipe_id`).
+    pub id: String,
+    /// Artefact format/store version for this row.
+    pub version: i64,
+    /// `sha256:<hex>` pin (matches the artefact's `recipe_hash`).
+    pub recipe_hash: String,
+    /// Serialised recipe artefact (internal JSON format).
+    pub artefact_json: String,
+    /// Provenance JSON (source snapshot hashes, learner version;
+    /// also embedded in the artefact — kept denormalised for
+    /// list/show queries).
+    pub provenance_json: String,
+    /// Creation time (unix seconds; store bookkeeping only, never
+    /// part of the hashed artefact).
+    pub created_at: i64,
+}
+
+/// Defensive write-time validation for recipe-version rows
+/// (Batch 3, security §8 gates): the artefact must parse as JSON,
+/// carry no executable-shaped keys anywhere, declare only
+/// deterministic-allowlist strategies per field, and agree with
+/// the row's id/hash. This is the store-layer gate; the typed
+/// artefact validation (`nyx-extract::parse_recipe_json`,
+/// including the canonical hash pin) is enforced again on every
+/// read/apply by the service layer.
+pub(crate) fn validate_recipe_artefact_json(rec: &RecipeVersionRecord) -> Result<(), StoreError> {
+    fn reject(err: String) -> StoreError {
+        StoreError::InvalidRequest(err)
+    }
+    let value: serde_json::Value = serde_json::from_str(&rec.artefact_json)
+        .map_err(|e| reject(format!("recipe artefact is not valid JSON: {e}")))?;
+    fn walk(value: &serde_json::Value) -> Result<(), StoreError> {
+        const FORBIDDEN: [&str; 9] = [
+            "evaluate", "script", "code", "shell", "command", "exec", "wasm", "plugin", "plugins",
+        ];
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    if FORBIDDEN.contains(&key.to_lowercase().as_str()) {
+                        return Err(StoreError::InvalidRequest(format!(
+                            "recipe artefact carries a forbidden '{key}' entry (recipes are data, never code)"
+                        )));
+                    }
+                    walk(child)?;
+                }
+                Ok(())
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    walk(&value)?;
+    match value.get("recipe_id").and_then(|v| v.as_str()) {
+        Some(id) if id == rec.id => {}
+        _ => {
+            return Err(reject(
+                "recipe row id does not match artefact recipe_id".to_string(),
+            ))
+        }
+    }
+    match value.get("recipe_hash").and_then(|v| v.as_str()) {
+        Some(hash) if hash == rec.recipe_hash => {}
+        _ => {
+            return Err(reject(
+                "recipe row hash does not match artefact recipe_hash".to_string(),
+            ))
+        }
+    }
+    let fields = value
+        .get("fields")
+        .and_then(|f| f.as_object())
+        .ok_or_else(|| reject("recipe artefact has no fields object".to_string()))?;
+    if fields.is_empty() {
+        return Err(reject("recipe artefact carries no fields".to_string()));
+    }
+    for (name, spec) in fields {
+        let strategy = spec
+            .get("strategy")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| reject(format!("recipe field '{name}' has no strategy")))?;
+        if !matches!(strategy, "css" | "xpath" | "jsonld" | "semantic") {
+            return Err(reject(format!(
+                "recipe field '{name}' strategy '{strategy}' is not in the deterministic allowlist (css|xpath|jsonld|semantic)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn recipe_version_row(r: &sqlx::sqlite::SqliteRow) -> RecipeVersionRecord {
+    RecipeVersionRecord {
+        id: r.get("id"),
+        version: r.get("version"),
+        recipe_hash: r.get("recipe_hash"),
+        artefact_json: r.get("artefact_json"),
+        provenance_json: r.get("provenance_json"),
+        created_at: r.get("created_at"),
+    }
 }
 
 /// Latest page baseline for one URL (monitor comparisons).
@@ -1117,6 +1234,23 @@ const SCHEMA_V8: [&str; 6] = [
     "CREATE INDEX IF NOT EXISTS idx_profile_principals_principal ON profile_principals(principal_id)",
 ];
 
+/// v9 (Phase 3 Batch 3): versioned recipe artefacts. Data only —
+/// `artefact_json` carries selectors + provenance validated at
+/// write time against the deterministic strategy allowlist; there
+/// is deliberately no executable, script, or plugin column.
+const SCHEMA_V9: [&str; 2] = [
+    "CREATE TABLE IF NOT EXISTS recipe_versions (
+        id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        recipe_hash TEXT NOT NULL,
+        artefact_json TEXT NOT NULL,
+        provenance_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (id, version)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_recipe_versions_id ON recipe_versions(id, version)",
+];
+
 /// Snapshot-row parameters for [`Store::complete_page`]: the blob
 /// file must already exist (written by [`Store::put_blob`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1611,6 +1745,18 @@ impl SqliteStore {
                 }
                 sqlx::query(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(8, ?1)",
+                )
+                .bind(now_unix())
+                .execute(&pool)
+                .await?;
+            }
+            if !applied.contains(&9) {
+                // v9 (Phase 3 Batch 3): versioned recipe artefacts.
+                for stmt in SCHEMA_V9 {
+                    sqlx::query(stmt).execute(&pool).await?;
+                }
+                sqlx::query(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(9, ?1)",
                 )
                 .bind(now_unix())
                 .execute(&pool)
@@ -4121,6 +4267,77 @@ impl SqliteStore {
         Ok(affected)
     }
 
+    /// Insert (or replace) a versioned recipe artefact row (v9).
+    /// The artefact is validated (JSON shape, forbidden
+    /// executable keys, per-field strategy allowlist, id/hash
+    /// agreement with the row) BEFORE the write — an
+    /// off-allowlist artefact never lands in the store.
+    pub async fn create_recipe_version(&self, rec: &RecipeVersionRecord) -> Result<(), StoreError> {
+        validate_recipe_artefact_json(rec)?;
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let rec = rec.clone();
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let rec = rec.clone();
+            async move {
+                sqlx::query(
+                    "INSERT OR REPLACE INTO recipe_versions(id, version, recipe_hash, artefact_json, provenance_json, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .bind(&rec.id)
+                .bind(rec.version)
+                .bind(&rec.recipe_hash)
+                .bind(&rec.artefact_json)
+                .bind(&rec.provenance_json)
+                .bind(rec.created_at)
+                .execute(&pool)
+                .await?;
+                Ok::<(), sqlx::Error>(())
+            }
+        })
+        .await
+    }
+
+    /// Fetch one recipe artefact version by `(id, version)`.
+    pub async fn get_recipe_version(
+        &self,
+        id: &str,
+        version: i64,
+    ) -> Result<Option<RecipeVersionRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, version, recipe_hash, artefact_json, provenance_json, created_at FROM recipe_versions WHERE id = ?1 AND version = ?2",
+        )
+        .bind(id)
+        .bind(version)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| recipe_version_row(&r)))
+    }
+
+    /// Fetch the highest-version recipe artefact for `id`, if any.
+    pub async fn latest_recipe_version(
+        &self,
+        id: &str,
+    ) -> Result<Option<RecipeVersionRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, version, recipe_hash, artefact_json, provenance_json, created_at FROM recipe_versions WHERE id = ?1 ORDER BY version DESC LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| recipe_version_row(&r)))
+    }
+
+    /// List all recipe artefact versions, ordered `(id, version)`.
+    pub async fn list_recipe_versions(&self) -> Result<Vec<RecipeVersionRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, version, recipe_hash, artefact_json, provenance_json, created_at FROM recipe_versions ORDER BY id, version",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(recipe_version_row).collect())
+    }
+
     /// Insert (or replace) a recipe row.
     pub async fn create_recipe(&self, rec: &RecipeRecord) -> Result<(), StoreError> {
         let _guard = self.write_lock.lock().await;
@@ -5026,6 +5243,22 @@ pub trait StateStore: Send + Sync {
     async fn create_recipe(&self, rec: &RecipeRecord) -> Result<(), StoreError>;
     /// Fetch a recipe.
     async fn get_recipe(&self, id: &str) -> Result<Option<RecipeRecord>, StoreError>;
+    /// Insert (or replace) a versioned recipe artefact (v9;
+    /// allowlist-validated before the write).
+    async fn create_recipe_version(&self, rec: &RecipeVersionRecord) -> Result<(), StoreError>;
+    /// Fetch one recipe artefact version by `(id, version)`.
+    async fn get_recipe_version(
+        &self,
+        id: &str,
+        version: i64,
+    ) -> Result<Option<RecipeVersionRecord>, StoreError>;
+    /// Fetch the highest-version recipe artefact for `id`.
+    async fn latest_recipe_version(
+        &self,
+        id: &str,
+    ) -> Result<Option<RecipeVersionRecord>, StoreError>;
+    /// List all recipe artefact versions, ordered `(id, version)`.
+    async fn list_recipe_versions(&self) -> Result<Vec<RecipeVersionRecord>, StoreError>;
     /// Recent snapshots newest-first (MCP resources).
     /// Latest page URL for a snapshot.
     async fn page_url_by_snapshot(&self, snapshot_id: &str) -> Result<Option<String>, StoreError>;
@@ -5624,6 +5857,25 @@ impl StateStore for SqliteStore {
     }
     async fn get_recipe(&self, id: &str) -> Result<Option<RecipeRecord>, StoreError> {
         SqliteStore::get_recipe(self, id).await
+    }
+    async fn create_recipe_version(&self, rec: &RecipeVersionRecord) -> Result<(), StoreError> {
+        SqliteStore::create_recipe_version(self, rec).await
+    }
+    async fn get_recipe_version(
+        &self,
+        id: &str,
+        version: i64,
+    ) -> Result<Option<RecipeVersionRecord>, StoreError> {
+        SqliteStore::get_recipe_version(self, id, version).await
+    }
+    async fn latest_recipe_version(
+        &self,
+        id: &str,
+    ) -> Result<Option<RecipeVersionRecord>, StoreError> {
+        SqliteStore::latest_recipe_version(self, id).await
+    }
+    async fn list_recipe_versions(&self) -> Result<Vec<RecipeVersionRecord>, StoreError> {
+        SqliteStore::list_recipe_versions(self).await
     }
     async fn page_url_by_snapshot(&self, snapshot_id: &str) -> Result<Option<String>, StoreError> {
         SqliteStore::page_url_by_snapshot(self, snapshot_id).await
@@ -6815,6 +7067,37 @@ impl StateStore for AnyStore {
         match self {
             AnyStore::Sqlite(s) => StateStore::get_recipe(s, id).await,
             AnyStore::Postgres(p) => StateStore::get_recipe(p, id).await,
+        }
+    }
+    async fn create_recipe_version(&self, rec: &RecipeVersionRecord) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::create_recipe_version(s, rec).await,
+            AnyStore::Postgres(p) => StateStore::create_recipe_version(p, rec).await,
+        }
+    }
+    async fn get_recipe_version(
+        &self,
+        id: &str,
+        version: i64,
+    ) -> Result<Option<RecipeVersionRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::get_recipe_version(s, id, version).await,
+            AnyStore::Postgres(p) => StateStore::get_recipe_version(p, id, version).await,
+        }
+    }
+    async fn latest_recipe_version(
+        &self,
+        id: &str,
+    ) -> Result<Option<RecipeVersionRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::latest_recipe_version(s, id).await,
+            AnyStore::Postgres(p) => StateStore::latest_recipe_version(p, id).await,
+        }
+    }
+    async fn list_recipe_versions(&self) -> Result<Vec<RecipeVersionRecord>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::list_recipe_versions(s).await,
+            AnyStore::Postgres(p) => StateStore::list_recipe_versions(p).await,
         }
     }
     async fn page_url_by_snapshot(&self, snapshot_id: &str) -> Result<Option<String>, StoreError> {
