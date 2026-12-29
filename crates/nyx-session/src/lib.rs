@@ -906,6 +906,12 @@ pub struct SessionService<S: nyx_store::AuthStore + ?Sized> {
     /// memory only — never the DB or logs. Tickets are revoked on
     /// session close/expire/crash and purged when expired.
     view_tickets: Arc<tokio::sync::Mutex<HashMap<String, ViewTicketRecord>>>,
+    /// Per-session serialisation gates by session id (Batch 5),
+    /// mirrored from `LiveSession::gate` at insert: kept in their own
+    /// map so takeover/human-input can clone the gate (and then
+    /// try-lock-deny) without touching the live map — which an
+    /// in-flight agent batch legitimately holds across driver calls.
+    gates: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 /// Type-erased session service handle carried by surfaces (nyx-mcp /
@@ -1067,6 +1073,7 @@ where
             credential_provider: None,
             profile_provider: None,
             view_tickets: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            gates: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -1732,10 +1739,14 @@ where
                 return Err(e);
             }
         }
-        self.live.lock().await.insert(
-            session_id.clone(),
-            LiveSession::new(driver, principal.id.clone()),
-        );
+        {
+            let entry = LiveSession::new(driver, principal.id.clone());
+            self.gates
+                .lock()
+                .await
+                .insert(session_id.clone(), Arc::clone(&entry.gate));
+            self.live.lock().await.insert(session_id.clone(), entry);
+        }
 
         self.audit_row(
             &principal.id,
@@ -1959,6 +1970,7 @@ where
     async fn expire_session(&self, rec: &nyx_store::SessionRecord, basis: &str) {
         let now = now_unix();
         self.revoke_view_tickets(&rec.id).await;
+        self.forget_gate(&rec.id).await;
         let _ = self.store.set_session_state(&rec.id, "closed", now).await;
         let _ = self.store.revoke_session_grant(&rec.id, None, now).await;
         {
@@ -2013,6 +2025,7 @@ where
         }
         if !was_closed {
             self.revoke_view_tickets(session_id).await;
+            self.forget_gate(session_id).await;
             if let Some(mut live) = self.live.lock().await.remove(session_id) {
                 let _ = live.driver.close_driver().await;
             }
@@ -2083,6 +2096,7 @@ where
         }
         let now = now_unix();
         self.revoke_view_tickets(session_id).await;
+        self.forget_gate(session_id).await;
         if let Some(mut entry) = self.live.lock().await.remove(session_id) {
             let _ = entry.driver.close_driver().await;
         }
@@ -2198,10 +2212,14 @@ where
                 return Err(e);
             }
         }
-        self.live.lock().await.insert(
-            session_id.to_string(),
-            LiveSession::new(driver, rec.principal_id.clone()),
-        );
+        {
+            let entry = LiveSession::new(driver, rec.principal_id.clone());
+            self.gates
+                .lock()
+                .await
+                .insert(session_id.to_string(), Arc::clone(&entry.gate));
+            self.live.lock().await.insert(session_id.to_string(), entry);
+        }
         let _ = self
             .store
             .set_session_state(session_id, "active", now)
@@ -2705,15 +2723,24 @@ where
     }
 
     /// Clone a session's serialisation gate (NotFound when no live
-    /// driver exists in this process).
+    /// driver exists in this process). Reads the gates map, never the
+    /// live map (an agent batch may hold the live map across a driver
+    /// call; takeover/human input must still be able to try-lock-deny
+    /// deterministically instead of queueing behind the batch).
     async fn session_gate(
         &self,
         session_id: &str,
     ) -> Result<Arc<tokio::sync::Mutex<()>>, SessionError> {
-        let live = self.live.lock().await;
-        live.get(session_id)
-            .map(|e| Arc::clone(&e.gate))
+        let gates = self.gates.lock().await;
+        gates
+            .get(session_id)
+            .map(Arc::clone)
             .ok_or(SessionError::NotFound)
+    }
+
+    /// Forget a session's gate mirror (close/expire/crash paths).
+    async fn forget_gate(&self, session_id: &str) {
+        self.gates.lock().await.remove(session_id);
     }
 
     /// Acquire the HITL takeover lease (architecture §6.2): session

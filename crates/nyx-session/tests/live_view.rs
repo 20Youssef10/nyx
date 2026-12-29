@@ -21,7 +21,7 @@ use nyx_session::{
     AuditSink, PrincipalAuditSink, SessionConfig, SessionDriver, SessionDriverFactory,
     SessionError, SessionService,
 };
-use nyx_store::{AnyStore, AuthStore, SessionStore, SqliteStore, StateStore};
+use nyx_store::{AnyStore, AuthStore, SqliteStore, StateStore};
 use nyx_vault::{CredentialProvider, LeasedSecret, ProfileMeta, ProfileProvider, VaultError};
 
 const T0: i64 = 1_788_000_000;
@@ -674,6 +674,7 @@ async fn view_stream_ack_flow_control_and_holder_binding() {
 
 #[tokio::test]
 async fn takeover_blocks_agent_act_human_input_reaches_driver_with_actor_marking() {
+    let t0 = nyx_store::now_unix();
     let h = harness(true, false).await;
     let agent = make_agent(&h.auth, "hitholder", &["session"]).await;
     let info = h
@@ -684,7 +685,7 @@ async fn takeover_blocks_agent_act_human_input_reaches_driver_with_actor_marking
     // Human input without the lease refuses typed, driver untouched.
     let nolease = h
         .service
-        .human_action_at(&agent, &info.id, &click_coord(), T0)
+        .human_action_at(&agent, &info.id, &click_coord(), t0)
         .await
         .unwrap_err();
     assert!(
@@ -698,7 +699,7 @@ async fn takeover_blocks_agent_act_human_input_reaches_driver_with_actor_marking
 
     let lease = h
         .service
-        .takeover_acquire_at(&agent, &info.id, T0)
+        .takeover_acquire_at(&agent, &info.id, t0)
         .await
         .unwrap();
     assert_eq!(lease.owner, "human");
@@ -740,7 +741,7 @@ async fn takeover_blocks_agent_act_human_input_reaches_driver_with_actor_marking
     // Human click reaches the driver; ActionLog actor is human/<id>.
     let res = h
         .service
-        .human_action_at(&agent, &info.id, &click_coord(), T0 + 1)
+        .human_action_at(&agent, &info.id, &click_coord(), t0 + 1)
         .await
         .unwrap();
     assert_eq!(res.status, "ok");
@@ -758,7 +759,7 @@ async fn takeover_blocks_agent_act_human_input_reaches_driver_with_actor_marking
                 key: "x".to_string(),
                 modifiers: vec![],
             },
-            T0 + 2,
+            t0 + 2,
         )
         .await
         .unwrap();
@@ -785,7 +786,7 @@ async fn takeover_blocks_agent_act_human_input_reaches_driver_with_actor_marking
     // Explicit release restores agent act.
     let released = h
         .service
-        .takeover_release_at(&agent, &info.id, T0 + 3)
+        .takeover_release_at(&agent, &info.id, t0 + 3)
         .await
         .unwrap();
     assert_eq!(released.owner, "agent");
@@ -861,6 +862,7 @@ async fn takeover_foreign_principal_reads_not_found() {
 
 #[tokio::test]
 async fn lease_idle_expiry_releases_lazily() {
+    let t0 = nyx_store::now_unix();
     let h = harness(true, false).await;
     let agent = make_agent(&h.auth, "idleholder", &["session"]).await;
     let info = h
@@ -869,7 +871,7 @@ async fn lease_idle_expiry_releases_lazily() {
         .await
         .unwrap();
     h.service
-        .takeover_acquire_at(&agent, &info.id, T0)
+        .takeover_acquire_at(&agent, &info.id, t0)
         .await
         .unwrap();
     // 121 s later (> pinned 120 s idle timeout): the lease has
@@ -877,7 +879,7 @@ async fn lease_idle_expiry_releases_lazily() {
     // agent batch path is open again.
     let err = h
         .service
-        .human_action_at(&agent, &info.id, &click_coord(), T0 + 121)
+        .human_action_at(&agent, &info.id, &click_coord(), t0 + 121)
         .await
         .unwrap_err();
     assert!(matches!(err, SessionError::InputNotOwner(_)), "{err:?}");
