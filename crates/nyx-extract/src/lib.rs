@@ -1007,7 +1007,33 @@ fn node_path(node: NodeRef<Node>) -> String {
     format!("/{}", segments.join("/"))
 }
 
+/// Batch 4 entry condition B4-E1 (security Batch 3 delta §5):
+/// a password-typed control's `value` attribute must never be
+/// harvested into a record — by label, id/class hook, microdata,
+/// or any other value-reading path. `type=password` is excluded
+/// entirely, as are `autocomplete=current-password` /
+/// `new-password` signals (a credential field mislabelled by type
+/// is still a credential field).
+fn is_password_input(node: NodeRef<Node>, tag: &str) -> bool {
+    if tag != "input" {
+        return false;
+    }
+    let type_is_password = attr_of(node, "type")
+        .map(|v| v.trim().eq_ignore_ascii_case("password"))
+        .unwrap_or(false);
+    let autocomplete_is_password = attr_of(node, "autocomplete")
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v == "current-password" || v == "new-password"
+        })
+        .unwrap_or(false);
+    type_is_password || autocomplete_is_password
+}
+
 fn candidate_value_text(node: NodeRef<Node>, tag: &str) -> String {
+    if is_password_input(node, tag) {
+        return String::new();
+    }
     match tag {
         "time" => attr_of(node, "datetime")
             .filter(|v| !v.trim().is_empty())
@@ -3325,6 +3351,81 @@ mod tests {
             "{}",
             heuristic.validation
         );
+    }
+
+    /// B4-E1 (security Batch 3 delta §5): a labelled
+    /// password-typed input's value must never enter a record,
+    /// while an ordinary labelled input still harvests normally.
+    /// The `autocomplete=current-password` signal is excluded too.
+    #[test]
+    fn password_inputs_are_never_harvested_by_semantic_rung() {
+        let page = r#"<!DOCTYPE html><html><body><form>
+<label for="u">Username</label><input id="u" type="text" value="alice">
+<label for="p">Password</label><input id="p" type="password" value="hunter2">
+<label for="t">Token</label><input id="t" type="text" autocomplete="current-password" value="tok-secret">
+</form></body></html>"#;
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["username"],
+            "properties": {
+                "username": {"type": "string"},
+                "password": {"type": "string"},
+                "token": {"type": "string"}
+            }
+        });
+        let out = extract_record(page, None, &schema, "semantic");
+        assert_eq!(out.records.len(), 1, "validation: {}", out.validation);
+        let record = &out.records[0];
+        assert_eq!(record.data["username"], "alice");
+        assert!(
+            record.data.get("password").is_none(),
+            "password value must be absent, got: {}",
+            record.data
+        );
+        assert!(
+            record.data.get("token").is_none(),
+            "current-password autocomplete value must be absent, got: {}",
+            record.data
+        );
+        // Direct unit pin on the single value-harvesting helper.
+        let doc = Html::parse_document(page);
+        for el in doc.select(&Selector::parse("input").expect("selector")) {
+            let tag = tag_of(el).unwrap_or_default();
+            let text = candidate_value_text(el, &tag);
+            assert_ne!(text, "hunter2");
+            assert_ne!(text, "tok-secret");
+        }
+    }
+
+    /// B4-E2: until provider-reported token accounting lands
+    /// (Batch 4 Item 2), the synchronous ladder's `llm:` rung
+    /// stays honest `configuration_required` — pinned here so the
+    /// gate cannot silently open early.
+    #[test]
+    fn llm_rung_without_provider_is_configuration_required() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["title"],
+            "properties": {"title": {"type": "string"}}
+        });
+        for strategy in ["llm:openai-compat", "llm:ollama"] {
+            let out = extract_record(SEMANTIC_PAGE, None, &schema, strategy);
+            assert!(out.records.is_empty(), "{strategy}: {:?}", out.records);
+            assert!(
+                out.validation.contains("configuration_required"),
+                "{strategy}: {}",
+                out.validation
+            );
+        }
+        // `auto` never runs `llm:` implicitly either.
+        let auto = extract_record(SEMANTIC_PAGE, None, &schema, "auto");
+        for record in &auto.records {
+            assert!(
+                !record.provenance.strategy.starts_with("llm:"),
+                "auto must not attribute to llm:, got {}",
+                record.provenance.strategy
+            );
+        }
     }
 
     #[test]
