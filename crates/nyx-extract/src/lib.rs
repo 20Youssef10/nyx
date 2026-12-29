@@ -1958,7 +1958,11 @@ fn selector_candidates_for(node: NodeRef<Node>) -> Vec<String> {
     chain.reverse();
     let mut segments: Vec<String> = Vec::new();
     for n in &chain {
-        let seg_tag = tag_of(*n).unwrap_or_default();
+        // Skip non-element ancestors (the Document node): an empty
+        // segment would make the selector start with a combinator.
+        let Some(seg_tag) = tag_of(*n) else {
+            continue;
+        };
         match n.parent() {
             Some(parent) => {
                 let mut pos = 0usize;
