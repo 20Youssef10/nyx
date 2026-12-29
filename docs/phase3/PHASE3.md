@@ -1230,6 +1230,233 @@ API (CLI `recipe import`, REST `POST /v1/recipes/import`) is **not**
 built in this batch — the store-load path for internally produced
 artefacts is the boundary.
 
+
+**Step 0 (27 December 2026, `ae824b9`).** Both Batch 2 reviews
+committed; push-count correction appended (20 commits in
+`c1a3a8b..a70c3f6`; Items 3–5 ≈15 pushes — see the dated correction
+note in the Batch 2 run log). No history rewritten.
+
+**Entry conditions C1+C2 landed (`6c22093`; test fix `bda8df1`).**
+C1: `nyx-vault` validates header KDF parameters on every read —
+floors at the adopted Argon2id profile (m ≥ 65,536 KiB, t ≥ 3,
+p ≥ 2; below any dimension = downgrade reject typed
+`InvalidHeader`), ceilings m ≤ 1,048,576 KiB, t ≤ 16, p ≤ 8
+(above = DoS-shape reject before derivation), `algo` pinned to
+`argon2id`; `initialise`/`rotate_passphrase` refuse out-of-bounds
+parameters so a below-floor header cannot be written either.
+Test: `kdf_header_floors_reject_downgrade_inflation_and_unknown_algo`
+(below-floor m and t/p, inflated m, wrong algo all typed-reject;
+restored legitimate header opens; refused rotation leaves the
+header byte-identical; below-floor initialise writes nothing).
+C2: `verify_profile_restore` in `nyx-session` (live attenuated
+`profile:mount` session grant incl. profile constraint + live
+profile ACL re-read, denied fail-closed audited as
+`session.profile.mount`) is enforced *inside*
+`import_profile_into` before any sealed state loads, so both
+restore paths are covered; `recover_session` additionally
+re-reads the live principal first (revoked = audited
+`session.recover` deny before any driver launch) and re-verifies
+before launch. Test:
+`recovery_denied_when_profile_grant_revoked_during_downtime`
+(grant revoked while crashed → typed `ScopeMissing`, no recovery
+driver launched/imported, deny audit row with
+`restore_grant_missing_or_revoked`; positive control re-issue
+recovers and imports cookies+localStorage).
+
+**Item 1 — deterministic strategy ops (`c24458a`, fixes below).**
+New `semantic` rung in `nyx-extract`: a pure function
+(snapshot DOM, schema, pipeline version 0.3.0). Contract: field
+candidates from label/value structures (`dt/dd`, `th/td`,
+`label-for`, `strong`-label runs, leaf `Label: value`), schema.org
+signals (`itemprop` microdata incl. `articleSection`, `data-field`
+hooks; JSON-LD proper stays the preceding `jsonld` rung), id/class
+hook tokens, table-header mapping (first data row; all rows for
+array fields), h1 proximity for title-like fields, and typed
+patterns (currency, ISO date, `N / 5` rating) on short leaf text.
+Labels/fields compare under one pinned normalisation plus a
+versioned in-code synonym table — no learned weights, clocks, or
+RNG anywhere at runtime. Claims resolve in the total order
+(confidence desc, field asc, node path asc); confidence is the
+mean winning score; provenance `selector` is the winning node's
+path. Ladder precedence in `auto` (pinned): css → xpath → jsonld
+→ semantic → heuristic (pinned recipe only) → `llm:`/`plugin:`
+(never implicit). Determinism re-audit of the v0 rungs: schema
+fields processed in canonical sorted order, JSON-LD object
+traversal key-sorted, xpath dedupe order-preserving, missing
+required lists sorted. Provenance on every record carries
+strategy + selector + confidence, plus the additive `recipe_hash`
+(`nyx-iface::Provenance`, absent when no recipe applied); missing
+fields stay absent (never null-invented).
+
+**Item 2 — heuristic learning meta-op + recipe store.**
+`learn_recipe` (pure core, `c24458a`): frozen snapshot set sorted
+canonically by `(snapshot_id, bytes)`; per snapshot the semantic
+winning claim per field; a field is learned at ≥50% support;
+locator generalisation tries `#id`, `tag[data-*]`, `tag.class…`,
+then positional `:nth-of-type` path — first candidate reproducing
+the semantic value in every supporting snapshot at full
+confidence, else most-common candidate (ties lexicographic) at
+halved confidence. Artefact format v1 (`Recipe`):
+`{recipe_id, recipe_hash, version, pipeline_version,
+schema_hash, source_snapshots, learner_version, licence,
+fields{selector,strategy,confidence,support}}` — no timestamp in
+the hashed content, so identical frozen inputs yield a
+byte-identical artefact (proven by
+`learner_is_byte_deterministic_and_recipe_applies_to_held_out_page`:
+two learns byte-equal, hash-equal, held-out page extracts via the
+pinned recipe with `heuristic`+`recipe_hash` provenance, double
+application byte-identical). `recipe_hash` = SHA-256 over the
+canonical serialisation (keys sorted at every level) of all
+fields except `recipe_id`/`recipe_hash`. Runtime application is
+the pure `heuristic` rung parameterised by the pinned recipe.
+Store schema **v9** (`0783eca`, both backends): `recipe_versions
+(id, version, recipe_hash, artefact_json, provenance_json,
+created_at)`; fresh asserts extended to `[1..=9]` (SQLite exact,
+Postgres current-max) plus SQLite v8→v9 upgrade/row-preservation
+test (`v8_database_upgrades_to_v9_recipes`) and the PG fresh leg
+in store-contract (below). ALLOWLIST on write and read: store
+write validation (JSON shape, forbidden executable keys,
+per-field strategy ∈ {css,xpath,jsonld,semantic}, id/hash
+agreement) plus typed `parse_recipe_json` on every read/apply
+(`deny_unknown_fields`, forbidden-key sweep, selector sanity,
+hash pin). Rejection matrix tests: script-bearing, plugin
+strategy, unknown strategy, tampered hash, malformed JSON
+(`nyx-extract` unit/integration + store contract
+`recipe_versions_roundtrip_and_allowlist`). File export/import
+roundtrip is proven for the *internal* format (export → parse →
+equal artefact); **no public import API ships** (F-1 above).
+
+**Item 3 — frozen 60-target suite + F1 (`11834fb` freeze,
+`c53d77a` harness).** Freeze commit `11834fb` (manifest
+`bench/corpora/f1-suite/targets.json`, `suite_id
+nyxbench-f1-suite-v1`, sha256 per page) landed **before** the
+harness commit and before any scoring run (first scored runs are
+the Rust test job and bench-exit dispatch at `c53d77a`).
+Composition: 5 classes × 12 targets — product-detail, article,
+listing-table (target = first data row; decoy second rows
+planted), docs-like, event-detail — each with 4 template variants
+exercising dl/labels, JSON-LD, microdata/class hooks, and table
+mappings; adversarial extras (warranty/tags/filed-under labels,
+decoy rows, one missing-availability product) carry no gold
+counterpart. Gold was authored by hand from page content (values
+fixed as source data in `generate_suite.py`, never read from
+extractor output). Leakage rules: the 15-page training set
+(3/class, `training/`) is disjoint by id and path from the 60
+targets and the harness *enforces* disjointness and manifest
+sha256s before scoring; suite pages never enter the learner.
+**F1 definition frozen (`f1-definition-v1`, declared in the
+manifest):** per target a field is TP iff present in gold and
+produced with exactly equal post-coercion value; headline
+precision/recall/F1 are **micro over fields** across all 60
+targets (per-class figures micro within class; macro F1 is a
+secondary diagnostic only); FP = produced non-TP (wrong value or
+invented); **invented** = produced keys with no gold counterpart,
+counted separately and gated at zero; threshold F1 ≥ 0.95;
+produced records come from `auto` with the per-class learned
+recipe pinned; the harness double-runs the suite and requires
+identical outputs and recipe-hash set. First frozen score
+(bench-exit run 52518944832 @`c53d77a`, artefact
+`nyxbench-f1-suite-52518944832`, scores.json verbatim):
+
+| Scope | TP | FP | FN | Precision | Recall | F1 |
+|---|---|---|---|---|---|---|
+| **micro (headline)** | 245 | 0 | 0 | 1.0 | 1.0 | **1.0** |
+| product-detail | 53 | 0 | 0 | 1.0 | 1.0 | 1.0 |
+| article | 48 | 0 | 0 | 1.0 | 1.0 | 1.0 |
+| listing-table | 48 | 0 | 0 | 1.0 | 1.0 | 1.0 |
+| docs-like | 48 | 0 | 0 | 1.0 | 1.0 | 1.0 |
+| event-detail | 48 | 0 | 0 | 1.0 | 1.0 | 1.0 |
+
+Macro F1 1.0; invented fields **0**; determinism **true**; learned
+recipe hashes (5, one per class) in the artefact. Honest bound:
+these are hand-authored fixture pages with explicit
+labels/microdata/JSON-LD — the score evidences criterion 1 *on
+the frozen suite as defined*; whether it discharges roadmap
+criterion 1 is for chief arbitration at Batch 6 (no exit language
+here). The same assertion runs in the normal Rust test job
+(`frozen_suite_scores_above_threshold_with_zero_invented`), so
+regressions fail CI on the frozen definition.
+
+**Item 4 — plugin slot (`c24458a`).** `nyx-plugin-api`:
+`StrategySlot: Send+Sync` plus a `StrategySlotRegistry`
+(BTreeMap; register/get/ids). No WASM, no loading: an
+unregistered `plugin:<id>` yields empty records with
+`failed: configuration_required: plugin strategy … is not
+registered on this host` (advertised, honest, `llm:` likewise
+until Batch 4); a registered in-tree strategy runs as an ordinary
+deterministic rung (`plugin_slot_registered_runs_unregistered_is_configuration_required`
+projects only schema fields — slot extras are not invented into
+records). The learner only ever emits `css` locators and the
+allowlist rejects `plugin:` in recipes (tests above).
+
+**Item 5 — surfaces (`3f20e87`, `454fec1`, harvest `6b73016`).**
+CLI: `nyx recipe learn --schema <file> <files…>`, `recipe ls`,
+`recipe show <id>` (store-load with full re-validation),
+`recipe export <id> --out <file>` — export only, no `import`
+command (F-1). REST (architecture §4 read side): `GET /v1/recipes`
+(describe-only list) and `GET /v1/recipes/{id}` (latest artefact,
+re-validated on read; tampered rows are typed rejections), both
+scope `extract`; **no** recipe learn/import REST routes and **no**
+new MCP tools (extraction stays data-in/record-out; MCP recipes
+would be new power needing Gate-B-style review). Gen diffs
+reviewed in-commit: `recipe_hash` on `Provenance`
+(`7e38450`: lock edges + OpenAPI/SDK additive field) and the two
+recipe GET routes (`6b73016`: openapi.json + TS schema only;
+mcp-tools.json and Python models unchanged).
+
+**Run log (append-only; real IDs).** Step 0 + C1/C2 push →
+Rust 52075753766 **failure** (E0716 temporary in the C1 test;
+lint/test/MSRV cascade, gen success) → `bda8df1` → Rust
+52106130806 **success** (all jobs). Item 1/2-core/4 push
+`c24458a` → 52106997286 failure (compile: lifetimes, ident
+expression, `nyx_iface` scope) → `053e918` → 52312273379 failure
+(unused `mut`, `cells_of` lifetime) → `68e187c` → 52510519052
+failure (clippy too-many-arguments) → `c46fd74` → 52511246151
+failure (tests serialising non-`Serialize` `Record`; stale
+`Cargo.lock`) → `3f92dab` + harvest `7e38450` → 52512582532
+failure (lint/gen green; one test: rating `"4.5 / 5"` spaced
+slash) → `ef6b480` → 52513505103 failure (lint/gen green; learned
+positional selectors carried a leading empty segment from the
+Document node) → `b1ca9ed` → Rust 52516864679 **success**.
+Group A (pre-freeze alias `a230273`, store v9 `0783eca`, freeze
+`11834fb`, harness `c53d77a`) one push → Rust 52518022339
+**success**; bench-exit F1 dispatch 52518944832 **success**
+(artefact above). Item 5 `3f20e87` → Rust 52519016051 failure
+(`authorize` `?` conversion in recipe handlers) → `454fec1` →
+Rust 52520190673 lint/test/MSRV **success**, gen failure
+(clean-tree only: new routes) → harvest `6b73016` → Rust
+52521251412 **success** (all jobs). Store-contract dispatch
+52520212941 @`454fec1` **success** (Postgres v9 fresh + contract
+incl. recipe roundtrip/allowlist). Nightly NyxBench runs during
+the Item 1 iteration failed on the same compile roots and are
+superseded by the green runs above.
+
+**Push counts (reported per discipline).** Batch 3 pushes:
+1 Step 0+C1/C2; 2 C1 test fix; 3 Item 1/2-core/4; 4–9 Item 1 CI
+roots (each push's root cause named in the run log above — the
+>4-push guideline was exceeded for that group with a converging
+compile→clippy→test frontier, no oscillation); 10 group A
+(alias+store+freeze+harness); 11 Item 5; 12 Item 5 fix; 13 gen
+harvest; 14 this docs entry. 14 pushes total.
+
+**Residuals carried.** (a) Recipe *application* on the REST/MCP
+extract surfaces is not yet wired: `strategy:"heuristic"` there
+honestly returns `configuration_required` (no recipe parameter
+exists on `ExtractSpec`); pinned-recipe application works via
+`extract_record_with_recipe` (harness, CLI-learned store rows)
+with `recipe_hash` in determinism inputs — wiring
+recipe_id/hash resolution into the jobs/MCP/server extract paths
+is follow-up work needing its own additive surface change.
+(b) Mixed-template training sets fall back to most-common
+selectors at halved confidence (observed in suite training);
+single-template clusters validate at full confidence (unit
+tests). (c) The F1 suite is hand-authored labelled fixtures, not
+wild-web pages (bound stated above). (d) Batch 2 residuals
+(a)–(g) carry unchanged except C1/C2 above; R1/R5/R7/R9/R10/R11
+unchanged. Security/QA delta reviews for Batch 3 are briefed by
+the chief separately (record slots under `docs/phase3/reviews/`);
+this batch pre-writes no verdict and no exit language.
+
 ### Batch 4 status
 
 _Not started._
