@@ -1117,7 +1117,7 @@ fn match_rating_text(text: &str) -> Option<String> {
     }
     let rest = &trimmed[token.len()..];
     let lower = rest.to_lowercase();
-    if rest.contains("/5")
+    if rest.contains('/')
         || lower.contains("star")
         || lower.contains("out of 5")
         || rest.contains('★')
