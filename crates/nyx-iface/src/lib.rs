@@ -209,6 +209,11 @@ pub struct Provenance {
     /// (same snapshot + options incl. `recipe_hash` ⇒ same bytes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe_hash: Option<String>,
+    /// LLM model that produced the record (Batch 4 `llm:` rung;
+    /// absent for deterministic strategies). Such records are
+    /// excluded from determinism claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// One extracted record plus its provenance.

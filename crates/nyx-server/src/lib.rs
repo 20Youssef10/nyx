@@ -81,6 +81,7 @@ const STUB_TIMESTAMP: &str = "2026-12-13T00:00:00Z";
         principals_create,
         principals_revoke,
         recall_handler,
+        answer_handler,
         screenshot,
         sessions_create,
         sessions_act,
@@ -137,6 +138,10 @@ const STUB_TIMESTAMP: &str = "2026-12-13T00:00:00Z";
         nyx_iface::CreatedPrincipal,
         nyx_iface::Budget,
         nyx_iface::RecallHit,
+        nyx_iface::AnswerRequest,
+        nyx_iface::AnswerResult,
+        nyx_iface::Citation,
+        nyx_iface::LlmUsageSummary,
         VaultSecretSetRequest,
         VaultRotateRequest,
         ProfileCreateRequest,
@@ -368,9 +373,10 @@ use axum::response::IntoResponse as _;
 use nyx_auth::{require_scope, scopes, AuthError, PrincipalService};
 use nyx_fetch::{FetchOptions, PrivateHostGrant, RobotsOverride};
 use nyx_iface::{
-    ExtractRequest, ExtractResult, MapRequest, Principal, Provenance as IfaceProvenance,
+    AnswerRequest, AnswerResult, ExtractRequest, ExtractResult, MapRequest, Principal,
+    Provenance as IfaceProvenance,
 };
-use nyx_jobs::{host_of_url, JobError, JobService, WorkerConfig};
+use nyx_jobs::{host_of_url, AnswerError as JobsAnswerError, JobError, JobService, WorkerConfig};
 use nyx_store::{
     now_unix, AnyStore, BackendConfig, JobRecord, SqliteStore, StateStore, StoreError,
 };
@@ -465,12 +471,15 @@ pub struct AppState {
 pub enum StateError {
     /// Store open/init failure.
     Store(StoreError),
+    /// Operator LLM configuration invalid at startup (Batch 4).
+    Config(String),
 }
 
 impl std::fmt::Display for StateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StateError::Store(e) => write!(f, "{e}"),
+            StateError::Config(m) => write!(f, "configuration: {m}"),
         }
     }
 }
@@ -521,7 +530,11 @@ async fn build_state(
 ) -> Result<AppState, StateError> {
     store.init_schema().await?;
     let auth = Arc::new(PrincipalService::new(Arc::clone(&store)));
-    let jobs = Arc::new(JobService::new(Arc::clone(&store), Arc::clone(&auth)));
+    let mut jobs_svc = JobService::new(Arc::clone(&store), Arc::clone(&auth));
+    jobs_svc
+        .configure_llm_from_operator_config()
+        .map_err(|e| StateError::Config(e.to_string()))?;
+    let jobs = Arc::new(jobs_svc);
     let monitors = Arc::new(nyx_monitors::MonitorService::new(Arc::clone(&store)));
     Ok(AppState {
         store,
@@ -1668,7 +1681,38 @@ async fn extract_sync(
             JobError::InvalidRequest("extract requires either url or html".into()),
         ));
     };
-    let outcome = nyx_extract::extract_record(&html, Some(&final_url), &req.schema, &req.strategy);
+    // `llm:` rung (Batch 4): opt-in per request, gated + billed
+    // in the jobs service; deterministic strategies stay sync.
+    let outcome = if req.strategy.starts_with("llm:") {
+        match state
+            .jobs
+            .extract_record_llm(&principal, &html, &req.schema, now_unix())
+            .await
+        {
+            Ok(done) => done.outcome,
+            Err(e) => {
+                return Err(match e {
+                    JobsAnswerError::NotFound(message) => ApiErrorResponse(Box::new((
+                        StatusCode::NOT_FOUND,
+                        Json(nyx_iface::ErrorBody {
+                            error: nyx_iface::ErrorDetail {
+                                code: "not_found".to_string(),
+                                message,
+                                hint: None,
+                                op: Some("extract".to_string()),
+                                request_id: None,
+                                retryable: false,
+                                status: 404,
+                            },
+                        }),
+                    ))),
+                    other => err("extract", other.to_job_error()),
+                })
+            }
+        }
+    } else {
+        nyx_extract::extract_record(&html, Some(&final_url), &req.schema, &req.strategy)
+    };
     let records = outcome
         .records
         .into_iter()
@@ -1679,6 +1723,7 @@ async fn extract_sync(
                 selector: rec.provenance.selector,
                 confidence: rec.provenance.confidence,
                 recipe_hash: rec.provenance.recipe_hash,
+                model: rec.provenance.model,
             },
             validation: rec.validation,
         })
@@ -3229,6 +3274,56 @@ async fn recall_handler(
     })))
 }
 
+/// `POST /v1/answer` (scope `llm:egress`, FR-19 Batch 4): cited
+/// answer over the caller's own snapshots. The jobs service
+/// re-gates `llm:egress` fail-closed with audit before any
+/// network call; foreign snapshot refs are 404 not-found.
+#[utoipa::path(
+    post,
+    path = "/v1/answer",
+    request_body = AnswerRequest,
+    responses(
+        (status = 200, description = "Cited answer (or refusal data result)", body = AnswerResult),
+        (status = 401, description = "Error", body = ErrorBody),
+        (status = 403, description = "Error", body = ErrorBody),
+        (status = 404, description = "Error", body = ErrorBody),
+        (status = 429, description = "Error", body = ErrorBody),
+        (status = 503, description = "Error", body = ErrorBody)
+    )
+)]
+async fn answer_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AnswerRequest>,
+) -> ApiResult<Json<AnswerResult>> {
+    let principal = authorize(&state, &headers, scopes::LLM_EGRESS)
+        .await
+        .map_err(|e| err("answer", e))?;
+    let result = state
+        .jobs
+        .answer(&principal, &req, now_unix())
+        .await
+        .map_err(|e| match e {
+            JobsAnswerError::NotFound(message) => ApiErrorResponse(Box::new((
+                StatusCode::NOT_FOUND,
+                Json(nyx_iface::ErrorBody {
+                    error: nyx_iface::ErrorDetail {
+                        code: "not_found".to_string(),
+                        message,
+                        hint: None,
+                        op: Some("answer".to_string()),
+                        request_id: None,
+                        retryable: false,
+                        status: 404,
+                    },
+                }),
+            ))),
+            other => err("answer", other.to_job_error()),
+        })?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(result))
+}
+
 /// Peer-address half of the implicit-owner gate (F2-01): in
 /// implicit-owner mode, a headerless request to a non-public route
 /// whose connection peer is not loopback is refused before any
@@ -3354,6 +3449,7 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/v1/principals", post(principals_create))
         .route("/v1/principals/{id}", delete(principals_revoke))
         .route("/v1/recall", get(recall_handler))
+        .route("/v1/answer", post(answer_handler))
         .route("/v1/sessions", post(sessions_create))
         .route("/v1/sessions/{id}/actions", post(sessions_act))
         .route("/v1/sessions/{id}/close", post(sessions_close))

@@ -140,7 +140,7 @@ fn split_block(block: Block, max_tokens: u64, out: &mut Vec<TextChunk>) {
         // whitespace (hard char cut only when one word overflows).
         let mut end = usize::min(chars.len(), i + max_chars);
         if end < chars.len() {
-            if let Some(pos) = chars[i..end].iter().rposition(char::is_whitespace) {
+            if let Some(pos) = chars[i..end].iter().rposition(|c| c.is_whitespace()) {
                 if pos > 0 {
                     end = i + pos;
                 }

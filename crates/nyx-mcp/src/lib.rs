@@ -95,6 +95,8 @@ pub enum McpServiceError {
     Store(nyx_store::StoreError),
     /// Request-state codec setup failure.
     Codec(String),
+    /// Operator LLM configuration invalid at startup (Batch 4).
+    Config(String),
 }
 
 impl std::fmt::Display for McpServiceError {
@@ -102,6 +104,7 @@ impl std::fmt::Display for McpServiceError {
         match self {
             McpServiceError::Store(e) => write!(f, "{e}"),
             McpServiceError::Codec(m) => write!(f, "request-state codec: {m}"),
+            McpServiceError::Config(m) => write!(f, "configuration: {m}"),
         }
     }
 }
@@ -148,7 +151,11 @@ impl McpServices {
         let store = Arc::new(store_any);
         store.init_schema().await?;
         let auth = Arc::new(PrincipalService::new(Arc::clone(&store)));
-        let jobs = Arc::new(JobService::new(Arc::clone(&store), Arc::clone(&auth)));
+        let mut jobs_svc = JobService::new(Arc::clone(&store), Arc::clone(&auth));
+        jobs_svc
+            .configure_llm_from_operator_config()
+            .map_err(|e| McpServiceError::Config(e.to_string()))?;
+        let jobs = Arc::new(jobs_svc);
         let monitors = Arc::new(MonitorService::new(Arc::clone(&store)));
         let codec = Arc::new(
             RequestStateCodec::try_new(random_bytes(32))
@@ -393,14 +400,24 @@ pub struct PrincipalRevokeParams {
     pub id: String,
 }
 
-/// `answer` parameters (Phase 3 implementation; always advertised).
+/// `answer` parameters (Batch 4: real service; always advertised).
+/// `deny_unknown_fields` is load-bearing — there is no key,
+/// provider, or model field: LLM configuration comes only from
+/// operator config, never from MCP parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AnswerParams {
     /// Question to answer from the page(s).
     pub question: String,
-    /// Optional source URL.
+    /// Snapshot ids in the caller's own corpus.
+    #[serde(default)]
+    pub snapshot_ids: Vec<String>,
+    /// Optional single source URL (resolved in caller's corpus).
     #[serde(default)]
     pub url: Option<String>,
+    /// Optional dataset whose items supply the snapshots.
+    #[serde(default)]
+    pub dataset: Option<String>,
 }
 
 /// `session_close` parameters (session id travels in the body on MCP).
@@ -1580,8 +1597,22 @@ impl NyxMcp {
                 JobError::InvalidRequest("extract requires either url or html".into()),
             ));
         };
-        let outcome =
-            nyx_extract::extract_record(&html, Some(&final_url), &req.schema, &req.strategy);
+        // `llm:` rung (Batch 4): opt-in per request, billed and
+        // gated (`llm:egress`) in the jobs service; deterministic
+        // strategies stay on the pure sync ladder.
+        let outcome = if req.strategy.starts_with("llm:") {
+            match self
+                .services
+                .jobs
+                .extract_record_llm(&principal, &html, &req.schema, now_unix())
+                .await
+            {
+                Ok(done) => done.outcome,
+                Err(e) => return Ok(err_result("extract", e.to_job_error())),
+            }
+        } else {
+            nyx_extract::extract_record(&html, Some(&final_url), &req.schema, &req.strategy)
+        };
         let records: Vec<nyx_iface::ExtractResultData> = outcome
             .records
             .into_iter()
@@ -1592,6 +1623,7 @@ impl NyxMcp {
                     selector: rec.provenance.selector,
                     confidence: rec.provenance.confidence,
                     recipe_hash: rec.provenance.recipe_hash,
+                    model: rec.provenance.model,
                 },
                 validation: rec.validation,
             })
@@ -2424,29 +2456,38 @@ impl NyxMcp {
         }
     }
 
-    /// `answer` — Phase 3 LLM op (advertised, configuration_required).
+    /// `answer` — Batch 4 cited answer over the caller's own
+    /// snapshots (real service; `configuration_required` until an
+    /// operator LLM provider is configured). The `llm:egress`
+    /// gate + fail-closed audit live in the jobs service, before
+    /// any network call.
     #[tool(
-        description = "Answer a question over a page with citations (Phase 3 LLM; advertised, returns configuration_required until configured)."
+        description = "Answer a question over your own snapshots with citations (BYO LLM endpoint; configuration_required until configured)."
     )]
     pub async fn answer(
         &self,
         ctx: RequestContext<RoleServer>,
-        Parameters(_req): Parameters<AnswerParams>,
+        Parameters(req): Parameters<AnswerParams>,
     ) -> Result<CallToolResult, McpError> {
         let principal = match self.principal_from_ctx(&ctx) {
             Ok(p) => p,
             Err(e) => return Ok(err_result("answer", e)),
         };
-        if let Err(e) = require(&principal, scopes::LLM_EGRESS) {
-            return Ok(err_result("answer", e));
+        let request = nyx_iface::AnswerRequest {
+            question: req.question,
+            snapshot_ids: req.snapshot_ids,
+            url: req.url,
+            dataset: req.dataset,
+        };
+        match self
+            .services
+            .jobs
+            .answer(&principal, &request, now_unix())
+            .await
+        {
+            Ok(result) => Ok(ok_json(&result)),
+            Err(e) => Ok(err_result("answer", e.to_job_error())),
         }
-        Ok(err_result(
-            "answer",
-            JobError::ConfigurationRequired(
-                "answer needs a configured LLM provider (Phase 3); set llm.provider in nyx.toml"
-                    .into(),
-            ),
-        ))
     }
 
     /// `search` — provider adapters are Phase 5 (advertised).

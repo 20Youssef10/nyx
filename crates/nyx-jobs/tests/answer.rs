@@ -583,3 +583,75 @@ fn key_in_request_body_is_rejected_by_construction() {
     let body2 = r#"{"question":"q?","provider":"openai-compat","model":"x"}"#;
     assert!(serde_json::from_str::<AnswerRequest>(body2).is_err());
 }
+
+#[tokio::test]
+async fn llm_extract_happy_path_schema_projects_and_records() {
+    let (store, auth, jobs, fake, owner, db) = setup(
+        "llmextract",
+        FakeMode::Text(
+            r#"{"title":"Trail Boots","price":12.5,"invented":"x"}"#.to_string(),
+            reported_usage(),
+        ),
+    )
+    .await;
+    let agent = agent_with(
+        &auth,
+        &owner,
+        "extract-agent",
+        &["llm:egress"],
+        Budget {
+            llm_calls_per_day: Some(10),
+            llm_tokens_per_day: Some(1_000_000),
+            ..Budget::default()
+        },
+    )
+    .await;
+    let _ = boots_snapshot(&store).await;
+    let schema = serde_json::json!({
+        "type": "object",
+        "required": ["title"],
+        "properties": {"title": {"type": "string"}, "price": {"type": "number"}}
+    });
+    let done = jobs
+        .extract_record_llm(&agent, BOOTS_PAGE, &schema, T0)
+        .await
+        .expect("llm extract succeeds");
+    assert_eq!(fake.calls(), 1);
+    assert_eq!(done.outcome.records.len(), 1);
+    let record = &done.outcome.records[0];
+    assert_eq!(record.provenance.strategy, "llm:fake");
+    assert_eq!(record.provenance.model.as_deref(), Some("fake-model"));
+    assert_eq!(record.data["title"], "Trail Boots");
+    assert!(record.data.get("invented").is_none());
+    assert!(done.usage.reported);
+    let rows = auth.list_llm_usage(&agent.id, 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].op, "llm-extract");
+    assert!(rows[0].reported);
+    cleanup(&db);
+}
+
+#[tokio::test]
+async fn llm_extract_scope_missing_denied_before_network() {
+    let (_store, auth, jobs, fake, owner, db) = setup(
+        "llmextractscope",
+        FakeMode::Text("{}".to_string(), reported_usage()),
+    )
+    .await;
+    let agent = agent_with(
+        &auth,
+        &owner,
+        "no-egress-2",
+        &["extract"],
+        Budget::default(),
+    )
+    .await;
+    let schema = serde_json::json!({"type": "object", "properties": {}});
+    let err = jobs
+        .extract_record_llm(&agent, BOOTS_PAGE, &schema, T0)
+        .await
+        .expect_err("scope missing must deny");
+    assert!(matches!(err, AnswerError::Auth(_)), "{err:?}");
+    assert_eq!(fake.calls(), 0);
+    cleanup(&db);
+}

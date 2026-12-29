@@ -25,6 +25,8 @@ pub const CRATE_NAME: &str = "nyx-jobs";
 
 pub mod answer;
 pub mod export;
+pub mod llm_extract;
+pub use llm_extract::LlmExtractResult;
 pub mod recall;
 pub use answer::AnswerError;
 pub mod reprocess;

@@ -15,9 +15,12 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 nyx-plugin-api = { path = "../nyx-plugin-api" }
+nyx-llm = { path = "../nyx-llm" }
 
 [dev-dependencies]
 nyx-iface = { path = "../nyx-iface" }
+tokio.workspace = true
+async-trait.workspace = true
 
 [lints]
 workspace = true
