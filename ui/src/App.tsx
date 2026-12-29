@@ -997,6 +997,17 @@ interface FrameHeader {
   height: number;
 }
 
+interface ViewControlMessage {
+  type?: string;
+  frame_id?: number;
+  width?: number;
+  height?: number;
+  status?: string;
+  code?: string;
+  message?: string;
+  owner?: string;
+}
+
 function LiveViewScreen() {
   const [sessions, setSessions] = useState<SessionInfo[] | null>(null);
   const [sessionId, setSessionId] = useState("");
@@ -1087,9 +1098,9 @@ function LiveViewScreen() {
     ws.onopen = () => setStatus("live");
     ws.onmessage = (ev: MessageEvent) => {
       if (typeof ev.data === "string") {
-        let parsed: { type?: string; frame_id?: number; width?: number; height?: number; status?: string; code?: string; message?: string; owner?: string } | null = null;
+        let parsed: ViewControlMessage | null = null;
         try {
-          parsed = JSON.parse(ev.data) as typeof parsed;
+          parsed = JSON.parse(ev.data) as ViewControlMessage;
         } catch {
           parsed = null;
         }
