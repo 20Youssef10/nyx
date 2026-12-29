@@ -1149,12 +1149,12 @@ fn semantic_hits<'a>(
         .collect();
     let mut hits: Vec<SemanticHit<'a>> = Vec::new();
     let mut order = 0usize;
-    let mut push = |hits: &mut Vec<SemanticHit<'a>>,
-                    order: &mut usize,
-                    field: &str,
-                    text: String,
-                    score: f64,
-                    node: NodeRef<'a, Node>| {
+    let push = |hits: &mut Vec<SemanticHit<'a>>,
+                order: &mut usize,
+                field: &str,
+                text: String,
+                score: f64,
+                node: NodeRef<'a, Node>| {
         if text.trim().is_empty() {
             return;
         }
@@ -1367,7 +1367,7 @@ fn semantic_hits<'a>(
         if rows.len() < 2 {
             continue;
         }
-        let cells_of = |row: NodeRef<Node>| -> Vec<NodeRef<Node>> {
+        let cells_of = |row: NodeRef<'a, Node>| -> Vec<NodeRef<'a, Node>> {
             row.children()
                 .filter(|c| matches!(tag_of(*c).as_deref(), Some("td") | Some("th")))
                 .collect()
