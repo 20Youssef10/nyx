@@ -359,18 +359,18 @@ async fn ws_ticket_frames_ack_takeover_input_release_roundtrip() {
     assert_eq!(header["type"], "frame");
     let frame_id = header["frame_id"].as_u64().expect("frame_id");
     // Binary follows the header.
-    let mut got_binary: Vec<u8> = Vec::new();
-    loop {
+    let mut got_binary: Option<Vec<u8>> = None;
+    while got_binary.is_none() {
         let msg = tokio::time::timeout(std::time::Duration::from_secs(15), ws.next())
             .await
             .expect("binary within deadline")
             .expect("ws open")
             .unwrap();
         if let WsMessage::Binary(b) = msg {
-            got_binary = b.to_vec();
-            break;
+            got_binary = Some(b.to_vec());
         }
     }
+    let got_binary = got_binary.expect("binary frame received");
     assert_eq!(&got_binary[..2], &[0xFF, 0xD8], "JPEG SOI magic");
     // Ack the frame; the next frame arrives with a later id.
     ws.send(WsMessage::Text(
@@ -500,6 +500,10 @@ async fn ws_rejections_bad_ticket_replay_bearer_and_malformed() {
     let reply = recv_until_text(&mut ws).await;
     assert!(reply.contains("invalid_request"), "{reply}");
     let (code, _reason) = recv_close_code(&mut ws).await;
-    assert!(code.contains("1008"), "malformed close code {code}");
+    // tungstenite names 1008 `Policy` in Debug; accept either form.
+    assert!(
+        code.contains("1008") || code.contains("Policy"),
+        "malformed close code {code}"
+    );
     h.close().await;
 }

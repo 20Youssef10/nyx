@@ -985,18 +985,21 @@ fn ws_close(code: u16, reason: &'static str) -> Message {
     }))
 }
 
-/// Outcome of one control message: optional text reply to send, and
+/// Outcome of one control message: optional text reply to send,
 /// whether the socket then closes (protocol violations only —
-/// typed service refusals reply and stay open).
+/// typed service refusals reply and stay open), and which frame id
+/// was acked (so the socket loop clears its outstanding marker).
 struct ControlReply {
     reply: Option<String>,
     close: bool,
+    acked: Option<u64>,
 }
 
 fn malformed(message: &str) -> ControlReply {
     ControlReply {
         reply: Some(view_error_json("invalid_request", message)),
         close: true,
+        acked: None,
     }
 }
 
@@ -1013,6 +1016,7 @@ async fn handle_view_control(
     let no_reply = |reply: String| ControlReply {
         reply: Some(reply),
         close: false,
+        acked: None,
     };
     match msg.ty.as_str() {
         "ack" => {
@@ -1026,11 +1030,13 @@ async fn handle_view_control(
                 Ok(()) => ControlReply {
                     reply: None,
                     close: false,
+                    acked: Some(frame_id),
                 },
                 // Session/stream gone: stop polling (cleanup runs).
                 Err(_) => ControlReply {
                     reply: None,
                     close: true,
+                    acked: None,
                 },
             }
         }
@@ -1167,6 +1173,11 @@ async fn handle_view_socket(
                     Some(Ok(message)) => match message {
                         Message::Text(text) => {
                             let reply = handle_view_control(&sessions, &principal, &session_id, &text).await;
+                            if let Some(fid) = reply.acked {
+                                if outstanding == Some(fid) {
+                                    outstanding = None;
+                                }
+                            }
                             if let Some(r) = reply.reply {
                                 if socket.send(Message::Text(r.as_str().into())).await.is_err() {
                                     break 'outer;
