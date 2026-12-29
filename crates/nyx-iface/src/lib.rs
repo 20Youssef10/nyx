@@ -1316,6 +1316,41 @@ pub struct CloseSessionRequest {
     pub save_profile: bool,
 }
 
+/// Response of `POST /v1/sessions/{id}/view-ticket` (Batch 5,
+/// architecture §6.1): a short-lived single-use ticket authorising
+/// one WebSocket live-view connection. The ticket travels only over
+/// the authenticated ticket-issue response and the WS handshake
+/// (`Authorization: Bearer` preferred, `Sec-WebSocket-Protocol`
+/// fallback) — never in a URL, never logged, never persisted (the
+/// server stores only its sha256, in host memory, 60 s TTL).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ViewTicketIssue {
+    /// Single-use view ticket (32 random bytes, hex-encoded).
+    pub ticket: String,
+    /// WebSocket URL template for the view socket (same-origin,
+    /// path-only — the ticket is never placed in it).
+    pub ws_url: String,
+    /// Ticket expiry (RFC 3339 UTC).
+    pub expires_at: String,
+}
+
+/// Current input-owner lease for a session (Batch 5, architecture
+/// §6.2): exactly one owner at a time — `agent` (default) or the
+/// `human` principal holding the HITL takeover lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct InputOwnerInfo {
+    /// `"agent"` or `"human"`.
+    pub owner: String,
+    /// Holding principal id when `owner == "human"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_id: Option<String>,
+    /// Lease acquisition instant (RFC 3339 UTC) when held by a human.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+}
+
 /// Summary returned when a session closes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

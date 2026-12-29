@@ -53,6 +53,77 @@ pub const DEFAULT_MAX_CONCURRENT_SESSIONS: usize = 8;
 pub const SUPPORTED_ENGINES: [&str; 1] = ["chromium"];
 /// Evaluate timeout (adapter-enforced result/time caps live in render).
 pub const EVALUATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Live-view ticket TTL in seconds (architecture §6.1: short-lived,
+/// single-use; pinned at issue time).
+pub const VIEW_TICKET_TTL_S: i64 = 60;
+/// Human input-owner idle timeout in seconds (architecture §6.2:
+/// "idle timeout (pinned in Batch 5)" — pinned here at 120 s of no
+/// human input; expiry is lazy, evaluated on act/input/takeover).
+pub const HUMAN_INPUT_IDLE_TIMEOUT_S: i64 = 120;
+
+/// Who currently owns input for a session (Batch 5, architecture
+/// §6.2): the agent (default) or one human principal holding the
+/// HITL takeover lease. While `Human` holds it, agent `act` batches
+/// are rejected `conflict` naming the owner — never interleaved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputOwner {
+    /// Agent-driven input (the default; no lease held).
+    Agent,
+    /// A human principal id holding the takeover lease.
+    Human(String),
+}
+
+impl InputOwner {
+    /// ActionLog/audit actor label: `agent` rows carry the principal
+    /// id; human rows carry `human/<principal_id>` (additive — old
+    /// rows keep their plain principal ids).
+    fn actor_label(&self, agent_principal_id: &str) -> String {
+        match self {
+            InputOwner::Agent => agent_principal_id.to_string(),
+            InputOwner::Human(id) => format!("human/{id}"),
+        }
+    }
+
+    /// Wire projection for takeover responses.
+    pub fn info(&self, since_unix: i64) -> nyx_iface::InputOwnerInfo {
+        match self {
+            InputOwner::Agent => nyx_iface::InputOwnerInfo {
+                owner: "agent".to_string(),
+                principal_id: None,
+                since: None,
+            },
+            InputOwner::Human(id) => nyx_iface::InputOwnerInfo {
+                owner: "human".to_string(),
+                principal_id: Some(id.clone()),
+                since: Some(rfc3339(since_unix)),
+            },
+        }
+    }
+}
+
+/// A minted live-view ticket as returned to the issuing surface
+/// (Batch 5 ticket review record, architecture §6.1): 32 bytes of
+/// CSPRNG randomness hex-encoded (256-bit entropy), 60 s TTL,
+/// single-use, bound to (session, principal). Only its sha256 is
+/// stored (host memory map keyed by hash); the raw ticket exists
+/// solely in this return value and the client's handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedViewTicket {
+    /// Raw ticket (hex). Never logged, never persisted, never audited.
+    pub ticket: String,
+    /// Expiry (unix seconds) = issue time + [`VIEW_TICKET_TTL_S`].
+    pub expires_at: i64,
+}
+
+/// Stored view-ticket state: hash-keyed, ticket-free by construction
+/// (no field can hold the raw ticket).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ViewTicketRecord {
+    session_id: String,
+    principal_id: String,
+    expires_at: i64,
+    used: bool,
+}
 
 fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -70,6 +141,17 @@ fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::fill(&mut buf);
     hex_lower(&buf)
+}
+
+/// Mint one live-view ticket (Batch 5 ticket review record):
+/// 32 bytes of CSPRNG randomness (the workspace `rand` source the
+/// session ids already use — no new dependency), hex-encoded to 64
+/// chars. Returns `(ticket, sha256_hex(ticket))`; only the hash is
+/// ever stored or used as a lookup key.
+fn mint_view_ticket() -> (String, String) {
+    let ticket = random_hex(32);
+    let hash = sha256_hex(&ticket);
+    (ticket, hash)
 }
 
 /// RFC 3339 UTC formatting (mirrors `nyx-auth::rfc3339` shape).
@@ -128,6 +210,16 @@ pub enum SessionError {
     Store(nyx_store::StoreError),
     /// Invalid request (bad TTLs, empty batches, …).
     InvalidRequest(String),
+    /// Live-view ticket unknown / expired / replayed / bound to a
+    /// different session (Batch 5): one generic refusal — the WS
+    /// surface closes 4401 with no session detail leaked.
+    ViewTicketInvalid,
+    /// Input-owner conflict (Batch 5, §6.2): a human holds the
+    /// takeover lease, another viewer holds the live view, or an
+    /// agent batch is in progress. The message names the basis.
+    InputOwnerConflict(String),
+    /// Caller is not the current human input owner (Batch 5).
+    InputNotOwner(String),
 }
 
 impl SessionError {
@@ -161,6 +253,8 @@ impl SessionError {
             SessionError::Auth(_) => "authn_failed",
             SessionError::Store(_) => "storage_busy",
             SessionError::InvalidRequest(_) => "invalid_request",
+            SessionError::ViewTicketInvalid => "view_ticket_invalid",
+            SessionError::InputOwnerConflict(_) | SessionError::InputNotOwner(_) => "conflict",
         }
     }
 
@@ -177,6 +271,7 @@ impl SessionError {
             "storage_busy" => 503,
             "element_not_found" => 422,
             "action_timeout" => 422,
+            "view_ticket_invalid" => 401,
             _ => 422,
         }
     }
@@ -199,6 +294,10 @@ impl SessionError {
             SessionError::Auth(e) => e.to_string(),
             SessionError::Store(e) => e.to_string(),
             SessionError::InvalidRequest(m) => m.clone(),
+            SessionError::ViewTicketInvalid => {
+                "view ticket invalid, expired or already used".to_string()
+            }
+            SessionError::InputOwnerConflict(m) | SessionError::InputNotOwner(m) => m.clone(),
         };
         let mut detail = ErrorDetail::new(self.code(), &message, self.status());
         detail.retryable = matches!(self, SessionError::AuditUnavailable(_));
@@ -376,6 +475,41 @@ pub trait SessionDriver: Send {
             "import_local_storage",
         ))
     }
+    /// Whether this driver can actually stream screencast frames
+    /// (Batch 5 capability probe point for ticket gating: the ticket
+    /// endpoint refuses `configuration_required` before minting when
+    /// this is false). Default false; fakes/adapters that implement
+    /// the frame flow below override it.
+    fn screencast_supported(&self) -> bool {
+        false
+    }
+    /// Start screencast capture (Batch 5). Default:
+    /// `UnsupportedCapability("screencast")`.
+    async fn start_screencast(
+        &mut self,
+        _cfg: &nyx_render::ScreencastConfig,
+    ) -> Result<(), nyx_render::RenderError> {
+        Err(nyx_render::RenderError::UnsupportedCapability("screencast"))
+    }
+    /// Take the latest unconsumed frame, if any (poll semantics;
+    /// see `BrowserRuntime::next_screencast_frame`).
+    async fn next_screencast_frame(
+        &mut self,
+    ) -> Result<Option<nyx_render::ScreencastFrame>, nyx_render::RenderError> {
+        Err(nyx_render::RenderError::UnsupportedCapability("screencast"))
+    }
+    /// Acknowledge a taken frame as consumed-or-dropped, releasing
+    /// the next one (ack flow control, bounded latest-only).
+    async fn ack_screencast_frame(
+        &mut self,
+        _frame_id: u64,
+    ) -> Result<(), nyx_render::RenderError> {
+        Err(nyx_render::RenderError::UnsupportedCapability("screencast"))
+    }
+    /// Stop screencast capture. Idempotent (default no-op).
+    async fn stop_screencast(&mut self) -> Result<(), nyx_render::RenderError> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -488,6 +622,34 @@ impl SessionDriver for nyx_render::ChromiumCdpRuntime {
             self, origin, entries,
         )
         .await
+    }
+    fn screencast_supported(&self) -> bool {
+        // Managed-launch claim only (Batch 5): attached runtimes and
+        // unlaunched adapters report false here.
+        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::capabilities(self)
+            .screencast
+    }
+    async fn start_screencast(
+        &mut self,
+        cfg: &nyx_render::ScreencastConfig,
+    ) -> Result<(), nyx_render::RenderError> {
+        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::start_screencast(self, cfg)
+            .await
+    }
+    async fn next_screencast_frame(
+        &mut self,
+    ) -> Result<Option<nyx_render::ScreencastFrame>, nyx_render::RenderError> {
+        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::next_screencast_frame(self)
+            .await
+    }
+    async fn ack_screencast_frame(&mut self, frame_id: u64) -> Result<(), nyx_render::RenderError> {
+        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::ack_screencast_frame(
+            self, frame_id,
+        )
+        .await
+    }
+    async fn stop_screencast(&mut self) -> Result<(), nyx_render::RenderError> {
+        <nyx_render::ChromiumCdpRuntime as nyx_render::BrowserRuntime>::stop_screencast(self).await
     }
 }
 
@@ -623,6 +785,47 @@ struct LiveSession {
     #[allow(dead_code)]
     started: Instant,
     last_dump: Option<nyx_iface::ElementDump>,
+    /// Batch 5 serialisation gate: held by an agent `act` batch for
+    /// its whole duration and by each human input dispatch, so agent
+    /// and human input can never interleave within a batch. Human
+    /// input and takeover acquire use `try_lock` (deterministic deny
+    /// while an agent batch runs); `act` and release wait.
+    gate: Arc<tokio::sync::Mutex<()>>,
+    /// Batch 5 input-owner lease (architecture §6.2).
+    input_owner: InputOwner,
+    /// Lease acquisition (unix seconds); 0 while agent-owned.
+    owner_since: i64,
+    /// Last human input (unix seconds) for idle expiry; 0 while
+    /// agent-owned.
+    owner_last_input_at: i64,
+    /// Principal id of the active live-view stream holder (single
+    /// viewer, v1 model), when a view stream is running.
+    active_viewer: Option<String>,
+}
+
+impl LiveSession {
+    fn new(driver: Box<dyn SessionDriver>, principal_id: String) -> Self {
+        LiveSession {
+            driver,
+            principal_id,
+            navigation_epoch: 0,
+            started: Instant::now(),
+            last_dump: None,
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+            input_owner: InputOwner::Agent,
+            owner_since: 0,
+            owner_last_input_at: 0,
+            active_viewer: None,
+        }
+    }
+
+    /// True when a human lease has been idle at least `timeout_s`.
+    /// A zero/negative timeout expires immediately (test pin only;
+    /// production default is [`HUMAN_INPUT_IDLE_TIMEOUT_S`]).
+    fn lease_expired(&self, now: i64, timeout_s: i64) -> bool {
+        matches!(self.input_owner, InputOwner::Human(_))
+            && now.saturating_sub(self.owner_last_input_at) >= timeout_s.max(0)
+    }
 }
 
 /// Session service configuration (host personalities build this).
@@ -636,6 +839,9 @@ pub struct SessionConfig {
     pub default_idle_ttl_s: i64,
     /// Default hard TTL seconds.
     pub default_hard_ttl_s: i64,
+    /// Human takeover idle timeout in seconds (Batch 5 lease
+    /// expiry; default [`HUMAN_INPUT_IDLE_TIMEOUT_S`]).
+    pub human_input_idle_timeout_s: i64,
 }
 
 impl Default for SessionConfig {
@@ -645,6 +851,7 @@ impl Default for SessionConfig {
             cdp_allowlist: Vec::new(),
             default_idle_ttl_s: DEFAULT_IDLE_TTL_S,
             default_hard_ttl_s: DEFAULT_HARD_TTL_S,
+            human_input_idle_timeout_s: HUMAN_INPUT_IDLE_TIMEOUT_S,
         }
     }
 }
@@ -695,6 +902,10 @@ pub struct SessionService<S: nyx_store::AuthStore + ?Sized> {
     /// Profile mount/state surface (Batch 2). `None` = profile mounts
     /// deny fail-closed (Batch 1 posture).
     profile_provider: Option<Arc<dyn nyx_vault::ProfileProvider>>,
+    /// Live-view tickets (Batch 5): sha256(ticket) hex → record, host
+    /// memory only — never the DB or logs. Tickets are revoked on
+    /// session close/expire/crash and purged when expired.
+    view_tickets: Arc<tokio::sync::Mutex<HashMap<String, ViewTicketRecord>>>,
 }
 
 /// Type-erased session service handle carried by surfaces (nyx-mcp /
@@ -721,6 +932,116 @@ pub trait ErasedSessionService: Send + Sync {
         session_id: &str,
         req: &nyx_iface::CloseSessionRequest,
     ) -> Result<nyx_iface::SessionSummary, SessionError>;
+    // --- Batch 5 live view + HITL (fail-closed defaults: a host
+    // surface without the Batch 5 wiring refuses honestly) ---
+    /// List the caller's live sessions.
+    async fn list_sessions(
+        &self,
+        _principal: &Principal,
+    ) -> Result<Vec<nyx_iface::SessionInfo>, SessionError> {
+        Err(SessionError::ConfigurationRequired(
+            "session listing is not available on this host".into(),
+        ))
+    }
+    /// Issue a live-view ticket for a session.
+    async fn issue_view_ticket(
+        &self,
+        _principal: &Principal,
+        _session_id: &str,
+    ) -> Result<IssuedViewTicket, SessionError> {
+        Err(SessionError::ConfigurationRequired(
+            "live view is not available on this host".into(),
+        ))
+    }
+    /// Consume a live-view ticket (single-use binding check).
+    async fn consume_view_ticket(
+        &self,
+        _ticket: &str,
+        _session_id: &str,
+    ) -> Result<Principal, SessionError> {
+        Err(SessionError::ViewTicketInvalid)
+    }
+    /// Start the view stream for a ticket-bound principal.
+    async fn start_view(
+        &self,
+        _principal: &Principal,
+        _session_id: &str,
+    ) -> Result<(), SessionError> {
+        Err(SessionError::ConfigurationRequired(
+            "live view is not available on this host".into(),
+        ))
+    }
+    /// Poll the next screencast frame.
+    async fn next_view_frame(
+        &self,
+        _principal: &Principal,
+        _session_id: &str,
+    ) -> Result<Option<nyx_render::ScreencastFrame>, SessionError> {
+        Err(SessionError::ConfigurationRequired(
+            "live view is not available on this host".into(),
+        ))
+    }
+    /// Acknowledge a frame as consumed-or-dropped.
+    async fn ack_view_frame(
+        &self,
+        _principal: &Principal,
+        _session_id: &str,
+        _frame_id: u64,
+    ) -> Result<(), SessionError> {
+        Err(SessionError::ConfigurationRequired(
+            "live view is not available on this host".into(),
+        ))
+    }
+    /// Stop the view stream (idempotent cleanup).
+    async fn stop_view(
+        &self,
+        _principal: &Principal,
+        _session_id: &str,
+    ) -> Result<(), SessionError> {
+        Ok(())
+    }
+    /// Acquire the HITL takeover lease.
+    async fn takeover_acquire(
+        &self,
+        _principal: &Principal,
+        _session_id: &str,
+    ) -> Result<nyx_iface::InputOwnerInfo, SessionError> {
+        Err(SessionError::ConfigurationRequired(
+            "HITL takeover is not available on this host".into(),
+        ))
+    }
+    /// Release the HITL takeover lease.
+    async fn takeover_release(
+        &self,
+        _principal: &Principal,
+        _session_id: &str,
+    ) -> Result<nyx_iface::InputOwnerInfo, SessionError> {
+        Err(SessionError::ConfigurationRequired(
+            "HITL takeover is not available on this host".into(),
+        ))
+    }
+    /// Dispatch one human live-view input action.
+    async fn human_action(
+        &self,
+        _principal: &Principal,
+        _session_id: &str,
+        _action: &SessionAction,
+    ) -> Result<ActionResult, SessionError> {
+        Err(SessionError::ConfigurationRequired(
+            "HITL human input is not available on this host".into(),
+        ))
+    }
+    /// Bytes of a session-attributed snapshot (screenshot poll).
+    async fn snapshot_bytes(
+        &self,
+        _principal: &Principal,
+        _session_id: &str,
+        _snapshot_id: &str,
+    ) -> Result<Vec<u8>, SessionError> {
+        Err(SessionError::ConfigurationRequired(
+            "session snapshots are not available on this host".into(),
+        ))
+    }
 }
 
 impl<S> SessionService<S>
@@ -745,6 +1066,7 @@ where
             denied_counter: AtomicU64::new(0),
             credential_provider: None,
             profile_provider: None,
+            view_tickets: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -789,9 +1111,15 @@ where
     /// Resolve the caller's live principal row (per-action re-read:
     /// revocation mid-session is effective immediately, Gate B).
     async fn live_principal(&self, actor: &Principal) -> Result<Principal, SessionError> {
+        self.principal_by_id(&actor.id).await
+    }
+
+    /// Resolve any principal id to its live row (Batch 5 ticket
+    /// consume re-reads the bound principal this way).
+    async fn principal_by_id(&self, principal_id: &str) -> Result<Principal, SessionError> {
         let rec = self
             .auth_store()
-            .get_principal(&actor.id)
+            .get_principal(principal_id)
             .await
             .map_err(SessionError::from)?;
         match rec {
@@ -1406,13 +1734,7 @@ where
         }
         self.live.lock().await.insert(
             session_id.clone(),
-            LiveSession {
-                driver,
-                principal_id: principal.id.clone(),
-                navigation_epoch: 0,
-                started: Instant::now(),
-                last_dump: None,
-            },
+            LiveSession::new(driver, principal.id.clone()),
         );
 
         self.audit_row(
@@ -1494,11 +1816,71 @@ where
             }
         }
         // live driver must exist in this process (no cross-process attach)
-        {
+        let gate = {
             let live = self.live.lock().await;
-            if !live.contains_key(&session_id) {
-                return Err(SessionError::NotFound);
+            match live.get(&session_id) {
+                Some(entry) => Arc::clone(&entry.gate),
+                None => return Err(SessionError::NotFound),
             }
+        };
+        // Batch 5 serialisation + input ownership (§6.2): the batch
+        // holds the per-session gate for its whole duration (human
+        // input/takeover deny deterministically while it runs), and
+        // a human-held lease rejects the batch `conflict` naming the
+        // owner before anything executes or touches session state.
+        let _gate_guard = gate.lock().await;
+        let (expired_holder, conflict_owner) = {
+            let mut live = self.live.lock().await;
+            let Some(entry) = live.get_mut(&session_id) else {
+                return Err(SessionError::NotFound);
+            };
+            if entry.lease_expired(now, self.config.human_input_idle_timeout_s) {
+                let holder = match &entry.input_owner {
+                    InputOwner::Human(id) => Some(id.clone()),
+                    InputOwner::Agent => None,
+                };
+                entry.input_owner = InputOwner::Agent;
+                entry.owner_since = 0;
+                entry.owner_last_input_at = 0;
+                (holder, None)
+            } else {
+                let conflict = match &entry.input_owner {
+                    InputOwner::Human(id) => Some(id.clone()),
+                    InputOwner::Agent => None,
+                };
+                (None, conflict)
+            }
+        };
+        if let Some(holder) = expired_holder {
+            self.audit_row(
+                &holder,
+                "session.hitl.release",
+                &session_id,
+                "allow",
+                serde_json::json!({"session_id": session_id, "reason": "idle_timeout"}),
+                now,
+                false,
+            )
+            .await?;
+        }
+        if let Some(owner_id) = conflict_owner {
+            self.audit_row(
+                &principal.id,
+                "session.act",
+                &session_id,
+                "deny",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "reason": "input_owned_by_human",
+                    "owner": format!("human/{owner_id}"),
+                }),
+                now,
+                false,
+            )
+            .await?;
+            return Err(SessionError::InputOwnerConflict(format!(
+                "input is owned by human/{owner_id} (HITL takeover); agent actions are rejected until release"
+            )));
         }
         // idle TTL → paused → auto-resume on this touch (audited)
         if SessionState::from_stored(&rec.state) == SessionState::Paused
@@ -1529,7 +1911,15 @@ where
             // cannot overshoot the cap between store touches.
             let pages_used_before = rec.pages_used + pages_delta;
             let result = self
-                .execute_one(principal, &session_id, &rec, action, now, pages_used_before)
+                .execute_one(
+                    principal,
+                    &principal.id,
+                    &session_id,
+                    &rec,
+                    action,
+                    now,
+                    pages_used_before,
+                )
                 .await;
             match result {
                 Ok(r) => {
@@ -1568,6 +1958,7 @@ where
 
     async fn expire_session(&self, rec: &nyx_store::SessionRecord, basis: &str) {
         let now = now_unix();
+        self.revoke_view_tickets(&rec.id).await;
         let _ = self.store.set_session_state(&rec.id, "closed", now).await;
         let _ = self.store.revoke_session_grant(&rec.id, None, now).await;
         {
@@ -1621,6 +2012,7 @@ where
             }
         }
         if !was_closed {
+            self.revoke_view_tickets(session_id).await;
             if let Some(mut live) = self.live.lock().await.remove(session_id) {
                 let _ = live.driver.close_driver().await;
             }
@@ -1690,6 +2082,7 @@ where
             return Err(SessionError::Closed);
         }
         let now = now_unix();
+        self.revoke_view_tickets(session_id).await;
         if let Some(mut entry) = self.live.lock().await.remove(session_id) {
             let _ = entry.driver.close_driver().await;
         }
@@ -1807,13 +2200,7 @@ where
         }
         self.live.lock().await.insert(
             session_id.to_string(),
-            LiveSession {
-                driver,
-                principal_id: rec.principal_id.clone(),
-                navigation_epoch: 0,
-                started: Instant::now(),
-                last_dump: None,
-            },
+            LiveSession::new(driver, rec.principal_id.clone()),
         );
         let _ = self
             .store
@@ -1834,6 +2221,13 @@ where
                     reason: reason.to_string(),
                 });
             };
+            // Batch 5: human live-view input is never auto-replayed
+            // (a human at the keyboard is not a journal to re-run);
+            // per-char press_key payloads are redacted besides.
+            if row.actor_principal_id.starts_with("human/") {
+                gap("human live-view input is never auto-replayed", &mut gaps);
+                continue;
+            }
             match row.action.as_str() {
                 "navigate" | "click" | "select" | "hover" | "scroll" | "press_key"
                 | "wait_for" | "extract" | "screenshot" | "assert" | "list" => {
@@ -1954,19 +2348,676 @@ where
             .map_err(SessionError::from)
     }
 
+    // -----------------------------------------------------------------
+    // Live view + HITL (Batch 5, architecture §6)
+    // -----------------------------------------------------------------
+
+    /// Revoke every outstanding ticket for a session (close/expire/
+    /// crash): the socket binding dies with the session.
+    async fn revoke_view_tickets(&self, session_id: &str) {
+        let mut map = self.view_tickets.lock().await;
+        map.retain(|_, r| r.session_id != session_id);
+    }
+
+    /// Denied ticket issue: counted + fail-closed audited (ids and
+    /// reason only — never any ticket material), error returned.
+    async fn deny_view_ticket(
+        &self,
+        principal_id: &str,
+        session_id: &str,
+        reason: &str,
+        now: i64,
+        err: SessionError,
+    ) -> SessionError {
+        self.denied_counter.fetch_add(1, Ordering::Relaxed);
+        match self
+            .audit_row(
+                principal_id,
+                "session.view.ticket_issue",
+                session_id,
+                "deny",
+                serde_json::json!({"session_id": session_id, "reason": reason}),
+                now,
+                true,
+            )
+            .await
+        {
+            Ok(()) => err,
+            Err(e) => e,
+        }
+    }
+
+    /// Issue a live-view ticket (architecture §6.1): scope + owner
+    /// ACL (`load_owned`, foreign ids read not-found), credentialed
+    /// profiles deny-by-default, screencast capability checked
+    /// *before* minting (no usable ticket exists when this refuses),
+    /// fail-closed audit, then mint + store hash-only. The raw
+    /// ticket crosses only this return value.
+    pub async fn issue_view_ticket_at(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        now: i64,
+    ) -> Result<IssuedViewTicket, SessionError> {
+        require_scope(principal, scopes::SESSION).map_err(SessionError::from)?;
+        let rec = self.load_owned(principal, session_id).await?;
+        if matches!(
+            SessionState::from_stored(&rec.state),
+            SessionState::Closed | SessionState::Failed
+        ) {
+            return Err(SessionError::Closed);
+        }
+        // Credentialed-profile policy (chief ruling, Batch 5): no
+        // probed frame policy permits live frames of credentialed
+        // profiles in v1, so ticket issue denies by default — and
+        // when the profile cannot be classified at all (no provider,
+        // lookup failure), the deny stands (unverifiable ≠ safe).
+        if let Some(profile_id) = &rec.profile_id {
+            let credentialed = match &self.profile_provider {
+                Some(provider) => match provider.profile_meta(profile_id).await {
+                    Ok(Some(meta)) => meta.credentialed,
+                    _ => true,
+                },
+                None => true,
+            };
+            if credentialed {
+                return Err(self
+                    .deny_view_ticket(
+                        &principal.id,
+                        session_id,
+                        "credentialed_profile",
+                        now,
+                        SessionError::ConfigurationRequired(
+                            "live view is not available for credentialed profiles".into(),
+                        ),
+                    )
+                    .await);
+            }
+        }
+        let supported = {
+            let live = self.live.lock().await;
+            live.get(session_id)
+                .map(|e| e.driver.screencast_supported())
+                .unwrap_or(false)
+        };
+        if !supported {
+            return Err(self
+                .deny_view_ticket(
+                    &principal.id,
+                    session_id,
+                    "screencast_unsupported",
+                    now,
+                    SessionError::ConfigurationRequired(
+                        "live view screencast is not available for this session \
+                         (no screencast-capable live driver)"
+                            .into(),
+                    ),
+                )
+                .await);
+        }
+        // Fail-closed audit BEFORE the ticket exists (ids only).
+        self.audit_row(
+            &principal.id,
+            "session.view.ticket_issue",
+            session_id,
+            "allow",
+            serde_json::json!({"session_id": session_id}),
+            now,
+            true,
+        )
+        .await?;
+        let (ticket, hash) = mint_view_ticket();
+        let expires_at = now + VIEW_TICKET_TTL_S;
+        {
+            let mut map = self.view_tickets.lock().await;
+            map.retain(|_, r| r.expires_at > now);
+            map.insert(
+                hash,
+                ViewTicketRecord {
+                    session_id: session_id.to_string(),
+                    principal_id: principal.id.clone(),
+                    expires_at,
+                    used: false,
+                },
+            );
+        }
+        Ok(IssuedViewTicket { ticket, expires_at })
+    }
+
+    /// Issue a live-view ticket at wall-clock now (surface wrapper).
+    pub async fn issue_view_ticket(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+    ) -> Result<IssuedViewTicket, SessionError> {
+        self.issue_view_ticket_at(principal, session_id, now_unix())
+            .await
+    }
+
+    /// Consume a ticket for one WS connect (architecture §6.1):
+    /// hash lookup + session binding + expiry + single-use, all
+    /// atomic under the ticket lock. Binding mismatch does not burn
+    /// the ticket (a connect to the bound session may still follow);
+    /// every failure is the same generic `ViewTicketInvalid`.
+    /// Success re-reads the bound principal live (revoked ⇒ refuse)
+    /// and audits `session.view.connect`.
+    pub async fn consume_view_ticket_at(
+        &self,
+        ticket: &str,
+        session_id: &str,
+        now: i64,
+    ) -> Result<Principal, SessionError> {
+        let hash = sha256_hex(ticket);
+        let principal_id = {
+            let mut map = self.view_tickets.lock().await;
+            let Some(record) = map.get_mut(&hash) else {
+                return Err(SessionError::ViewTicketInvalid);
+            };
+            if record.session_id != session_id {
+                return Err(SessionError::ViewTicketInvalid);
+            }
+            if record.used || now >= record.expires_at {
+                // Burn-on-failed-consume for expired/replayed tickets
+                // (the retain purge at next issue drops them fully).
+                record.used = true;
+                return Err(SessionError::ViewTicketInvalid);
+            }
+            record.used = true;
+            record.principal_id.clone()
+        };
+        let principal = self
+            .principal_by_id(&principal_id)
+            .await
+            .map_err(|_| SessionError::ViewTicketInvalid)?;
+        self.audit_row(
+            &principal_id,
+            "session.view.connect",
+            session_id,
+            "allow",
+            serde_json::json!({"session_id": session_id}),
+            now,
+            false,
+        )
+        .await?;
+        Ok(principal)
+    }
+
+    /// Consume a ticket at wall-clock now (surface wrapper).
+    pub async fn consume_view_ticket(
+        &self,
+        ticket: &str,
+        session_id: &str,
+    ) -> Result<Principal, SessionError> {
+        self.consume_view_ticket_at(ticket, session_id, now_unix())
+            .await
+    }
+
+    /// Start the live-view stream for a ticket-bound principal
+    /// (single viewer: a second principal is a typed conflict).
+    /// Idempotent for the holding principal.
+    pub async fn start_view(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+    ) -> Result<(), SessionError> {
+        let _rec = self.load_owned(principal, session_id).await?;
+        let mut live = self.live.lock().await;
+        let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
+        if let Some(viewer) = &entry.active_viewer {
+            if viewer != &principal.id {
+                return Err(SessionError::InputOwnerConflict(
+                    "live view is already held by another principal".into(),
+                ));
+            }
+        }
+        entry
+            .driver
+            .start_screencast(&nyx_render::ScreencastConfig::default())
+            .await
+            .map_err(SessionError::from)?;
+        entry.active_viewer = Some(principal.id.clone());
+        Ok(())
+    }
+
+    /// Poll the next screencast frame for the holding viewer.
+    pub async fn next_view_frame(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+    ) -> Result<Option<nyx_render::ScreencastFrame>, SessionError> {
+        let _rec = self.load_owned(principal, session_id).await?;
+        let mut live = self.live.lock().await;
+        let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
+        if entry.active_viewer.as_deref() != Some(principal.id.as_str()) {
+            return Err(SessionError::InputOwnerConflict(
+                "not the active live-view holder".into(),
+            ));
+        }
+        entry
+            .driver
+            .next_screencast_frame()
+            .await
+            .map_err(SessionError::from)
+    }
+
+    /// Acknowledge a frame as consumed-or-dropped (ack flow control).
+    pub async fn ack_view_frame(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        frame_id: u64,
+    ) -> Result<(), SessionError> {
+        let _rec = self.load_owned(principal, session_id).await?;
+        let mut live = self.live.lock().await;
+        let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
+        if entry.active_viewer.as_deref() != Some(principal.id.as_str()) {
+            return Err(SessionError::InputOwnerConflict(
+                "not the active live-view holder".into(),
+            ));
+        }
+        entry
+            .driver
+            .ack_screencast_frame(frame_id)
+            .await
+            .map_err(SessionError::from)
+    }
+
+    /// Stop the view stream when the holding principal disconnects
+    /// (idempotent; a non-holder's stop is a no-op). Audited
+    /// `session.view.disconnect` when a stream actually stops.
+    pub async fn stop_view_at(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        now: i64,
+    ) -> Result<(), SessionError> {
+        let stopped = {
+            let mut live = self.live.lock().await;
+            match live.get_mut(session_id) {
+                Some(entry) if entry.active_viewer.as_deref() == Some(principal.id.as_str()) => {
+                    let _ = entry.driver.stop_screencast().await;
+                    entry.active_viewer = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if stopped {
+            self.audit_row(
+                &principal.id,
+                "session.view.disconnect",
+                session_id,
+                "allow",
+                serde_json::json!({"session_id": session_id}),
+                now,
+                false,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Stop the view stream at wall-clock now (surface wrapper).
+    pub async fn stop_view(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+    ) -> Result<(), SessionError> {
+        self.stop_view_at(principal, session_id, now_unix()).await
+    }
+
+    /// Inspect the lease under the live lock, clearing it first when
+    /// idle-expired. Returns `(expired_holder, current_owner)`.
+    async fn lease_snapshot(
+        &self,
+        session_id: &str,
+        now: i64,
+    ) -> Result<(Option<String>, InputOwner, i64), SessionError> {
+        let mut live = self.live.lock().await;
+        let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
+        if entry.lease_expired(now, self.config.human_input_idle_timeout_s) {
+            let holder = match &entry.input_owner {
+                InputOwner::Human(id) => id.clone(),
+                InputOwner::Agent => String::new(),
+            };
+            entry.input_owner = InputOwner::Agent;
+            entry.owner_since = 0;
+            entry.owner_last_input_at = 0;
+            Ok((Some(holder), InputOwner::Agent, 0))
+        } else {
+            Ok((None, entry.input_owner.clone(), entry.owner_since))
+        }
+    }
+
+    /// Audit a lazy idle-expiry lease release (ordinary class).
+    async fn audit_idle_release(&self, holder: &str, session_id: &str, now: i64) {
+        let _ = self
+            .audit_row(
+                holder,
+                "session.hitl.release",
+                session_id,
+                "allow",
+                serde_json::json!({"session_id": session_id, "reason": "idle_timeout"}),
+                now,
+                false,
+            )
+            .await;
+    }
+
+    /// Clone a session's serialisation gate (NotFound when no live
+    /// driver exists in this process).
+    async fn session_gate(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<tokio::sync::Mutex<()>>, SessionError> {
+        let live = self.live.lock().await;
+        live.get(session_id)
+            .map(|e| Arc::clone(&e.gate))
+            .ok_or(SessionError::NotFound)
+    }
+
+    /// Acquire the HITL takeover lease (architecture §6.2): session
+    /// scope + owner ACL, fail-closed audit before the lease is set.
+    /// While an agent batch holds the gate, acquisition denies
+    /// `conflict` deterministically (try-lock). Re-acquiring as the
+    /// current holder refreshes the idle clock idempotently.
+    pub async fn takeover_acquire_at(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        now: i64,
+    ) -> Result<nyx_iface::InputOwnerInfo, SessionError> {
+        require_scope(principal, scopes::SESSION).map_err(SessionError::from)?;
+        let rec = self.load_owned(principal, session_id).await?;
+        if matches!(
+            SessionState::from_stored(&rec.state),
+            SessionState::Closed | SessionState::Failed | SessionState::Closing
+        ) {
+            return Err(SessionError::Closed);
+        }
+        let gate = self.session_gate(session_id).await?;
+        let _guard = match gate.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return Err(SessionError::InputOwnerConflict(
+                    "agent batch in progress".into(),
+                ))
+            }
+        };
+        let (expired_holder, current, since) = self.lease_snapshot(session_id, now).await?;
+        if let Some(holder) = expired_holder {
+            self.audit_idle_release(&holder, session_id, now).await;
+        }
+        match current {
+            InputOwner::Human(id) if id == principal.id => {
+                // Idempotent refresh of the idle clock.
+                let mut live = self.live.lock().await;
+                if let Some(entry) = live.get_mut(session_id) {
+                    entry.owner_last_input_at = now;
+                }
+                Ok(InputOwner::Human(id).info(since))
+            }
+            InputOwner::Human(id) => Err(SessionError::InputOwnerConflict(format!(
+                "input is owned by human/{id}"
+            ))),
+            InputOwner::Agent => {
+                self.audit_row(
+                    &principal.id,
+                    "session.hitl.takeover",
+                    session_id,
+                    "allow",
+                    serde_json::json!({"session_id": session_id}),
+                    now,
+                    true,
+                )
+                .await?;
+                let mut live = self.live.lock().await;
+                let entry = live.get_mut(session_id).ok_or(SessionError::NotFound)?;
+                entry.input_owner = InputOwner::Human(principal.id.clone());
+                entry.owner_since = now;
+                entry.owner_last_input_at = now;
+                Ok(InputOwner::Human(principal.id.clone()).info(now))
+            }
+        }
+    }
+
+    /// Acquire the takeover lease at wall-clock now (surface wrapper).
+    pub async fn takeover_acquire(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+    ) -> Result<nyx_iface::InputOwnerInfo, SessionError> {
+        self.takeover_acquire_at(principal, session_id, now_unix())
+            .await
+    }
+
+    /// Release the takeover lease: holder only, fail-closed audit
+    /// before clearing (an audit failure leaves the lease held and
+    /// the agent stays blocked — safe direction). Releasing while
+    /// agent-owned is an idempotent no-op. Socket-close release uses
+    /// this same path (the server passes the socket-bound principal).
+    pub async fn takeover_release_at(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        now: i64,
+    ) -> Result<nyx_iface::InputOwnerInfo, SessionError> {
+        require_scope(principal, scopes::SESSION).map_err(SessionError::from)?;
+        let _rec = self.load_owned(principal, session_id).await?;
+        let gate = self.session_gate(session_id).await?;
+        let _guard = gate.lock().await;
+        let (expired_holder, current, _since) = self.lease_snapshot(session_id, now).await?;
+        if let Some(holder) = expired_holder {
+            self.audit_idle_release(&holder, session_id, now).await;
+            return Ok(InputOwner::Agent.info(0));
+        }
+        match current {
+            InputOwner::Agent => Ok(InputOwner::Agent.info(0)),
+            InputOwner::Human(id) if id == principal.id => {
+                self.audit_row(
+                    &principal.id,
+                    "session.hitl.release",
+                    session_id,
+                    "allow",
+                    serde_json::json!({"session_id": session_id, "reason": "explicit"}),
+                    now,
+                    true,
+                )
+                .await?;
+                let mut live = self.live.lock().await;
+                if let Some(entry) = live.get_mut(session_id) {
+                    entry.input_owner = InputOwner::Agent;
+                    entry.owner_since = 0;
+                    entry.owner_last_input_at = 0;
+                }
+                Ok(InputOwner::Agent.info(0))
+            }
+            InputOwner::Human(id) => Err(SessionError::InputNotOwner(format!(
+                "input is owned by human/{id}"
+            ))),
+        }
+    }
+
+    /// Release the takeover lease at wall-clock now (surface wrapper).
+    pub async fn takeover_release(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+    ) -> Result<nyx_iface::InputOwnerInfo, SessionError> {
+        self.takeover_release_at(principal, session_id, now_unix())
+            .await
+    }
+
+    /// Dispatch one human live-view input action (Batch 5): only the
+    /// current lease holder, only click/press_key kinds (the subset
+    /// that maps cleanly onto typed actions; everything else is a
+    /// typed refusal). Runs through the same `execute_one` gate path
+    /// as agent actions — grants, budgets, audit, ActionLog — with
+    /// actor `human/<principal_id>`. Serialised by the session gate:
+    /// an agent batch in progress denies deterministically.
+    /// Human takeover never satisfies the MCP elicitation gate for
+    /// agent actions (architecture §6.3): this path is a distinct,
+    /// already-authenticated Studio act and touches no gate state.
+    pub async fn human_action_at(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        action: &SessionAction,
+        now: i64,
+    ) -> Result<ActionResult, SessionError> {
+        require_scope(principal, scopes::SESSION).map_err(SessionError::from)?;
+        match action {
+            SessionAction::Click { .. } | SessionAction::PressKey { .. } => {}
+            other => {
+                return Err(SessionError::InvalidRequest(format!(
+                    "human live-view input kind '{}' is not supported (click/press_key only)",
+                    other.kind()
+                )))
+            }
+        }
+        let rec = self.load_owned(principal, session_id).await?;
+        match SessionState::from_stored(&rec.state) {
+            SessionState::Closed | SessionState::Failed | SessionState::Closing => {
+                return Err(SessionError::Closed)
+            }
+            _ => {}
+        }
+        if now >= rec.created_at + rec.hard_ttl_s {
+            self.expire_session(&rec, "hard_ttl").await;
+            return Err(SessionError::Expired("hard TTL exceeded".into()));
+        }
+        let gate = self.session_gate(session_id).await?;
+        let _guard = match gate.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return Err(SessionError::InputOwnerConflict(
+                    "agent batch in progress".into(),
+                ))
+            }
+        };
+        let (expired_holder, owner, _since) = self.lease_snapshot(session_id, now).await?;
+        if let Some(holder) = expired_holder {
+            self.audit_idle_release(&holder, session_id, now).await;
+        }
+        match &owner {
+            InputOwner::Human(id) if id == &principal.id => {
+                let mut live = self.live.lock().await;
+                if let Some(entry) = live.get_mut(session_id) {
+                    entry.owner_last_input_at = now;
+                }
+            }
+            InputOwner::Human(id) => {
+                return Err(SessionError::InputOwnerConflict(format!(
+                    "input is owned by human/{id}"
+                )))
+            }
+            InputOwner::Agent => {
+                return Err(SessionError::InputNotOwner(
+                    "human input requires the HITL takeover lease".into(),
+                ))
+            }
+        }
+        let label = InputOwner::Human(principal.id.clone()).actor_label(&principal.id);
+        self.execute_one(
+            principal,
+            &label,
+            session_id,
+            &rec,
+            action,
+            now,
+            rec.pages_used,
+        )
+        .await
+    }
+
+    /// Dispatch human input at wall-clock now (surface wrapper).
+    pub async fn human_action(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        action: &SessionAction,
+    ) -> Result<ActionResult, SessionError> {
+        self.human_action_at(principal, session_id, action, now_unix())
+            .await
+    }
+
+    /// List the caller's live sessions (Studio picker surface).
+    pub async fn list_sessions(
+        &self,
+        principal: &Principal,
+    ) -> Result<Vec<SessionInfo>, SessionError> {
+        require_scope(principal, scopes::SESSION).map_err(SessionError::from)?;
+        let rows = self
+            .store
+            .list_live_sessions(&principal.id)
+            .await
+            .map_err(SessionError::from)?;
+        Ok(rows.iter().map(Self::info_of).collect())
+    }
+
+    /// Bytes of a session-attributed snapshot (Studio screenshot-poll
+    /// fallback surface): the snapshot must belong to this session
+    /// and this principal, else not-found (no existence oracle).
+    pub async fn snapshot_bytes(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        snapshot_id: &str,
+    ) -> Result<Vec<u8>, SessionError> {
+        require_scope(principal, scopes::SESSION).map_err(SessionError::from)?;
+        let _rec = self.load_owned(principal, session_id).await?;
+        let snap = self
+            .store
+            .get_snapshot(snapshot_id)
+            .await
+            .map_err(SessionError::from)?
+            .ok_or(SessionError::NotFound)?;
+        if snap.session_id.as_deref() != Some(session_id)
+            || snap.principal_id.as_deref() != Some(principal.id.as_str())
+        {
+            return Err(SessionError::NotFound);
+        }
+        self.store
+            .get_snapshot_body(snapshot_id)
+            .await
+            .map_err(SessionError::from)?
+            .ok_or(SessionError::NotFound)
+    }
+
     /// Redacted canonical payload for one action (ActionLog/Audit join).
-    fn redacted_payload(action: &SessionAction) -> serde_json::Value {
+    /// Human single-character key presses redact their key (Batch 5):
+    /// typed text can be reconstructed from per-char key names, so it
+    /// is treated exactly like agent fill/type text. Named keys
+    /// (Enter, Escape, …) stay visible for auditability.
+    fn redacted_payload(action: &SessionAction, human: bool) -> serde_json::Value {
         let mut v = serde_json::to_value(action).unwrap_or(serde_json::Value::Null);
         redact_value(&mut v, action);
+        if human {
+            if let SessionAction::PressKey { key, .. } = action {
+                if key.chars().count() == 1 {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert(
+                            "key".to_string(),
+                            serde_json::Value::String("<redacted>".into()),
+                        );
+                    }
+                }
+            }
+        }
         v
     }
 
     /// Execute one action with Gate B checks. Ok(result) for executed
     /// (success or typed failure); Err only for create-level refusals
     /// (audit fail-closed on consequential classes).
+    #[allow(clippy::too_many_arguments)]
     async fn execute_one(
         &self,
         actor: &Principal,
+        /// ActionLog/audit actor label: the principal id for agent
+        /// actions, `human/<principal_id>` for HITL human input
+        /// (Batch 5; additive — old rows keep plain principal ids).
+        actor_label: &str,
         session_id: &str,
         rec: &nyx_store::SessionRecord,
         action: &SessionAction,
@@ -1979,7 +3030,7 @@ where
         // *denial* audit rows too — see `deny`.
         let consequential = action.is_consequential_evaluate() || action.is_credential_class();
         let started = Instant::now();
-        let payload = Self::redacted_payload(action);
+        let payload = Self::redacted_payload(action, actor_label.starts_with("human/"));
         let args_hash = sha256_hex(&payload.to_string());
         let origin = rec
             .current_url
@@ -1995,6 +3046,7 @@ where
                 return self
                     .deny(
                         actor,
+                        actor_label,
                         session_id,
                         kind,
                         &payload,
@@ -2023,6 +3075,7 @@ where
                     return self
                         .deny(
                             actor,
+                            actor_label,
                             session_id,
                             kind,
                             &payload,
@@ -2061,6 +3114,7 @@ where
                 return self
                     .deny(
                         actor,
+                        actor_label,
                         session_id,
                         kind,
                         &payload,
@@ -2155,6 +3209,7 @@ where
             serde_json::json!({
                 "session_id": session_id,
                 "action": kind,
+                "actor": actor_label,
                 "origin": origin,
                 "grant": basis,
                 "args_hash": args_hash,
@@ -2172,7 +3227,7 @@ where
             &args_hash,
             &result,
             &scopes_used,
-            &actor.id,
+            actor_label,
             now,
             rec,
         )
@@ -2219,6 +3274,7 @@ where
             return self
                 .deny(
                     actor,
+                    &actor.id,
                     session_id,
                     kind,
                     payload,
@@ -2320,6 +3376,7 @@ where
             return self
                 .deny(
                     actor,
+                    &actor.id,
                     session_id,
                     kind,
                     payload,
@@ -2354,6 +3411,7 @@ where
             return self
                 .deny(
                     actor,
+                    &actor.id,
                     session_id,
                     kind,
                     payload,
@@ -2396,6 +3454,7 @@ where
                 return self
                     .deny(
                         actor,
+                        &actor.id,
                         session_id,
                         kind,
                         payload,
@@ -2416,6 +3475,7 @@ where
             return self
                 .deny(
                     actor,
+                    &actor.id,
                     session_id,
                     kind,
                     payload,
@@ -2504,6 +3564,7 @@ where
     async fn deny(
         &self,
         actor: &Principal,
+        actor_label: &str,
         session_id: &str,
         kind: &str,
         payload: &serde_json::Value,
@@ -2534,6 +3595,7 @@ where
             serde_json::json!({
                 "session_id": session_id,
                 "action": kind,
+                "actor": actor_label,
                 "origin": origin,
                 "grant": "none",
                 "args_hash": args_hash,
@@ -2551,7 +3613,7 @@ where
             args_hash,
             &result,
             &[],
-            &actor.id,
+            actor_label,
             now,
             rec,
         )
@@ -2968,6 +4030,82 @@ where
     ) -> Result<nyx_iface::SessionSummary, SessionError> {
         self.close_session(principal, session_id, req).await
     }
+    async fn list_sessions(
+        &self,
+        principal: &Principal,
+    ) -> Result<Vec<nyx_iface::SessionInfo>, SessionError> {
+        self.list_sessions(principal).await
+    }
+    async fn issue_view_ticket(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+    ) -> Result<IssuedViewTicket, SessionError> {
+        self.issue_view_ticket(principal, session_id).await
+    }
+    async fn consume_view_ticket(
+        &self,
+        ticket: &str,
+        session_id: &str,
+    ) -> Result<Principal, SessionError> {
+        self.consume_view_ticket(ticket, session_id).await
+    }
+    async fn start_view(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+    ) -> Result<(), SessionError> {
+        self.start_view(principal, session_id).await
+    }
+    async fn next_view_frame(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+    ) -> Result<Option<nyx_render::ScreencastFrame>, SessionError> {
+        self.next_view_frame(principal, session_id).await
+    }
+    async fn ack_view_frame(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        frame_id: u64,
+    ) -> Result<(), SessionError> {
+        self.ack_view_frame(principal, session_id, frame_id).await
+    }
+    async fn stop_view(&self, principal: &Principal, session_id: &str) -> Result<(), SessionError> {
+        self.stop_view(principal, session_id).await
+    }
+    async fn takeover_acquire(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+    ) -> Result<nyx_iface::InputOwnerInfo, SessionError> {
+        self.takeover_acquire(principal, session_id).await
+    }
+    async fn takeover_release(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+    ) -> Result<nyx_iface::InputOwnerInfo, SessionError> {
+        self.takeover_release(principal, session_id).await
+    }
+    async fn human_action(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        action: &SessionAction,
+    ) -> Result<ActionResult, SessionError> {
+        self.human_action(principal, session_id, action).await
+    }
+    async fn snapshot_bytes(
+        &self,
+        principal: &Principal,
+        session_id: &str,
+        snapshot_id: &str,
+    ) -> Result<Vec<u8>, SessionError> {
+        self.snapshot_bytes(principal, session_id, snapshot_id)
+            .await
+    }
 }
 
 /// Extract `(target, alias, key)` from a credential-class action
@@ -3079,5 +4217,39 @@ fn redact_fill_value(v: &mut serde_json::Value) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod live_view_unit_tests {
+    use super::*;
+
+    /// Batch 5 ticket review record pins: 32-byte (256-bit) tickets,
+    /// hash-only storage keys, 60 s TTL, 120 s input idle timeout.
+    #[test]
+    fn ticket_mint_is_32_byte_hash_only_with_pinned_ttls() {
+        let (ticket, hash) = mint_view_ticket();
+        assert_eq!(ticket.len(), 64);
+        assert!(ticket.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(hash, sha256_hex(&ticket));
+        assert_ne!(hash, ticket);
+        // Distinct mints differ (CSPRNG).
+        let (ticket2, _) = mint_view_ticket();
+        assert_ne!(ticket, ticket2);
+        assert_eq!(VIEW_TICKET_TTL_S, 60);
+        assert_eq!(HUMAN_INPUT_IDLE_TIMEOUT_S, 120);
+        assert_eq!(
+            SessionConfig::default().human_input_idle_timeout_s,
+            HUMAN_INPUT_IDLE_TIMEOUT_S
+        );
+        // The stored record has no field that can hold the raw ticket:
+        // its Debug rendering cannot contain the minted ticket string.
+        let record = ViewTicketRecord {
+            session_id: "ses_x".to_string(),
+            principal_id: "prn_x".to_string(),
+            expires_at: 1,
+            used: false,
+        };
+        assert!(!format!("{record:?}").contains(&ticket));
     }
 }
