@@ -84,6 +84,44 @@ vars) for S3-compatible blob storage; `nyx doctor` reports the
 selected pairing. See `docs/phase2/PHASE2.md` §Batch 5 for the full
 env reference.
 
+## LLM (BYO endpoint, opt-in)
+
+`answer` and the `llm:` extraction strategy are **off unless you
+configure your own endpoint** — Nyx ships no default endpoint and
+no keys. Configure in `~/.nyx/nyx.toml`:
+
+```toml
+[llm]
+provider = "openai-compat"   # or "ollama"
+base_url = "https://your-gateway.example/v1"
+model = "your-model"
+# api_key is read from NYX_LLM_API_KEY when set (preferred);
+# an api_key = "..." line here also works but env is safer.
+```
+
+Environment overrides (win over the file): `NYX_LLM_PROVIDER`,
+`NYX_LLM_BASE_URL`, `NYX_LLM_MODEL`, `NYX_LLM_API_KEY`,
+`NYX_LLM_TIMEOUT_SECS` (default 120, ceiling 600),
+`NYX_LLM_CONNECT_TIMEOUT_SECS` (default 10, ceiling 60).
+
+Rules that keep this safe by construction:
+
+- Keys come **only** from the config file or env — never from
+  MCP/REST request bodies (those types have no key field at all),
+  and keys are never logged, audited, or shown by `nyx doctor`
+  (doctor shows provider, endpoint host, and model only).
+- Endpoints must be `https`, except loopback `http` for a local
+  Ollama (`http://127.0.0.1:11434`). This is checked at startup.
+  Redirects to a different host are refused.
+- Page content sent to your endpoint is the operator's explicit
+  choice: configuring an endpoint means your pages go there.
+  Callers additionally need the `llm:egress` grant scope, and
+  every call is budget-checked (`llm_calls_per_day` /
+  `llm_tokens_per_day`) with provider-reported usage
+  authoritative. `nyx doctor` reports whether an LLM is
+  configured. See `docs/phase3/PHASE3.md` §Batch 4 status for the
+  full semantics.
+
 ## Licence
 
 Apache-2.0 — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). No CLA, ever
