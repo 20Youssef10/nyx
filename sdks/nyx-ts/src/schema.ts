@@ -55,6 +55,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/answer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /v1/answer` (scope `llm:egress`, FR-19 Batch 4): cited
+         *     answer over the caller's own snapshots. The jobs service
+         *     re-gates `llm:egress` fail-closed with audit before any
+         *     network call; foreign snapshot refs are 404 not-found.
+         */
+        post: operations["answer_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/artifacts/{snapshot_id}/screenshot": {
         parameters: {
             query?: never;
@@ -718,6 +740,63 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
+         * @description `answer` request (FR-19, Batch 4): a question over the
+         *     caller's **own** snapshots (plus an optional single URL
+         *     resolved against the caller's corpus, or a dataset whose
+         *     items supply the snapshots). Foreign or unknown snapshot
+         *     references surface as not-found, never as another principal's
+         *     content.
+         *
+         *     `deny_unknown_fields` is load-bearing: there is deliberately
+         *     no key/provider/model field — LLM configuration comes only
+         *     from operator config (`nyx.toml [llm]` / `NYX_LLM_*` env), so a
+         *     request carrying e.g. `api_key` is rejected at parse, by
+         *     construction.
+         */
+        AnswerRequest: {
+            /** @description Optional dataset whose items supply the source snapshots. */
+            dataset?: string | null;
+            /** @description Question to answer from the supplied pages. */
+            question: string;
+            /** @description Snapshot ids (own-corpus only; Phase 2 MF-2 scoping). */
+            snapshot_ids?: string[];
+            /**
+             * @description Optional single source URL, resolved against snapshots in
+             *     the caller's corpus.
+             */
+            url?: string | null;
+        };
+        /**
+         * @description `answer` result (architecture §5.3): markdown answer text with
+         *     validated `[n]` citations, or a refusal (`refused: true`, the
+         *     fixed "not found in these pages" text — a 200 data result,
+         *     never confabulation, and no LLM call was made).
+         */
+        AnswerResult: {
+            /** @description Answer markdown (unresolved `[n]` markers stripped). */
+            answer: string;
+            /** @description Validated citations, in first-appearance order. */
+            citations?: components["schemas"]["Citation"][];
+            /**
+             * Format: int64
+             * @description Count of unresolved `[n]` markers stripped post-generation.
+             */
+            citations_dropped?: number;
+            llm_usage?: components["schemas"]["LlmUsageSummary"] | null;
+            /** @description True when an LLM call was made for this answer. */
+            llm_used?: boolean;
+            /**
+             * @description True when retrieval found insufficient evidence; `answer`
+             *     is the fixed refusal text and no LLM call was made.
+             */
+            refused?: boolean;
+            /**
+             * @description Always `untrusted_web_content`: page-derived text is data,
+             *     never authority.
+             */
+            source_trust: string;
+        };
+        /**
          * @description Condition for an `assert` action (failure hard-stops a script batch;
          *     the session itself stays resumable).
          */
@@ -744,6 +823,19 @@ export interface components {
         Budget: {
             /**
              * Format: int64
+             * @description Maximum LLM calls per day (`llm_calls_per_day`, Batch 4),
+             *     when bounded. Additive: absent on pre-Batch 4 principals.
+             */
+            llm_calls_per_day?: number | null;
+            /**
+             * Format: int64
+             * @description Maximum LLM tokens per day (provider-reported, Batch 4),
+             *     when bounded. Estimates reserve against this cap pre-flight;
+             *     reported actuals settle it.
+             */
+            llm_tokens_per_day?: number | null;
+            /**
+             * Format: int64
              * @description Maximum pages per day, when bounded.
              */
             max_pages_per_day?: number | null;
@@ -758,6 +850,26 @@ export interface components {
          * @enum {string}
          */
         CacheMode: "use" | "revalidate" | "fresh";
+        /**
+         * @description One validated citation in an answer: the `[n]` marker was
+         *     checked against the retrieved chunk set before shipping.
+         */
+        Citation: {
+            /**
+             * @description Chunk anchor: `chunk-<index>@<start_char>-<end_char>`
+             *     within the snapshot's extracted text.
+             */
+            chunk_anchor: string;
+            /**
+             * Format: int32
+             * @description Marker number as it appears in the answer text (`[n]`).
+             */
+            n: number;
+            /** @description Snapshot the cited chunk came from. */
+            snapshot_id: string;
+            /** @description URL of that snapshot. */
+            url: string;
+        };
         /**
          * @description Click dispatch mode.
          * @enum {string}
@@ -1184,6 +1296,40 @@ export interface components {
             /** @description The link URLs (may be truncated by policy). */
             items?: string[];
         };
+        /**
+         * @description Token accounting for one `answer`/LLM step (FR-17): reported
+         *     figures are provider-reported and authoritative; `reported`
+         *     false means the provider returned no usage and the figures
+         *     are `None` (never silently estimated-as-actual).
+         */
+        LlmUsageSummary: {
+            /**
+             * Format: int64
+             * @description Provider-reported completion tokens, when reported.
+             */
+            completion_tokens?: number | null;
+            /**
+             * Format: int64
+             * @description Pre-flight estimate reserved for the call (planning only).
+             */
+            estimated_tokens: number;
+            /** @description Model that produced the completion. */
+            model: string;
+            /**
+             * Format: int64
+             * @description Provider-reported prompt tokens, when reported.
+             */
+            prompt_tokens?: number | null;
+            /** @description Provider id (`openai-compat` | `ollama` | …). */
+            provider: string;
+            /** @description True iff usage was provider-reported. */
+            reported: boolean;
+            /**
+             * Format: int64
+             * @description Provider-reported total tokens, when reported.
+             */
+            total_tokens?: number | null;
+        };
         /** @description `map` request: URL → link graph without bodies. */
         MapRequest: {
             /** @description Optional glob filters applied to discovered links. */
@@ -1319,6 +1465,12 @@ export interface components {
              * @description Confidence in `[0, 1]`.
              */
             confidence: number;
+            /**
+             * @description LLM model that produced the record (Batch 4 `llm:` rung;
+             *     absent for deterministic strategies). Such records are
+             *     excluded from determinism claims.
+             */
+            model?: string | null;
             /**
              * @description Pinned recipe hash (`sha256:…`) when the `heuristic` rung
              *     applied a recipe (Batch 3). Additive: absent for every
@@ -1912,6 +2064,75 @@ export interface operations {
             };
             /** @description Error */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    answer_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AnswerRequest"];
+            };
+        };
+        responses: {
+            /** @description Cited answer (or refusal data result) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnswerResult"];
+                };
+            };
+            /** @description Error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Error */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

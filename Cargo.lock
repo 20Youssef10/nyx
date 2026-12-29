@@ -1764,6 +1764,7 @@ dependencies = [
  "nyx-fetch",
  "nyx-iface",
  "nyx-jobs",
+ "nyx-llm",
  "nyx-mcp",
  "nyx-render",
  "nyx-server",
@@ -1795,13 +1796,16 @@ dependencies = [
 name = "nyx-extract"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "ego-tree",
  "nyx-iface",
+ "nyx-llm",
  "nyx-plugin-api",
  "scraper",
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
 ]
 
 [[package]]
@@ -1836,6 +1840,7 @@ dependencies = [
  "nyx-extract",
  "nyx-fetch",
  "nyx-iface",
+ "nyx-llm",
  "nyx-store",
  "parquet",
  "rand 0.10.5",
@@ -1844,6 +1849,18 @@ dependencies = [
  "sha2",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "nyx-llm"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "nyx-iface",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

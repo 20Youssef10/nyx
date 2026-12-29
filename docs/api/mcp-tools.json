@@ -2266,6 +2266,24 @@
                 ],
                 "format": "uint64",
                 "minimum": 0
+              },
+              "llm_calls_per_day": {
+                "description": "Maximum LLM calls per day (`llm_calls_per_day`, Batch 4),\nwhen bounded. Additive: absent on pre-Batch 4 principals.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint64",
+                "minimum": 0
+              },
+              "llm_tokens_per_day": {
+                "description": "Maximum LLM tokens per day (provider-reported, Batch 4),\nwhen bounded. Estimates reserve against this cap pre-flight;\nreported actuals settle it.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint64",
+                "minimum": 0
               }
             }
           }
@@ -2343,15 +2361,31 @@
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "AnswerParams",
-        "description": "`answer` parameters (Phase 3 implementation; always advertised).",
+        "description": "`answer` parameters (Batch 4: real service; always advertised).\n`deny_unknown_fields` is load-bearing — there is no key,\nprovider, or model field: LLM configuration comes only from\noperator config, never from MCP parameters.",
         "type": "object",
         "properties": {
           "question": {
             "description": "Question to answer from the page(s).",
             "type": "string"
           },
+          "snapshot_ids": {
+            "description": "Snapshot ids in the caller's own corpus.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
           "url": {
-            "description": "Optional source URL.",
+            "description": "Optional single source URL (resolved in caller's corpus).",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "dataset": {
+            "description": "Optional dataset whose items supply the snapshots.",
             "type": [
               "string",
               "null"
@@ -2359,6 +2393,7 @@
             "default": null
           }
         },
+        "additionalProperties": false,
         "required": [
           "question"
         ]

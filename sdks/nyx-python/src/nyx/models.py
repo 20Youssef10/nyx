@@ -8,6 +8,14 @@ from enum import Enum
 from typing import Any, TypeAlias
 
 
+@dataclass
+class AnswerRequest:
+    question: str
+    dataset: str | None = None
+    snapshot_ids: list[str] | None = None
+    url: str | None = None
+
+
 class Kind(Enum):
     selector_visible = 'selector_visible'
 
@@ -34,6 +42,8 @@ class AssertCondition3:
 
 @dataclass
 class Budget:
+    llm_calls_per_day: int | None = None
+    llm_tokens_per_day: int | None = None
     max_pages_per_day: int | None = None
     max_requests_per_day: int | None = None
 
@@ -42,6 +52,14 @@ class CacheMode(Enum):
     use = 'use'
     revalidate = 'revalidate'
     fresh = 'fresh'
+
+
+@dataclass
+class Citation:
+    chunk_anchor: str
+    n: int
+    snapshot_id: str
+    url: str
 
 
 class ClickMode(Enum):
@@ -249,6 +267,17 @@ class LinksInfo:
 
 
 @dataclass
+class LlmUsageSummary:
+    estimated_tokens: int
+    model: str
+    provider: str
+    reported: bool
+    completion_tokens: int | None = None
+    prompt_tokens: int | None = None
+    total_tokens: int | None = None
+
+
+@dataclass
 class MapRequest:
     url: str
     include: list[str] | None = None
@@ -356,6 +385,7 @@ class ProfileGrantRequest:
 class Provenance:
     confidence: float
     strategy: str
+    model: str | None = None
     recipe_hash: str | None = None
     selector: str | None = None
 
@@ -742,6 +772,17 @@ class WebhookRegistration:
     id: str
     url: str
     enabled: bool | None = None
+
+
+@dataclass
+class AnswerResult:
+    answer: str
+    source_trust: str
+    citations: list[Citation] | None = None
+    citations_dropped: int | None = None
+    llm_usage: LlmUsageSummary | None = None
+    llm_used: bool | None = None
+    refused: bool | None = None
 
 
 @dataclass

@@ -72,6 +72,85 @@
         }
       }
     },
+    "/v1/answer": {
+      "post": {
+        "tags": [],
+        "summary": "`POST /v1/answer` (scope `llm:egress`, FR-19 Batch 4): cited\nanswer over the caller's own snapshots. The jobs service\nre-gates `llm:egress` fail-closed with audit before any\nnetwork call; foreign snapshot refs are 404 not-found.",
+        "operationId": "answer_handler",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnswerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Cited answer (or refusal data result)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnswerResult"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/artifacts/{snapshot_id}/screenshot": {
       "get": {
         "tags": [],
@@ -2333,6 +2412,91 @@
   },
   "components": {
     "schemas": {
+      "AnswerRequest": {
+        "type": "object",
+        "description": "`answer` request (FR-19, Batch 4): a question over the\ncaller's **own** snapshots (plus an optional single URL\nresolved against the caller's corpus, or a dataset whose\nitems supply the snapshots). Foreign or unknown snapshot\nreferences surface as not-found, never as another principal's\ncontent.\n\n`deny_unknown_fields` is load-bearing: there is deliberately\nno key/provider/model field — LLM configuration comes only\nfrom operator config (`nyx.toml [llm]` / `NYX_LLM_*` env), so a\nrequest carrying e.g. `api_key` is rejected at parse, by\nconstruction.",
+        "required": [
+          "question"
+        ],
+        "properties": {
+          "dataset": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional dataset whose items supply the source snapshots."
+          },
+          "question": {
+            "type": "string",
+            "description": "Question to answer from the supplied pages."
+          },
+          "snapshot_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Snapshot ids (own-corpus only; Phase 2 MF-2 scoping)."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional single source URL, resolved against snapshots in\nthe caller's corpus."
+          }
+        },
+        "additionalProperties": false
+      },
+      "AnswerResult": {
+        "type": "object",
+        "description": "`answer` result (architecture §5.3): markdown answer text with\nvalidated `[n]` citations, or a refusal (`refused: true`, the\nfixed \"not found in these pages\" text — a 200 data result,\nnever confabulation, and no LLM call was made).",
+        "required": [
+          "answer",
+          "source_trust"
+        ],
+        "properties": {
+          "answer": {
+            "type": "string",
+            "description": "Answer markdown (unresolved `[n]` markers stripped)."
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Citation"
+            },
+            "description": "Validated citations, in first-appearance order."
+          },
+          "citations_dropped": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Count of unresolved `[n]` markers stripped post-generation.",
+            "minimum": 0
+          },
+          "llm_usage": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LlmUsageSummary",
+                "description": "Token accounting for the call, when one was made."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "llm_used": {
+            "type": "boolean",
+            "description": "True when an LLM call was made for this answer."
+          },
+          "refused": {
+            "type": "boolean",
+            "description": "True when retrieval found insufficient evidence; `answer`\nis the fixed refusal text and no LLM call was made."
+          },
+          "source_trust": {
+            "type": "string",
+            "description": "Always `untrusted_web_content`: page-derived text is data,\nnever authority."
+          }
+        }
+      },
       "AssertCondition": {
         "oneOf": [
           {
@@ -2402,6 +2566,24 @@
         "type": "object",
         "description": "Daily budget caps for a principal (`None` = unlimited for that kind;\nthe owner principal is unlimited by default).",
         "properties": {
+          "llm_calls_per_day": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Maximum LLM calls per day (`llm_calls_per_day`, Batch 4),\nwhen bounded. Additive: absent on pre-Batch 4 principals.",
+            "minimum": 0
+          },
+          "llm_tokens_per_day": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Maximum LLM tokens per day (provider-reported, Batch 4),\nwhen bounded. Estimates reserve against this cap pre-flight;\nreported actuals settle it.",
+            "minimum": 0
+          },
           "max_pages_per_day": {
             "type": [
               "integer",
@@ -2430,6 +2612,36 @@
           "revalidate",
           "fresh"
         ]
+      },
+      "Citation": {
+        "type": "object",
+        "description": "One validated citation in an answer: the `[n]` marker was\nchecked against the retrieved chunk set before shipping.",
+        "required": [
+          "n",
+          "snapshot_id",
+          "url",
+          "chunk_anchor"
+        ],
+        "properties": {
+          "chunk_anchor": {
+            "type": "string",
+            "description": "Chunk anchor: `chunk-<index>@<start_char>-<end_char>`\nwithin the snapshot's extracted text."
+          },
+          "n": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Marker number as it appears in the answer text (`[n]`).",
+            "minimum": 0
+          },
+          "snapshot_id": {
+            "type": "string",
+            "description": "Snapshot the cited chunk came from."
+          },
+          "url": {
+            "type": "string",
+            "description": "URL of that snapshot."
+          }
+        }
       },
       "ClickMode": {
         "type": "string",
@@ -3353,6 +3565,63 @@
           }
         }
       },
+      "LlmUsageSummary": {
+        "type": "object",
+        "description": "Token accounting for one `answer`/LLM step (FR-17): reported\nfigures are provider-reported and authoritative; `reported`\nfalse means the provider returned no usage and the figures\nare `None` (never silently estimated-as-actual).",
+        "required": [
+          "provider",
+          "model",
+          "reported",
+          "estimated_tokens"
+        ],
+        "properties": {
+          "completion_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Provider-reported completion tokens, when reported.",
+            "minimum": 0
+          },
+          "estimated_tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Pre-flight estimate reserved for the call (planning only).",
+            "minimum": 0
+          },
+          "model": {
+            "type": "string",
+            "description": "Model that produced the completion."
+          },
+          "prompt_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Provider-reported prompt tokens, when reported.",
+            "minimum": 0
+          },
+          "provider": {
+            "type": "string",
+            "description": "Provider id (`openai-compat` | `ollama` | …)."
+          },
+          "reported": {
+            "type": "boolean",
+            "description": "True iff usage was provider-reported."
+          },
+          "total_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Provider-reported total tokens, when reported.",
+            "minimum": 0
+          }
+        }
+      },
       "MapRequest": {
         "type": "object",
         "description": "`map` request: URL → link graph without bodies.",
@@ -3698,6 +3967,13 @@
             "type": "number",
             "format": "double",
             "description": "Confidence in `[0, 1]`."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "LLM model that produced the record (Batch 4 `llm:` rung;\nabsent for deterministic strategies). Such records are\nexcluded from determinism claims."
           },
           "recipe_hash": {
             "type": [
