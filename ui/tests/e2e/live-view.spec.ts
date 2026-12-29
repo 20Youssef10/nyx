@@ -57,9 +57,24 @@ test("live view: ticketed frames, takeover input, release; or honest degradation
   }
 
   // Live: frame count keeps increasing under ack flow control.
+  // Screencast only emits on change, so drive a DOM mutation via the
+  // session API between polls (the R12 stimulus shape).
   await expect
     .poll(
       async () => {
+        await page.request
+          .post(`/v1/sessions/${sid}/actions`, {
+            data: {
+              actions: [
+                {
+                  type: "evaluate",
+                  script:
+                    "(()=>{const d=document.createElement('div');d.textContent='mutation';document.body.appendChild(d);return 'ok';})()",
+                },
+              ],
+            },
+          })
+          .catch(() => undefined);
         const text = (await page.getByTestId("liveview-frame-count").textContent()) ?? "0";
         return Number.parseInt(text.replace(/\D/g, ""), 10) || 0;
       },
