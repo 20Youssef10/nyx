@@ -1439,6 +1439,30 @@ compile→clippy→test frontier, no oscillation); 10 group A
 (alias+store+freeze+harness); 11 Item 5; 12 Item 5 fix; 13 gen
 harvest; 14 this docs entry. 14 pushes total.
 
+> **Correction note (29 December 2026, Batch 4 Step 0 — appended,
+> not rewritten).** The QA Batch 3 delta review
+> ([`reviews/qa-batch3-delta.md`](reviews/qa-batch3-delta.md))
+> verified the Batch 3 run log's mechanism (named root cause per
+> push, run IDs traced on GitHub) but contradicted its arithmetic:
+> `c1a3a8b..77452bb` contains **39 commits**, not the "14 pushes
+> total" stated above — several enumerated pushes bundled multiple
+> commits, and the Item 1 CI cascade alone is 7 pushes on top of the
+> initial Item 1 push. The corrected figure (39 commits in range)
+> governs; the per-push named-root-cause chain above is retained
+> unchanged. The security Batch 3 delta review
+> ([`reviews/security-batch3-delta.md`](reviews/security-batch3-delta.md))
+> signs off Batch 3 (**YES**) and clears Batch 4 entry with the
+> inherited conditions recorded there: `llm:` egress only behind
+> `llm:egress` + token budgets with provider-reported usage
+> authoritative; page content in prompts stays
+> `untrusted_web_content` data; and the semantic rung
+> password-input exclusion (§5 of that review) lands before LLM
+> prompts consume extractions (Batch 4 entry condition B4-E1).
+> QA likewise verifies the frozen F1 evidence as worded (245/0/0,
+> invented 0 on the frozen suite as defined; criterion-1 discharge
+> remains Batch 6 arbitration). Both reviews are committed with
+> this note; F-1/F1 numbering is unchanged. No history rewritten.
+
 **Residuals carried.** (a) Recipe *application* on the REST/MCP
 extract surfaces is not yet wired: `strategy:"heuristic"` there
 honestly returns `configuration_required` (no recipe parameter
