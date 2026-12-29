@@ -1642,6 +1642,112 @@ fn default_recall_limit() -> u32 {
     20
 }
 
+/// `answer` request (FR-19, Batch 4): a question over the
+/// caller's **own** snapshots (plus an optional single URL
+/// resolved against the caller's corpus, or a dataset whose
+/// items supply the snapshots). Foreign or unknown snapshot
+/// references surface as not-found, never as another principal's
+/// content.
+///
+/// `deny_unknown_fields` is load-bearing: there is deliberately
+/// no key/provider/model field — LLM configuration comes only
+/// from operator config (`nyx.toml [llm]` / `NYX_LLM_*` env), so a
+/// request carrying e.g. `api_key` is rejected at parse, by
+/// construction.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AnswerRequest {
+    /// Question to answer from the supplied pages.
+    pub question: String,
+    /// Snapshot ids (own-corpus only; Phase 2 MF-2 scoping).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshot_ids: Vec<String>,
+    /// Optional single source URL, resolved against snapshots in
+    /// the caller's corpus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Optional dataset whose items supply the source snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<String>,
+}
+
+/// One validated citation in an answer: the `[n]` marker was
+/// checked against the retrieved chunk set before shipping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct Citation {
+    /// Marker number as it appears in the answer text (`[n]`).
+    pub n: u32,
+    /// Snapshot the cited chunk came from.
+    pub snapshot_id: String,
+    /// URL of that snapshot.
+    pub url: String,
+    /// Chunk anchor: `chunk-<index>@<start_char>-<end_char>`
+    /// within the snapshot's extracted text.
+    pub chunk_anchor: String,
+}
+
+/// Token accounting for one `answer`/LLM step (FR-17): reported
+/// figures are provider-reported and authoritative; `reported`
+/// false means the provider returned no usage and the figures
+/// are `None` (never silently estimated-as-actual).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LlmUsageSummary {
+    /// Provider id (`openai-compat` | `ollama` | …).
+    pub provider: String,
+    /// Model that produced the completion.
+    pub model: String,
+    /// Provider-reported prompt tokens, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    /// Provider-reported completion tokens, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+    /// Provider-reported total tokens, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    /// True iff usage was provider-reported.
+    pub reported: bool,
+    /// Pre-flight estimate reserved for the call (planning only).
+    pub estimated_tokens: u64,
+}
+
+/// `answer` result (architecture §5.3): markdown answer text with
+/// validated `[n]` citations, or a refusal (`refused: true`, the
+/// fixed "not found in these pages" text — a 200 data result,
+/// never confabulation, and no LLM call was made).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AnswerResult {
+    /// Answer markdown (unresolved `[n]` markers stripped).
+    pub answer: String,
+    /// Validated citations, in first-appearance order.
+    #[serde(default)]
+    pub citations: Vec<Citation>,
+    /// Count of unresolved `[n]` markers stripped post-generation.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub citations_dropped: u64,
+    /// True when retrieval found insufficient evidence; `answer`
+    /// is the fixed refusal text and no LLM call was made.
+    #[serde(default)]
+    pub refused: bool,
+    /// Always `untrusted_web_content`: page-derived text is data,
+    /// never authority.
+    pub source_trust: String,
+    /// True when an LLM call was made for this answer.
+    #[serde(default)]
+    pub llm_used: bool,
+    /// Token accounting for the call, when one was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_usage: Option<LlmUsageSummary>,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// `recall` request (FR-47, api-spec §3.5): synchronous search over the
 /// caller's **own** snapshot/dataset corpus — never a web search.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

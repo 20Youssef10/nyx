@@ -25,6 +25,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+pub mod chunk;
+pub use chunk::{chunk_text, TextChunk};
+
 use ego_tree::NodeRef;
 use scraper::{Html, Node, Selector};
 use sha2::{Digest, Sha256};

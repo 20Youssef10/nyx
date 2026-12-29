@@ -23,8 +23,10 @@ use serde_json::Value;
 /// Crate name, for diagnostics wiring.
 pub const CRATE_NAME: &str = "nyx-jobs";
 
+pub mod answer;
 pub mod export;
 pub mod recall;
+pub use answer::AnswerError;
 pub mod reprocess;
 pub mod scrape;
 pub mod webhooks;
@@ -284,6 +286,9 @@ pub struct JobService<S: StateStore + AuthStore + Clone + Send + Sync + 'static 
     auth: Arc<PrincipalService<S>>,
     transport: Arc<dyn webhooks::WebhookTransport>,
     dispatch_cfg: webhooks::DispatchConfig,
+    /// Injected BYO LLM provider (Batch 4): `None` = unconfigured,
+    /// surfaces answer/llm: honestly `configuration_required`.
+    llm_provider: Option<Arc<dyn nyx_llm::LlmProvider>>,
 }
 
 impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
@@ -295,7 +300,20 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
             auth,
             transport: Arc::new(webhooks::ReqwestTransport),
             dispatch_cfg: webhooks::DispatchConfig::default(),
+            llm_provider: None,
         }
+    }
+
+    /// Inject (or clear) the BYO LLM provider built from operator
+    /// config. Surfaces call this once at startup when
+    /// `nyx.toml [llm]`/`NYX_LLM_*` resolve to a provider.
+    pub fn set_llm_provider(&mut self, provider: Option<Arc<dyn nyx_llm::LlmProvider>>) {
+        self.llm_provider = provider;
+    }
+
+    /// The injected LLM provider, when configured.
+    pub fn llm_provider(&self) -> Option<Arc<dyn nyx_llm::LlmProvider>> {
+        self.llm_provider.clone()
     }
 
     /// Build with an injected webhook transport + dispatch config
@@ -311,6 +329,7 @@ impl<S: StateStore + AuthStore + Clone + Send + Sync + 'static> JobService<S> {
             auth,
             transport,
             dispatch_cfg,
+            llm_provider: None,
         }
     }
 

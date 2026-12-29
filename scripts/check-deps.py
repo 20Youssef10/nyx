@@ -54,6 +54,9 @@ ALLOWED: dict[str, set[str]] = {
         "nyx-crawl",
         "nyx-fetch",
         "nyx-extract",
+        # Batch 4: answer service + llm: rung compose the provider
+        # trait (budgets/audit stay in jobs/auth).
+        "nyx-llm",
     },
     "nyx-auth": {"nyx-store", "nyx-iface"},
     # Phase 3 Batch 1: nyx-session is the platform session service
