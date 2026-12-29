@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt as _};
+use futures_util::{SinkExt, StreamExt};
 use nyx_iface::{Budget, CreatePrincipalRequest, Principal, PrincipalKind, Target};
 use nyx_session::{
     AuditSink, PrincipalAuditSink, SessionConfig, SessionDriver, SessionDriverFactory,

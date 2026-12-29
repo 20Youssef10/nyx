@@ -184,6 +184,13 @@ class FillValue3:
 FillValue: TypeAlias = FillValue1 | FillValue2 | FillValue3
 
 
+@dataclass
+class InputOwnerInfo:
+    owner: str
+    principal_id: str | None = None
+    since: str | None = None
+
+
 class Event(Enum):
     page = 'page'
 
@@ -720,6 +727,13 @@ class VaultSecretSetRequest:
     key: str
     origins: list[str]
     value: str
+
+
+@dataclass
+class ViewTicketIssue:
+    expires_at: str
+    ticket: str
+    ws_url: str
 
 
 class Kind19(Enum):

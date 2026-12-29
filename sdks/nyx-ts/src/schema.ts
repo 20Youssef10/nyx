@@ -598,7 +598,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** REST `GET /v1/sessions` — the caller's live sessions (Studio picker). */
+        get: operations["sessions_list"];
         put?: never;
         /** REST `POST /v1/sessions`. */
         post: operations["sessions_create"];
@@ -636,6 +637,89 @@ export interface paths {
         put?: never;
         /** REST `POST /v1/sessions/{id}/close`. */
         post: operations["sessions_close"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{id}/release": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * REST `POST /v1/sessions/{id}/release` — release the HITL input
+         *     lease (holder only; audited fail-closed in the session service).
+         */
+        post: operations["sessions_release"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{id}/snapshots/{snapshot_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * REST `GET /v1/sessions/{id}/snapshots/{snapshot_id}` — bytes of a
+         *     session-attributed snapshot (Studio screenshot-poll fallback;
+         *     foreign snapshots are indistinguishable not-found).
+         */
+        get: operations["sessions_snapshot_bytes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{id}/takeover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * REST `POST /v1/sessions/{id}/takeover` — acquire the HITL input
+         *     lease (audited fail-closed in the session service).
+         */
+        post: operations["sessions_takeover"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{id}/view-ticket": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * REST `POST /v1/sessions/{id}/view-ticket` — mint a single-use
+         *     live-view ticket (scope + owner ACL + capability + credentialed
+         *     policy all enforced in the session service before minting;
+         *     audited `session.view.ticket_issue`, ids only).
+         */
+        post: operations["sessions_view_ticket"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1156,6 +1240,19 @@ export interface components {
             key: string;
             /** @enum {string} */
             kind: "credential";
+        };
+        /**
+         * @description Current input-owner lease for a session (Batch 5, architecture
+         *     §6.2): exactly one owner at a time — `agent` (default) or the
+         *     `human` principal holding the HITL takeover lease.
+         */
+        InputOwnerInfo: {
+            /** @description `"agent"` or `"human"`. */
+            owner: string;
+            /** @description Holding principal id when `owner == "human"`. */
+            principal_id?: string | null;
+            /** @description Lease acquisition instant (RFC 3339 UTC) when held by a human. */
+            since?: string | null;
         };
         /** @description One event on the job event stream (api-spec §3.3, §7). */
         JobEvent: {
@@ -1946,6 +2043,26 @@ export interface components {
             origins: string[];
             /** @description Secret value (sealed before it touches the store; never echoed). */
             value: string;
+        };
+        /**
+         * @description Response of `POST /v1/sessions/{id}/view-ticket` (Batch 5,
+         *     architecture §6.1): a short-lived single-use ticket authorising
+         *     one WebSocket live-view connection. The ticket travels only over
+         *     the authenticated ticket-issue response and the WS handshake
+         *     (`Authorization: Bearer` preferred, `Sec-WebSocket-Protocol`
+         *     fallback) — never in a URL, never logged, never persisted (the
+         *     server stores only its sha256, in host memory, 60 s TTL).
+         */
+        ViewTicketIssue: {
+            /** @description Ticket expiry (RFC 3339 UTC). */
+            expires_at: string;
+            /** @description Single-use view ticket (32 random bytes, hex-encoded). */
+            ticket: string;
+            /**
+             * @description WebSocket URL template for the view socket (same-origin,
+             *     path-only — the ticket is never placed in it).
+             */
+            ws_url: string;
         };
         /** @description What `wait_for` waits for. */
         WaitSpec: {
@@ -3661,6 +3778,35 @@ export interface operations {
             };
         };
     };
+    sessions_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Live sessions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionInfo"][];
+                };
+            };
+            /** @description Sessions not configured on this host */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     sessions_create: {
         parameters: {
             query?: never;
@@ -3783,6 +3929,190 @@ export interface operations {
                 };
             };
             /** @description Sessions not configured on this host */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    sessions_release: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Input owner after release */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InputOwnerInfo"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Input owned by another human */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Sessions not configured on this host */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    sessions_snapshot_bytes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier */
+                id: string;
+                /** @description Snapshot identifier */
+                snapshot_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Snapshot bytes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/png": unknown;
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Sessions not configured on this host */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    sessions_takeover: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Input owner after takeover */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InputOwnerInfo"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Input owned by another human or an agent batch is running */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Sessions not configured on this host */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    sessions_view_ticket: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description View ticket issued */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ViewTicketIssue"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Live view not available (screencast unsupported or sessions not configured) */
             503: {
                 headers: {
                     [name: string]: unknown;

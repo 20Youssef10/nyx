@@ -1925,6 +1925,36 @@
       }
     },
     "/v1/sessions": {
+      "get": {
+        "tags": [],
+        "summary": "REST `GET /v1/sessions` — the caller's live sessions (Studio picker).",
+        "operationId": "sessions_list",
+        "responses": {
+          "200": {
+            "description": "Live sessions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SessionInfo"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Sessions not configured on this host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
       "post": {
         "tags": [],
         "summary": "REST `POST /v1/sessions`.",
@@ -2080,6 +2110,231 @@
           },
           "503": {
             "description": "Sessions not configured on this host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/release": {
+      "post": {
+        "tags": [],
+        "summary": "REST `POST /v1/sessions/{id}/release` — release the HITL input\nlease (holder only; audited fail-closed in the session service).",
+        "operationId": "sessions_release",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Session identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Input owner after release",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InputOwnerInfo"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Input owned by another human",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Sessions not configured on this host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/snapshots/{snapshot_id}": {
+      "get": {
+        "tags": [],
+        "summary": "REST `GET /v1/sessions/{id}/snapshots/{snapshot_id}` — bytes of a\nsession-attributed snapshot (Studio screenshot-poll fallback;\nforeign snapshots are indistinguishable not-found).",
+        "operationId": "sessions_snapshot_bytes",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Session identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "snapshot_id",
+            "in": "path",
+            "description": "Snapshot identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Snapshot bytes",
+            "content": {
+              "image/png": {}
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Sessions not configured on this host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/takeover": {
+      "post": {
+        "tags": [],
+        "summary": "REST `POST /v1/sessions/{id}/takeover` — acquire the HITL input\nlease (audited fail-closed in the session service).",
+        "operationId": "sessions_takeover",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Session identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Input owner after takeover",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InputOwnerInfo"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Input owned by another human or an agent batch is running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Sessions not configured on this host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/view-ticket": {
+      "post": {
+        "tags": [],
+        "summary": "REST `POST /v1/sessions/{id}/view-ticket` — mint a single-use\nlive-view ticket (scope + owner ACL + capability + credentialed\npolicy all enforced in the session service before minting;\naudited `session.view.ticket_issue`, ids only).",
+        "operationId": "sessions_view_ticket",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Session identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "View ticket issued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ViewTicketIssue"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Live view not available (screencast unsupported or sessions not configured)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3274,6 +3529,33 @@
           }
         ],
         "description": "Value source for a `fill` action. Secrets never travel in results,\nlogs, or the ActionLog (redacted before hashing/storing)."
+      },
+      "InputOwnerInfo": {
+        "type": "object",
+        "description": "Current input-owner lease for a session (Batch 5, architecture\n§6.2): exactly one owner at a time — `agent` (default) or the\n`human` principal holding the HITL takeover lease.",
+        "required": [
+          "owner"
+        ],
+        "properties": {
+          "owner": {
+            "type": "string",
+            "description": "`\"agent\"` or `\"human\"`."
+          },
+          "principal_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Holding principal id when `owner == \"human\"`."
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Lease acquisition instant (RFC 3339 UTC) when held by a human."
+          }
+        }
       },
       "JobEvent": {
         "oneOf": [
@@ -5300,6 +5582,29 @@
           "value": {
             "type": "string",
             "description": "Secret value (sealed before it touches the store; never echoed)."
+          }
+        }
+      },
+      "ViewTicketIssue": {
+        "type": "object",
+        "description": "Response of `POST /v1/sessions/{id}/view-ticket` (Batch 5,\narchitecture §6.1): a short-lived single-use ticket authorising\none WebSocket live-view connection. The ticket travels only over\nthe authenticated ticket-issue response and the WS handshake\n(`Authorization: Bearer` preferred, `Sec-WebSocket-Protocol`\nfallback) — never in a URL, never logged, never persisted (the\nserver stores only its sha256, in host memory, 60 s TTL).",
+        "required": [
+          "ticket",
+          "ws_url",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "description": "Ticket expiry (RFC 3339 UTC)."
+          },
+          "ticket": {
+            "type": "string",
+            "description": "Single-use view ticket (32 random bytes, hex-encoded)."
+          },
+          "ws_url": {
+            "type": "string",
+            "description": "WebSocket URL template for the view socket (same-origin,\npath-only — the ticket is never placed in it)."
           }
         }
       },

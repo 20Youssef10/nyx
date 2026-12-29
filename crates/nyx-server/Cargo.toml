@@ -36,6 +36,7 @@ utoipa.workspace = true
 tokio-tungstenite.workspace = true
 reqwest.workspace = true
 nyx-session = { path = "../nyx-session" }
+nyx-render = { path = "../nyx-render" }
 async-trait.workspace = true
 nyx-iface = { path = "../nyx-iface", features = ["utoipa"] }
 serde_json.workspace = true
