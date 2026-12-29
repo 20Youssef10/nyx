@@ -3646,14 +3646,11 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                     // (consumed-or-dropped), then ack the CDP frame.
                     // Slow consumers pause the stream; nothing buffers
                     // unboundedly anywhere in this path.
-                    let acked = loop {
-                        if task_shared.stop.load(Ordering::Relaxed) {
-                            break false;
-                        }
-                        match ack_rx.wait_for(|v| *v == Some(seq)).await {
-                            Ok(_) => break true,
-                            Err(_) => break false, // sender dropped: stopping
-                        }
+                    let acked = if task_shared.stop.load(Ordering::Relaxed) {
+                        false
+                    } else {
+                        // Err only when the sender is dropped (stopping).
+                        ack_rx.wait_for(|v| *v == Some(seq)).await.is_ok()
                     };
                     if !acked {
                         break;
@@ -3669,6 +3666,7 @@ impl BrowserRuntime for ChromiumCdpRuntime {
         }
     }
 
+    #[allow(clippy::manual_async_fn)]
     fn next_screencast_frame(
         &mut self,
     ) -> impl std::future::Future<Output = Result<Option<ScreencastFrame>, RenderError>> + Send
@@ -3686,6 +3684,7 @@ impl BrowserRuntime for ChromiumCdpRuntime {
         }
     }
 
+    #[allow(clippy::manual_async_fn)]
     fn ack_screencast_frame(
         &mut self,
         frame_id: u64,
@@ -3702,6 +3701,7 @@ impl BrowserRuntime for ChromiumCdpRuntime {
         }
     }
 
+    #[allow(clippy::manual_async_fn)]
     fn stop_screencast(
         &mut self,
     ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
@@ -3993,11 +3993,8 @@ mod tests {
         fn capabilities(&self) -> Capabilities {
             Capabilities::default()
         }
-        fn navigate(
-            &mut self,
-            _url: &str,
-        ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
-            async move { Ok(()) }
+        async fn navigate(&mut self, _url: &str) -> Result<(), RenderError> {
+            Ok(())
         }
     }
 
