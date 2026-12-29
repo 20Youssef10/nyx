@@ -74,8 +74,16 @@ jobs:
           NYX_CHROMIUM_NO_SANDBOX=1 \
             cargo test -p nyx-render r12_screencast_probe_pre_registered -- --ignored --nocapture
           RC_R12=$?
-          echo "MAIN_TEST_EXIT=$RC_MAIN ISOLATED_TEST_EXIT=$RC_ISO R1_TEST_EXIT=$RC_R1 R12_TEST_EXIT=$RC_R12"
-          if [ "$RC_MAIN" -ne 0 ] || [ "$RC_ISO" -ne 0 ] || [ "$RC_R1" -ne 0 ] || [ "$RC_R12" -ne 0 ]; then exit 1; fi
+          # Phase 3 Batch 5 screencast contract leg: trait surface over
+          # the proxy-pointed launch (frames, ack flow-control bound,
+          # stop/restart) on the pinned build. Asserts flow/shape only
+          # — the R12 partial-pass envelope (max fps unmeasured) stands.
+          NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
+          NYX_CHROMIUM_NO_SANDBOX=1 \
+            cargo test -p nyx-render screencast_contract_chromium -- --ignored --nocapture
+          RC_SCREENCAST=$?
+          echo "MAIN_TEST_EXIT=$RC_MAIN ISOLATED_TEST_EXIT=$RC_ISO R1_TEST_EXIT=$RC_R1 R12_TEST_EXIT=$RC_R12 SCREENCAST_TEST_EXIT=$RC_SCREENCAST"
+          if [ "$RC_MAIN" -ne 0 ] || [ "$RC_ISO" -ne 0 ] || [ "$RC_R1" -ne 0 ] || [ "$RC_R12" -ne 0 ] || [ "$RC_SCREENCAST" -ne 0 ]; then exit 1; fi
 
       - name: Sandbox-on launch attempt (environment finding, non-blocking)
         if: always()

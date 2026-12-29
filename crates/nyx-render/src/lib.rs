@@ -93,6 +93,60 @@ impl std::fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
+/// Screencast capture configuration above the trait (Batch 5;
+/// architecture §6.1/§7.2). The defaults quote the R12 **partial-pass
+/// measured envelope only** (probe record
+/// `docs/phase3/probe-r12-screencast.md`, run 50024302727): 52
+/// ack-flow-controlled JPEG frames over 65.2 s on pinned Chromium
+/// 159.0.8154.59 under the proxy-pointed launch — 8,452–38,396 bytes
+/// (mean 28,825) at 1280×800, quality 80, every-nth-frame 1. The
+/// measured 0.80 fps was stimulus-bound (one DOM mutation/second);
+/// maximum sustainable fps is unmeasured and unclaimed, and no
+/// 2–5 fps or adaptive-quality claim is made anywhere. The probe's
+/// ≥60-frame bar failed in-log (`R12_VERDICT_FAIL`); partial pass is
+/// the disclosed mapping to the §7.2 criteria, not a probe-bar pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreencastConfig {
+    /// JPEG quality, 0–100 (probe envelope value: 80).
+    pub quality: u8,
+    /// Maximum frame width in pixels (probe cap: 1280).
+    pub max_width: u32,
+    /// Maximum frame height in pixels (probe cap: 800).
+    pub max_height: u32,
+    /// Send every n-th compositor frame (probe value: 1).
+    pub every_nth_frame: u32,
+}
+
+impl Default for ScreencastConfig {
+    fn default() -> Self {
+        ScreencastConfig {
+            quality: 80,
+            max_width: 1280,
+            max_height: 800,
+            every_nth_frame: 1,
+        }
+    }
+}
+
+/// One screencast frame above the trait: opaque JPEG bytes plus a
+/// monotonic sequence id. Frames are page content
+/// (`source_trust: untrusted_web_content` end-to-end): they are data
+/// to render as an image, never markup or instructions. No
+/// wall-clock capture timestamp is claimed — `frame_id` is the
+/// monotonic per-stream sequence (starting at 1), assigned by the
+/// adapter in arrival order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreencastFrame {
+    /// Monotonic per-stream frame sequence (consumer acks this id).
+    pub frame_id: u64,
+    /// JPEG-encoded frame bytes.
+    pub jpeg: Vec<u8>,
+    /// Frame width in pixels (device pixels, metadata when present).
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+}
+
 /// The engine-agnostic browser runtime trait.
 ///
 /// Implementations must state capabilities honestly per browser/version
@@ -286,6 +340,61 @@ pub trait BrowserRuntime {
         _entries: &[nyx_iface::LocalStorageEntry],
     ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
         async move { Err(RenderError::UnsupportedCapability("import_local_storage")) }
+    }
+
+    // --- Screencast (Batch 5; architecture §6.1, probe-gated §7.2) ---
+    // Frame delivery is poll-based (`next_screencast_frame` returns
+    // the latest unconsumed frame, or `None` when none is ready) so
+    // the session layer — which owns and mutates drivers — needs no
+    // channel ownership transfer. Flow control mirrors the CDP
+    // machinery below the trait: the adapter emits at most one
+    // unacknowledged frame at a time (bounded latest-frame slot,
+    // drop-to-latest above it); `ack_screencast_frame` signals
+    // "consumed or deliberately dropped", releasing the next frame.
+    // A consumer that never acks pauses the stream without buffering
+    // growth (the browser itself withholds frames until acked).
+    // `stop_screencast` defaults to a no-op so stop stays idempotent
+    // on adapters that never started; start/next/ack default to
+    // `UnsupportedCapability("screencast")` (the preferred reuse over
+    // a new error variant, architecture §1.1).
+
+    /// Start screencast capture with `cfg`. Idempotent on adapters
+    /// that support it (a second start while running is a no-op).
+    fn start_screencast(
+        &mut self,
+        _cfg: &ScreencastConfig,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("screencast")) }
+    }
+
+    /// Take the latest unconsumed frame, if one is ready (`None` =
+    /// nothing new yet, or the stream is stopped). Taking a frame
+    /// does not ack it: the producer stays paused until
+    /// [`Self::ack_screencast_frame`] for that `frame_id`.
+    fn next_screencast_frame(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Option<ScreencastFrame>, RenderError>> + Send
+    {
+        async move { Err(RenderError::UnsupportedCapability("screencast")) }
+    }
+
+    /// Acknowledge `frame_id` as consumed-or-dropped, releasing the
+    /// next frame. Stale ids (already superseded) are harmless
+    /// no-ops on conforming adapters; consumers ack each frame they
+    /// take (rendered or deliberately dropped).
+    fn ack_screencast_frame(
+        &mut self,
+        _frame_id: u64,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move { Err(RenderError::UnsupportedCapability("screencast")) }
+    }
+
+    /// Stop screencast capture. Idempotent: stopping a stream that
+    /// is not running is `Ok` on every adapter.
+    fn stop_screencast(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move { Ok(()) }
     }
 }
 
@@ -1331,12 +1440,33 @@ pub struct ChromiumCdpRuntime {
     nav_epoch: std::sync::atomic::AtomicU64,
     /// Last dump produced by this runtime (ref resolution source).
     last_dump: std::sync::Arc<std::sync::Mutex<Option<nyx_iface::ElementDump>>>,
+    /// Live screencast stream state (Batch 5): the frame-listener
+    /// task plus the bounded latest-frame slot it feeds. `None` =
+    /// screencast not running. CDP/BiDi types stay inside the task.
+    screencast: Option<ScreencastTask>,
+}
+
+/// Shared screencast producer state (Chromium adapter, below the
+/// trait): latest unconsumed frame + consumer ack signal + stop
+/// flag. Holds at most one unacknowledged frame by construction.
+struct ScreencastShared {
+    latest: std::sync::Mutex<Option<ScreencastFrame>>,
+    ack_tx: tokio::sync::watch::Sender<Option<u64>>,
+    stop: AtomicBool,
+}
+
+struct ScreencastTask {
+    shared: Arc<ScreencastShared>,
+    handle: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for ChromiumCdpRuntime {
     fn drop(&mut self) {
         if let Some(task) = &self.proxy_task {
             task.abort();
+        }
+        if let Some(stream) = &self.screencast {
+            stream.handle.abort();
         }
         #[cfg(target_os = "linux")]
         if let Some(net) = &self.isolated {
@@ -1531,6 +1661,7 @@ impl ChromiumCdpRuntime {
             attached_external: false,
             nav_epoch: std::sync::atomic::AtomicU64::new(0),
             last_dump: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            screencast: None,
         }
     }
 
@@ -1666,6 +1797,9 @@ impl ChromiumCdpRuntime {
             attached_external: true,
             nav_epoch: std::sync::atomic::AtomicU64::new(0),
             last_dump: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            // Attached runtimes never claim screencast (no probe
+            // evidence for foreign endpoints; Batch 5 claim boundary).
+            screencast: None,
         })
     }
 
@@ -2055,6 +2189,9 @@ impl ChromiumCdpRuntime {
             navigate: true,
             input: true,
             screenshot: true,
+            // Managed launch (isolated): same screencast machinery as
+            // the proxy-pointed launch the R12 probe measured.
+            screencast: true,
             // Batch 2: cookie+localStorage storage-state export/import
             // contract-proved in CI (session contract suite).
             profiles: true,
@@ -2166,10 +2303,16 @@ impl ChromiumCdpRuntime {
             // value, wait_for delayed element, PNG screenshot —
             // spike run 49431458593). profiles claimed after the
             // Batch 2 storage-state contract legs passed in CI.
+            // screencast claimed for managed launches only (Batch 5):
+            // the R12 partial-pass probe ran this exact proxy-pointed
+            // launch (run 50024302727) and the Batch 5 contract test
+            // re-proves the trait path on the pinned build; attached
+            // runtimes stay false.
             capabilities: Capabilities {
                 navigate: true,
                 input: true,
                 screenshot: true,
+                screencast: true,
                 profiles: true,
                 ..Capabilities::default()
             },
@@ -2187,6 +2330,7 @@ impl ChromiumCdpRuntime {
             attached_external: false,
             nav_epoch: std::sync::atomic::AtomicU64::new(0),
             last_dump: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            screencast: None,
         })
     }
 
@@ -2235,6 +2379,9 @@ impl ChromiumCdpRuntime {
     /// cleanly (profile-dir persistence legs rely on a real shutdown
     /// so locks flush before a same-dir relaunch).
     pub async fn close(&mut self) -> Result<(), RenderError> {
+        // Stop any live screencast stream first (listener task +
+        // CDP stop, best-effort) so no frame task outlives the page.
+        let _ = <Self as BrowserRuntime>::stop_screencast(self).await;
         if let Some(task) = self.proxy_task.take() {
             task.abort();
         }
@@ -3418,6 +3565,163 @@ impl BrowserRuntime for ChromiumCdpRuntime {
             Ok(())
         }
     }
+
+    fn start_screencast(
+        &mut self,
+        cfg: &ScreencastConfig,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        let cfg = *cfg;
+        async move {
+            if self.screencast.is_some() {
+                return Ok(()); // idempotent start
+            }
+            if self.attached_external {
+                return Err(RenderError::UnsupportedCapability("screencast"));
+            }
+            let page = self
+                .page
+                .clone()
+                .ok_or(RenderError::UnsupportedCapability("screencast"))?;
+            use chromiumoxide::cdp::browser_protocol::page::{
+                EventScreencastFrame, ScreencastFrameAckParams, StartScreencastFormat,
+                StartScreencastParams,
+            };
+            let mut events = page
+                .event_listener::<EventScreencastFrame>()
+                .await
+                .map_err(|e| RenderError::BrowserGone(format!("screencast listener: {e}")))?;
+            // Clamp to sane CDP ranges; defaults are the R12 probe
+            // envelope (quality 80, 1280x800, every-nth 1).
+            page.execute(
+                StartScreencastParams::builder()
+                    .format(StartScreencastFormat::Jpeg)
+                    .quality(i64::from(cfg.quality.clamp(1, 100)))
+                    .max_width(i64::from(cfg.max_width.max(1)))
+                    .max_height(i64::from(cfg.max_height.max(1)))
+                    .every_nth_frame(i64::from(cfg.every_nth_frame.max(1)))
+                    .build(),
+            )
+            .await
+            .map_err(|e| RenderError::BrowserGone(format!("startScreencast: {e}")))?;
+            let (ack_tx, _ack_rx0) = tokio::sync::watch::channel::<Option<u64>>(None);
+            let shared = Arc::new(ScreencastShared {
+                latest: std::sync::Mutex::new(None),
+                ack_tx,
+                stop: AtomicBool::new(false),
+            });
+            let task_shared = Arc::clone(&shared);
+            let task_page = page.clone();
+            let handle = tokio::spawn(async move {
+                let mut ack_rx = task_shared.ack_tx.subscribe();
+                let mut seq: u64 = 0;
+                while !task_shared.stop.load(Ordering::Relaxed) {
+                    let Some(frame) = events.next().await else {
+                        break;
+                    };
+                    seq += 1;
+                    let width = if frame.metadata.device_width > 0.0 {
+                        frame.metadata.device_width.round() as u32
+                    } else {
+                        cfg.max_width.max(1)
+                    };
+                    let height = if frame.metadata.device_height > 0.0 {
+                        frame.metadata.device_height.round() as u32
+                    } else {
+                        cfg.max_height.max(1)
+                    };
+                    // `Binary` decodes the base64 wire form (R12 leg
+                    // measured decoded lengths off the same accessor).
+                    let raw: &[u8] = frame.data.as_ref();
+                    let jpeg: Vec<u8> = raw.to_vec();
+                    *task_shared
+                        .latest
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Some(ScreencastFrame {
+                        frame_id: seq,
+                        jpeg,
+                        width: width.max(1),
+                        height: height.max(1),
+                    });
+                    // Flow control: Chromium withholds further frames
+                    // until this one is acked, so at most one frame is
+                    // ever outstanding. Wait for the consumer ack
+                    // (consumed-or-dropped), then ack the CDP frame.
+                    // Slow consumers pause the stream; nothing buffers
+                    // unboundedly anywhere in this path.
+                    let acked = loop {
+                        if task_shared.stop.load(Ordering::Relaxed) {
+                            break false;
+                        }
+                        match ack_rx.wait_for(|v| *v == Some(seq)).await {
+                            Ok(_) => break true,
+                            Err(_) => break false, // sender dropped: stopping
+                        }
+                    };
+                    if !acked {
+                        break;
+                    }
+                    let _ = task_shared.ack_tx.send(None);
+                    let _ = task_page
+                        .execute(ScreencastFrameAckParams::new(frame.session_id))
+                        .await;
+                }
+            });
+            self.screencast = Some(ScreencastTask { shared, handle });
+            Ok(())
+        }
+    }
+
+    fn next_screencast_frame(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Option<ScreencastFrame>, RenderError>> + Send
+    {
+        async move {
+            let Some(stream) = self.screencast.as_ref() else {
+                return Ok(None);
+            };
+            Ok(stream
+                .shared
+                .latest
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take())
+        }
+    }
+
+    fn ack_screencast_frame(
+        &mut self,
+        frame_id: u64,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move {
+            let Some(stream) = self.screencast.as_ref() else {
+                return Err(RenderError::UnsupportedCapability("screencast"));
+            };
+            // Signals the listener task (consumed-or-dropped). Stale
+            // ids never match the task's outstanding seq and are
+            // inert; the send replaces any prior unconsumed ack.
+            let _ = stream.shared.ack_tx.send(Some(frame_id));
+            Ok(())
+        }
+    }
+
+    fn stop_screencast(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+        async move {
+            let Some(stream) = self.screencast.take() else {
+                return Ok(()); // idempotent stop
+            };
+            stream.shared.stop.store(true, Ordering::Relaxed);
+            stream.handle.abort();
+            // Best-effort CDP stop (the page may already be gone);
+            // the aborted listener task owns no further ack duty.
+            if let Some(page) = self.page.as_ref() {
+                use chromiumoxide::cdp::browser_protocol::page::StopScreencastParams;
+                let _ = page.execute(StopScreencastParams {}).await;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Lowercase hex encoding for sha256 digests (no extra dependency).
@@ -3665,6 +3969,79 @@ mod tests {
         );
     }
 
+    /// ScreencastConfig defaults are the R12 partial-pass measured
+    /// envelope and nothing more (Batch 5 claim boundary): quality
+    /// 80, 1280x800 cap, every-nth-frame 1. No fps knob exists above
+    /// the trait — max sustainable fps was stimulus-bound/unmeasured.
+    #[test]
+    fn screencast_config_defaults_match_r12_probe_envelope() {
+        let cfg = ScreencastConfig::default();
+        assert_eq!(cfg.quality, 80);
+        assert_eq!(cfg.max_width, 1280);
+        assert_eq!(cfg.max_height, 800);
+        assert_eq!(cfg.every_nth_frame, 1);
+    }
+
+    /// An adapter that implements nothing screencast-shaped (the
+    /// Firefox/WebKit posture) gets honest defaults: start/next/ack
+    /// refuse `UnsupportedCapability("screencast")`, stop is an
+    /// idempotent no-op, and no capability is claimed.
+    struct NoopBrowserRuntime;
+
+    impl BrowserRuntime for NoopBrowserRuntime {
+        fn kind(&self) -> BrowserKind {
+            BrowserKind::FirefoxBiDi
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn navigate(
+            &mut self,
+            _url: &str,
+        ) -> impl std::future::Future<Output = Result<(), RenderError>> + Send {
+            async move { Ok(()) }
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_adapter_screencast_defaults_honest() {
+        let mut rt = NoopBrowserRuntime;
+        assert!(!rt.capabilities().screencast);
+        let err = rt
+            .start_screencast(&ScreencastConfig::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RenderError::UnsupportedCapability("screencast")),
+            "got {err:?}"
+        );
+        assert!(matches!(
+            rt.next_screencast_frame().await.unwrap_err(),
+            RenderError::UnsupportedCapability("screencast")
+        ));
+        assert!(matches!(
+            rt.ack_screencast_frame(1).await.unwrap_err(),
+            RenderError::UnsupportedCapability("screencast")
+        ));
+        rt.stop_screencast().await.unwrap();
+        rt.stop_screencast().await.unwrap();
+    }
+
+    /// The unlaunched Chromium adapter claims no screencast and
+    /// refuses honestly; stop stays idempotent.
+    #[tokio::test]
+    async fn unlaunched_chromium_does_not_claim_screencast() {
+        let mut rt = ChromiumCdpRuntime::unlaunched();
+        assert!(!rt.capabilities().screencast);
+        assert!(matches!(
+            rt.start_screencast(&ScreencastConfig::default())
+                .await
+                .unwrap_err(),
+            RenderError::UnsupportedCapability("screencast")
+        ));
+        rt.stop_screencast().await.unwrap();
+    }
+
     fn fake_runtime(
         navigate_claimed: bool,
         proxy_task: Option<tokio::task::JoinHandle<()>>,
@@ -3691,6 +4068,7 @@ mod tests {
             attached_external: false,
             nav_epoch: std::sync::atomic::AtomicU64::new(0),
             last_dump: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            screencast: None,
         }
     }
 
@@ -5395,6 +5773,184 @@ mod tests {
         eprintln!("R12_VERDICT_PASS: sustained ack-flow-controlled screencast frames under proxy-pointed launch");
         drop(events);
         drop(page);
+        rt.close().await.unwrap();
+    }
+
+    /// Poll for the next screencast frame, mutating the fixture DOM
+    /// between polls so the compositor produces frames (the R12
+    /// stimulus shape). Returns `None` at the deadline.
+    async fn poll_screencast_frame(
+        rt: &mut ChromiumCdpRuntime,
+        page: &chromiumoxide::Page,
+        deadline: Instant,
+        seq: &mut u64,
+    ) -> Option<ScreencastFrame> {
+        use super::BrowserRuntime as _;
+        while Instant::now() < deadline {
+            if let Ok(Some(frame)) = rt.next_screencast_frame().await {
+                return Some(frame);
+            }
+            *seq += 1;
+            let _ = eval_string(
+                page,
+                &format!(
+                    "(()=>{{const d=document.createElement('div');d.textContent='screencast contract {seq}';document.body.appendChild(d);window.scrollBy(0,12);}})()"
+                ),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        None
+    }
+
+    /// Batch 5 screencast contract leg (real Chromium, s3-spike cell):
+    /// the trait surface over the production proxy-pointed launch —
+    /// managed-launch capability claim, JPEG frames with sane
+    /// dimensions and monotonic ids, ack flow control (withheld ack
+    /// yields no further frame — bounded, no hang — and acking
+    /// resumes the stream: the R12 slow-consumer shape), then an
+    /// idempotent stop and a stop/restart cycle. Claim boundary is
+    /// the R12 partial-pass envelope only; this leg asserts flow and
+    /// shape, never an fps (max sustainable fps stays unmeasured).
+    #[tokio::test]
+    #[ignore = "requires a Chromium binary; set NYX_CHROMIUM_PATH (s3-spike workflow)"]
+    async fn screencast_contract_chromium() {
+        use super::BrowserRuntime as _;
+        let exe = std::env::var_os("NYX_CHROMIUM_PATH").map(PathBuf::from);
+        let no_sandbox = std::env::var("NYX_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1");
+        let (base, good_port, _evil_base, _evil_port, _evil_hits) = serve_s3_fixture();
+        let cfg = super::LaunchConfig {
+            executable: exe,
+            no_sandbox,
+            policy: super::RenderPolicy {
+                grants: vec![rgrant(
+                    "http",
+                    "127.0.0.1",
+                    Some(good_port),
+                    "screencast contract fixture",
+                )],
+                ..super::RenderPolicy::default()
+            },
+            ..super::LaunchConfig::default()
+        };
+        let mut rt = ChromiumCdpRuntime::launch_config(cfg, capturing_audit().1)
+            .await
+            .expect("contract proxy-pointed launch");
+        assert!(
+            rt.capabilities().screencast,
+            "managed Chromium launch claims screencast (Batch 5)"
+        );
+        assert!(
+            !rt.capabilities().network_isolated,
+            "network_isolated claim unchanged (false)"
+        );
+        rt.navigate(&base).await.expect("contract navigate");
+        let page = rt.page.clone().expect("contract page");
+        rt.start_screencast(&ScreencastConfig::default())
+            .await
+            .expect("start screencast");
+        // Idempotent second start while running.
+        rt.start_screencast(&ScreencastConfig::default())
+            .await
+            .expect("idempotent re-start");
+
+        let mut seq = 0u64;
+        let first = poll_screencast_frame(
+            &mut rt,
+            &page,
+            Instant::now() + Duration::from_secs(20),
+            &mut seq,
+        )
+        .await
+        .expect("first screencast frame within deadline");
+        assert!(
+            first.jpeg.len() > 2 && first.jpeg[0] == 0xFF && first.jpeg[1] == 0xD8,
+            "frame is JPEG (SOI magic), got {} bytes",
+            first.jpeg.len()
+        );
+        assert!(
+            first.width >= 1 && first.width <= 1280 && first.height >= 1 && first.height <= 800,
+            "frame dimensions inside probe envelope: {}x{}",
+            first.width,
+            first.height
+        );
+
+        // Slow-consumer leg: withhold the ack while mutating — no new
+        // frame may be delivered (bounded latest-only slot + CDP
+        // ack flow control), and polling must not hang.
+        for _ in 0..3 {
+            seq += 1;
+            let _ = eval_string(
+                &page,
+                &format!(
+                    "(()=>{{const d=document.createElement('div');d.textContent='withheld {seq}';document.body.appendChild(d);}})()"
+                ),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let during = rt
+            .next_screencast_frame()
+            .await
+            .expect("poll during withheld ack");
+        assert!(
+            during.is_none(),
+            "no further frame while the previous is unacked (bounded flow)"
+        );
+        // Ack resumes the stream with a strictly later id.
+        rt.ack_screencast_frame(first.frame_id)
+            .await
+            .expect("ack first frame");
+        let second = poll_screencast_frame(
+            &mut rt,
+            &page,
+            Instant::now() + Duration::from_secs(20),
+            &mut seq,
+        )
+        .await
+        .expect("stream resumed after ack");
+        assert!(
+            second.frame_id > first.frame_id,
+            "frame ids monotonic: {} -> {}",
+            first.frame_id,
+            second.frame_id
+        );
+        rt.ack_screencast_frame(second.frame_id)
+            .await
+            .expect("ack second frame");
+
+        // Idempotent stop, then a restart cycle delivers frames again.
+        rt.stop_screencast().await.expect("stop screencast");
+        rt.stop_screencast().await.expect("idempotent re-stop");
+        assert!(
+            rt.next_screencast_frame().await.expect("poll after stop").is_none(),
+            "no frames after stop"
+        );
+        rt.start_screencast(&ScreencastConfig::default())
+            .await
+            .expect("restart screencast");
+        let third = poll_screencast_frame(
+            &mut rt,
+            &page,
+            Instant::now() + Duration::from_secs(20),
+            &mut seq,
+        )
+        .await
+        .expect("frames after restart");
+        assert!(third.jpeg.len() > 2 && third.jpeg[0] == 0xFF && third.jpeg[1] == 0xD8);
+        rt.ack_screencast_frame(third.frame_id)
+            .await
+            .expect("ack restarted frame");
+        rt.stop_screencast().await.expect("final stop");
+        eprintln!(
+            "SCREENCAST_CONTRACT_OK: ids {} -> {} (restart {}), sizes {} {} {}",
+            first.frame_id,
+            second.frame_id,
+            third.frame_id,
+            first.jpeg.len(),
+            second.jpeg.len(),
+            third.jpeg.len()
+        );
         rt.close().await.unwrap();
     }
 
