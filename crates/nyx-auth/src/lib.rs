@@ -175,6 +175,14 @@ pub struct BudgetStatus {
     pub pages_remaining: Option<u64>,
     /// Requests remaining today (`None` = unlimited).
     pub requests_remaining: Option<u64>,
+    /// LLM calls used today (UTC; Batch 4).
+    pub llm_calls_used: i64,
+    /// LLM tokens used today (UTC; Batch 4).
+    pub llm_tokens_used: i64,
+    /// LLM calls remaining today (`None` = unlimited).
+    pub llm_calls_remaining: Option<u64>,
+    /// LLM tokens remaining today (`None` = unlimited).
+    pub llm_tokens_remaining: Option<u64>,
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -236,6 +244,8 @@ pub fn principal_from_record(rec: &PrincipalRecord) -> Principal {
         budget: Budget {
             max_pages_per_day: rec.budget.max_pages_per_day,
             max_requests_per_day: rec.budget.max_requests_per_day,
+            llm_calls_per_day: rec.budget.llm_calls_per_day,
+            llm_tokens_per_day: rec.budget.llm_tokens_per_day,
         },
         created_at: rfc3339(rec.created_at),
         revoked: rec.revoked,
@@ -336,6 +346,8 @@ impl<S: AuthStore + ?Sized> PrincipalService<S> {
             budget: BudgetRecord {
                 max_pages_per_day: req.budget.max_pages_per_day,
                 max_requests_per_day: req.budget.max_requests_per_day,
+                llm_calls_per_day: req.budget.llm_calls_per_day,
+                llm_tokens_per_day: req.budget.llm_tokens_per_day,
             },
             api_key_hash: Some(hash),
             api_key_lookup_hash: Some(sha256_hex(&api_key)),
@@ -543,6 +555,119 @@ impl<S: AuthStore + ?Sized> PrincipalService<S> {
         Ok(())
     }
 
+    /// Atomically reserve one LLM call plus its estimated tokens
+    /// against today's LLM caps — **before** any network call
+    /// (Batch 4, architecture §5.2). The reservation is recorded
+    /// for every principal (uncapped principals reserve against
+    /// `None` caps, recorded without a binding limit), so parallel
+    /// calls cannot overshoot a cap. Err names the binding
+    /// dimension (`llm_calls` | `llm_tokens`).
+    ///
+    /// Settlement rule (pinned): success with provider-reported
+    /// usage settles to the reported total; success with
+    /// unreported usage keeps the reservation as the floor;
+    /// failure/timeout before completion releases the reservation
+    /// (architecture §5.2).
+    pub async fn try_reserve_llm_budget(
+        &self,
+        principal: &Principal,
+        estimated_tokens: i64,
+        now: i64,
+    ) -> Result<BudgetStatus, AuthError> {
+        let day = day_string(now);
+        let usage = self.store.get_usage(&principal.id, &day).await?;
+        let status = budget_status(principal, &usage);
+        let owner_unlimited = principal.kind == PrincipalKind::Owner;
+        let (max_calls, max_tokens) = if owner_unlimited {
+            (None, None)
+        } else {
+            (
+                principal.budget.llm_calls_per_day.map(|v| v as i64),
+                principal.budget.llm_tokens_per_day.map(|v| v as i64),
+            )
+        };
+        let held = self
+            .store
+            .try_reserve_llm_usage(
+                &principal.id,
+                &day,
+                1,
+                estimated_tokens,
+                max_calls,
+                max_tokens,
+            )
+            .await?;
+        if held {
+            return Ok(status);
+        }
+        if let Some(limit) = principal.budget.llm_calls_per_day {
+            if usage.llm_calls.saturating_add(1) > limit as i64 {
+                return Err(AuthError::BudgetExceeded {
+                    budget: "llm_calls",
+                    limit,
+                    used: usage.llm_calls,
+                });
+            }
+        }
+        Err(AuthError::BudgetExceeded {
+            budget: "llm_tokens",
+            limit: principal.budget.llm_tokens_per_day.unwrap_or(0),
+            used: usage.llm_tokens,
+        })
+    }
+
+    /// Settle a reservation after a completed call. `actual_total`
+    /// is the provider-reported total; `None` (unreported usage)
+    /// keeps the reservation as the floor and adjusts nothing.
+    pub async fn settle_llm_budget(
+        &self,
+        principal_id: &str,
+        reserved_tokens: i64,
+        actual_total: Option<i64>,
+        now: i64,
+    ) -> Result<(), AuthError> {
+        let Some(actual) = actual_total else {
+            return Ok(());
+        };
+        let day = day_string(now);
+        self.store
+            .adjust_llm_usage(principal_id, &day, 0, actual - reserved_tokens)
+            .await?;
+        Ok(())
+    }
+
+    /// Release a reservation after a failed/timed-out call
+    /// (architecture §5.2: failure/cancel releases).
+    pub async fn release_llm_budget(
+        &self,
+        principal_id: &str,
+        reserved_tokens: i64,
+        now: i64,
+    ) -> Result<(), AuthError> {
+        let day = day_string(now);
+        self.store
+            .adjust_llm_usage(principal_id, &day, -1, -reserved_tokens)
+            .await?;
+        Ok(())
+    }
+
+    /// Append one `llm_usage` ledger row (Batch 4).
+    pub async fn record_llm_usage(
+        &self,
+        rec: &nyx_store::LlmUsageRecordRow,
+    ) -> Result<i64, AuthError> {
+        Ok(self.store.record_llm_usage(rec).await?)
+    }
+
+    /// Newest-first `llm_usage` rows for a principal (Batch 4).
+    pub async fn list_llm_usage(
+        &self,
+        principal_id: &str,
+        limit: usize,
+    ) -> Result<Vec<nyx_store::LlmUsageRecordRow>, AuthError> {
+        Ok(self.store.list_llm_usage(principal_id, limit).await?)
+    }
+
     /// Append an audit row (service-level helper for job surfaces).
     ///
     /// Failure visibility (R4, Phase 3 Batch 0): an append failure
@@ -613,7 +738,9 @@ impl<S: AuthStore + ?Sized> PrincipalService<S> {
 pub fn budget_is_capped(principal: &Principal) -> bool {
     principal.kind != PrincipalKind::Owner
         && (principal.budget.max_pages_per_day.is_some()
-            || principal.budget.max_requests_per_day.is_some())
+            || principal.budget.max_requests_per_day.is_some()
+            || principal.budget.llm_calls_per_day.is_some()
+            || principal.budget.llm_tokens_per_day.is_some())
 }
 
 fn budget_status(principal: &Principal, usage: &nyx_store::UsageRecord) -> BudgetStatus {
@@ -626,6 +753,10 @@ fn budget_status(principal: &Principal, usage: &nyx_store::UsageRecord) -> Budge
             requests_used: usage.requests,
             pages_remaining: None,
             requests_remaining: None,
+            llm_calls_used: usage.llm_calls,
+            llm_tokens_used: usage.llm_tokens,
+            llm_calls_remaining: None,
+            llm_tokens_remaining: None,
         };
     }
     BudgetStatus {
@@ -633,5 +764,9 @@ fn budget_status(principal: &Principal, usage: &nyx_store::UsageRecord) -> Budge
         requests_used: usage.requests,
         pages_remaining: remaining(principal.budget.max_pages_per_day, usage.pages),
         requests_remaining: remaining(principal.budget.max_requests_per_day, usage.requests),
+        llm_calls_used: usage.llm_calls,
+        llm_tokens_used: usage.llm_tokens,
+        llm_calls_remaining: remaining(principal.budget.llm_calls_per_day, usage.llm_calls),
+        llm_tokens_remaining: remaining(principal.budget.llm_tokens_per_day, usage.llm_tokens),
     }
 }

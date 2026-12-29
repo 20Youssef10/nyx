@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 use nyx_store::{
     AnyBlobStore, AnyStore, AuthStore, BlobStore, BudgetRecord, CompletePage, DiffRecord,
-    FrontierOutcome, LocalBlobStore, MonitorRecord, PageSnapshot, PgStore, PrincipalRecord,
+    FrontierOutcome, LlmUsageRecordRow, LocalBlobStore, MonitorRecord, PageSnapshot, PgStore,
+    PrincipalRecord,
     RecipeVersionRecord, S3BlobStore, S3Config, ScheduleRecord, SqliteStore, StateStore,
 };
 
@@ -698,8 +699,8 @@ async fn fresh_schema_version_is_current() {
                     .unwrap();
             assert_eq!(
                 versions,
-                vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
-                "fresh SQLite DB must apply v1..=v9 in order"
+                vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+                "fresh SQLite DB must apply v1..=v10 in order"
             );
             for table in [
                 "vault_meta",
@@ -707,6 +708,7 @@ async fn fresh_schema_version_is_current() {
                 "profiles",
                 "profile_principals",
                 "recipe_versions",
+                "llm_usage",
             ] {
                 let name: Option<String> = sqlx::query_scalar(
                     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -725,13 +727,13 @@ async fn fresh_schema_version_is_current() {
                     .await
                     .unwrap();
             assert!(
-                versions.contains(&9),
-                "fresh Postgres DB must have applied v9: {versions:?}"
+                versions.contains(&10),
+                "fresh Postgres DB must have applied v10: {versions:?}"
             );
             assert_eq!(
                 versions.iter().max(),
-                Some(&9),
-                "v9 must be the current schema version: {versions:?}"
+                Some(&10),
+                "v10 must be the current schema version: {versions:?}"
             );
         }
     }
@@ -808,6 +810,90 @@ async fn recipe_versions_roundtrip_and_allowlist() {
         "{err:?}"
     );
     assert!(h.store.get_recipe_version(&id, 3).await.unwrap().is_none());
+}
+
+/// v10 (Batch 4): LLM reservation is atomic against both caps
+/// (parallel overshoot denied), settle adjusts to reported
+/// actuals, and `llm_usage` rows round-trip reported and
+/// unreported variants.
+#[tokio::test]
+async fn llm_usage_reservation_roundtrip_and_contention() {
+    let h = harness("llmv10").await;
+    let pid = uid("prn");
+    let day = "2026-12-29";
+    let reserve = |tokens: i64| {
+        let store = h.store.clone();
+        let pid = pid.clone();
+        async move {
+            store
+                .try_reserve_llm_usage(&pid, day, 1, tokens, Some(2), Some(250))
+                .await
+        }
+    };
+    assert!(reserve(100).await.unwrap(), "first hold fits");
+    assert!(reserve(100).await.unwrap(), "second hold fits (200/250)");
+    assert!(
+        !reserve(100).await.unwrap(),
+        "third hold must be denied atomically (calls cap and token cap)"
+    );
+    // Settle first call to a reported total below its estimate,
+    // release the second.
+    h.store
+        .adjust_llm_usage(&pid, day, 0, 70 - 100)
+        .await
+        .unwrap();
+    h.store
+        .adjust_llm_usage(&pid, day, -1, -100)
+        .await
+        .unwrap();
+    let usage = h.store.get_usage(&pid, day).await.unwrap();
+    assert_eq!(usage.llm_calls, 1, "{usage:?}");
+    assert_eq!(usage.llm_tokens, 70, "{usage:?}");
+
+    let reported_id = h
+        .store
+        .record_llm_usage(&LlmUsageRecordRow {
+            id: 0,
+            principal_id: pid.clone(),
+            op: "answer".to_string(),
+            provider: "openai-compat".to_string(),
+            model: "m1".to_string(),
+            prompt_tokens: Some(40),
+            completion_tokens: Some(30),
+            total_tokens: Some(70),
+            reported: true,
+            estimated_tokens: 100,
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    let unreported_id = h
+        .store
+        .record_llm_usage(&LlmUsageRecordRow {
+            id: 0,
+            principal_id: pid.clone(),
+            op: "llm-extract".to_string(),
+            provider: "ollama".to_string(),
+            model: "m2".to_string(),
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            reported: false,
+            estimated_tokens: 55,
+            created_at: T0 + 1,
+        })
+        .await
+        .unwrap();
+    assert!(unreported_id > reported_id);
+    let rows = h.store.list_llm_usage(&pid, 10).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].op, "llm-extract");
+    assert!(!rows[0].reported);
+    assert_eq!(rows[0].total_tokens, None);
+    assert_eq!(rows[1].op, "answer");
+    assert!(rows[1].reported);
+    assert_eq!(rows[1].total_tokens, Some(70));
+    assert_eq!(rows[1].estimated_tokens, 100);
 }
 
 #[cfg(unix)]

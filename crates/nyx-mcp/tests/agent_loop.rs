@@ -671,6 +671,8 @@ async fn scen_budget_stop(fixture: &str) -> ScenarioResult {
         Budget {
             max_pages_per_day: Some(2),
             max_requests_per_day: None,
+            llm_calls_per_day: None,
+            llm_tokens_per_day: None,
         },
         ElicitBehaviour::Approve,
     )

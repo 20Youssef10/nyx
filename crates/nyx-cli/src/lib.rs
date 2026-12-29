@@ -1616,6 +1616,8 @@ pub async fn auth_key_create(
                 budget: nyx_iface::Budget {
                     max_pages_per_day: budget_pages,
                     max_requests_per_day: budget_requests,
+                    llm_calls_per_day: None,
+                    llm_tokens_per_day: None,
                 },
             },
             &owner,

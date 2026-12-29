@@ -159,6 +159,8 @@ async fn budget_deny_at_limit_and_audit_rows() {
                 budget: Budget {
                     max_pages_per_day: Some(5),
                     max_requests_per_day: Some(2),
+                    llm_calls_per_day: None,
+                    llm_tokens_per_day: None,
                 },
             },
             &owner,

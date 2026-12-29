@@ -242,6 +242,12 @@ pub struct BudgetRecord {
     pub max_pages_per_day: Option<u64>,
     /// Maximum requests per day, when bounded.
     pub max_requests_per_day: Option<u64>,
+    /// Maximum LLM calls per day (Batch 4), when bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_calls_per_day: Option<u64>,
+    /// Maximum LLM tokens per day (Batch 4), when bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_tokens_per_day: Option<u64>,
 }
 
 /// A principal row (Phase 2 v4). `api_key_hash` is the argon2id PHC
@@ -396,6 +402,40 @@ pub struct UsageRecord {
     pub pages: i64,
     /// Requests consumed.
     pub requests: i64,
+    /// LLM calls consumed (schema v10; reservations included).
+    pub llm_calls: i64,
+    /// LLM tokens consumed (schema v10; reservations at the
+    /// estimate, settled to provider-reported actuals).
+    pub llm_tokens: i64,
+}
+
+/// One `llm_usage` ledger row (schema v10, Batch 4): a single
+/// provider call's accounting. Money is never recorded — tokens
+/// only (Nyx never computes cost).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmUsageRecordRow {
+    /// Row id (0 before insert).
+    pub id: i64,
+    /// Owning principal.
+    pub principal_id: String,
+    /// Operation kind (`answer` | `llm-extract`).
+    pub op: String,
+    /// Provider id (`openai-compat` | `ollama` | fake in tests).
+    pub provider: String,
+    /// Model reported by the provider (or configured model).
+    pub model: String,
+    /// Provider-reported prompt tokens (`None` when unreported).
+    pub prompt_tokens: Option<i64>,
+    /// Provider-reported completion tokens (`None` when unreported).
+    pub completion_tokens: Option<i64>,
+    /// Provider-reported total tokens (`None` when unreported).
+    pub total_tokens: Option<i64>,
+    /// True iff the provider reported usage (authoritative).
+    pub reported: bool,
+    /// Pre-flight estimate reserved for this call (planning only).
+    pub estimated_tokens: i64,
+    /// Creation time (unix seconds).
+    pub created_at: i64,
 }
 
 /// A dataset entity row (v4). `item_count` is computed from
@@ -765,6 +805,8 @@ fn row_to_principal(row: &sqlx::sqlite::SqliteRow) -> PrincipalRecord {
         budget: BudgetRecord {
             max_pages_per_day: budget.max_pages_per_day,
             max_requests_per_day: budget.max_requests_per_day,
+            llm_calls_per_day: budget.llm_calls_per_day,
+            llm_tokens_per_day: budget.llm_tokens_per_day,
         },
         api_key_hash: row.get("api_key_hash"),
         api_key_lookup_hash: row.get("api_key_lookup_hash"),
@@ -1249,6 +1291,28 @@ const SCHEMA_V9: [&str; 2] = [
         PRIMARY KEY (id, version)
     )",
     "CREATE INDEX IF NOT EXISTS idx_recipe_versions_id ON recipe_versions(id, version)",
+];
+
+/// v10 (Phase 3 Batch 4): `llm_usage` ledger + LLM counters on
+/// `usage_daily`. The ALTERs run only inside the v10 migration
+/// branch, so they are not repeated on later inits.
+const SCHEMA_V10: [&str; 4] = [
+    "CREATE TABLE IF NOT EXISTS llm_usage (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        principal_id TEXT NOT NULL,
+        op TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        prompt_tokens INTEGER,
+        completion_tokens INTEGER,
+        total_tokens INTEGER,
+        reported INTEGER NOT NULL DEFAULT 0,
+        estimated_tokens INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_llm_usage_principal_day ON llm_usage(principal_id, created_at)",
+    "ALTER TABLE usage_daily ADD COLUMN llm_calls INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE usage_daily ADD COLUMN llm_tokens INTEGER NOT NULL DEFAULT 0",
 ];
 
 /// Snapshot-row parameters for [`Store::complete_page`]: the blob
@@ -1757,6 +1821,18 @@ impl SqliteStore {
                 }
                 sqlx::query(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(9, ?1)",
+                )
+                .bind(now_unix())
+                .execute(&pool)
+                .await?;
+            }
+            if !applied.contains(&10) {
+                // v10 (Phase 3 Batch 4): llm_usage ledger + counters.
+                for stmt in SCHEMA_V10 {
+                    sqlx::query(stmt).execute(&pool).await?;
+                }
+                sqlx::query(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(10, ?1)",
                 )
                 .bind(now_unix())
                 .execute(&pool)
@@ -3504,6 +3580,145 @@ impl SqliteStore {
         .await
     }
 
+    /// Atomic LLM reservation (Batch 4): record the call+token
+    /// hold only if it fits every capped LLM dimension. Mirrors
+    /// [`Self::try_reserve_usage`] under the write lock so parallel
+    /// calls cannot overshoot a cap.
+    pub async fn try_reserve_llm_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        calls: i64,
+        tokens: i64,
+        max_calls: Option<i64>,
+        max_tokens: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (principal_id, day) = (principal_id.to_string(), day.to_string());
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let principal_id = principal_id.clone();
+            let day = day.clone();
+            async move {
+                let res = sqlx::query(
+                    "INSERT INTO usage_daily(principal_id, day, pages, requests, llm_calls, llm_tokens) \
+                     SELECT ?1, ?2, 0, 0, ?3, ?4 \
+                     WHERE (?5 IS NULL OR ?3 <= ?5) AND (?6 IS NULL OR ?4 <= ?6) \
+                     ON CONFLICT(principal_id, day) DO UPDATE SET \
+                       llm_calls = llm_calls + excluded.llm_calls, \
+                       llm_tokens = llm_tokens + excluded.llm_tokens \
+                     WHERE (?5 IS NULL OR usage_daily.llm_calls + excluded.llm_calls <= ?5) \
+                       AND (?6 IS NULL OR usage_daily.llm_tokens + excluded.llm_tokens <= ?6)",
+                )
+                .bind(&principal_id)
+                .bind(&day)
+                .bind(calls)
+                .bind(tokens)
+                .bind(max_calls)
+                .bind(max_tokens)
+                .execute(&pool)
+                .await?;
+                Ok::<bool, sqlx::Error>(res.rows_affected() > 0)
+            }
+        })
+        .await
+    }
+
+    /// Adjust LLM counters unconditionally (settle/release):
+    /// INSERT-or-add deltas, which may be negative.
+    pub async fn adjust_llm_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        calls_delta: i64,
+        tokens_delta: i64,
+    ) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let pool = self.pool.clone();
+        let (principal_id, day) = (principal_id.to_string(), day.to_string());
+        self.retry_busy(move || {
+            let pool = pool.clone();
+            let principal_id = principal_id.clone();
+            let day = day.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO usage_daily(principal_id, day, pages, requests, llm_calls, llm_tokens) VALUES(?1, ?2, 0, 0, ?3, ?4) \
+                     ON CONFLICT(principal_id, day) DO UPDATE SET \
+                       llm_calls = llm_calls + excluded.llm_calls, \
+                       llm_tokens = llm_tokens + excluded.llm_tokens",
+                )
+                .bind(&principal_id)
+                .bind(&day)
+                .bind(calls_delta)
+                .bind(tokens_delta)
+                .execute(&pool)
+                .await?;
+                Ok::<(), sqlx::Error>(())
+            }
+        })
+        .await
+    }
+
+    /// Append one `llm_usage` ledger row; returns its id.
+    pub async fn record_llm_usage(
+        &self,
+        rec: &LlmUsageRecordRow,
+    ) -> Result<i64, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let res = sqlx::query(
+            "INSERT INTO llm_usage(principal_id, op, provider, model, prompt_tokens, \
+             completion_tokens, total_tokens, reported, estimated_tokens, created_at) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )
+        .bind(&rec.principal_id)
+        .bind(&rec.op)
+        .bind(&rec.provider)
+        .bind(&rec.model)
+        .bind(rec.prompt_tokens)
+        .bind(rec.completion_tokens)
+        .bind(rec.total_tokens)
+        .bind(i64::from(rec.reported))
+        .bind(rec.estimated_tokens)
+        .bind(rec.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.last_insert_rowid())
+    }
+
+    /// Newest-first `llm_usage` rows for a principal.
+    pub async fn list_llm_usage(
+        &self,
+        principal_id: &str,
+        limit: usize,
+    ) -> Result<Vec<LlmUsageRecordRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, principal_id, op, provider, model, prompt_tokens, \
+             completion_tokens, total_tokens, reported, estimated_tokens, created_at \
+             FROM llm_usage WHERE principal_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )
+        .bind(principal_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| LlmUsageRecordRow {
+                id: r.get("id"),
+                principal_id: r.get("principal_id"),
+                op: r.get("op"),
+                provider: r.get("provider"),
+                model: r.get("model"),
+                prompt_tokens: r.get("prompt_tokens"),
+                completion_tokens: r.get("completion_tokens"),
+                total_tokens: r.get("total_tokens"),
+                reported: r.get::<i64, _>("reported") != 0,
+                estimated_tokens: r.get("estimated_tokens"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
     /// Usage counters for (principal, day); zeros when absent.
     pub async fn get_usage(
         &self,
@@ -3511,7 +3726,7 @@ impl SqliteStore {
         day: &str,
     ) -> Result<UsageRecord, StoreError> {
         let row = sqlx::query(
-            "SELECT principal_id, day, pages, requests FROM usage_daily \
+            "SELECT principal_id, day, pages, requests, llm_calls, llm_tokens FROM usage_daily \
              WHERE principal_id = ?1 AND day = ?2",
         )
         .bind(principal_id)
@@ -3524,12 +3739,16 @@ impl SqliteStore {
                 day: r.get("day"),
                 pages: r.get("pages"),
                 requests: r.get("requests"),
+                llm_calls: r.get("llm_calls"),
+                llm_tokens: r.get("llm_tokens"),
             },
             None => UsageRecord {
                 principal_id: principal_id.to_string(),
                 day: day.to_string(),
                 pages: 0,
                 requests: 0,
+                llm_calls: 0,
+                llm_tokens: 0,
             },
         })
     }
@@ -5560,6 +5779,34 @@ pub trait AuthStore: Send + Sync {
         max_pages: Option<i64>,
         max_requests: Option<i64>,
     ) -> Result<bool, StoreError>;
+    /// Atomically hold LLM usage (calls + estimated tokens)
+    /// against today's LLM caps. True iff held; false = over
+    /// budget, nothing recorded (Batch 4).
+    async fn try_reserve_llm_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        calls: i64,
+        tokens: i64,
+        max_calls: Option<i64>,
+        max_tokens: Option<i64>,
+    ) -> Result<bool, StoreError>;
+    /// Adjust LLM counters (settle/release deltas, may be negative).
+    async fn adjust_llm_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        calls_delta: i64,
+        tokens_delta: i64,
+    ) -> Result<(), StoreError>;
+    /// Append one `llm_usage` ledger row; returns its id.
+    async fn record_llm_usage(&self, rec: &LlmUsageRecordRow) -> Result<i64, StoreError>;
+    /// Newest-first `llm_usage` rows for a principal.
+    async fn list_llm_usage(
+        &self,
+        principal_id: &str,
+        limit: usize,
+    ) -> Result<Vec<LlmUsageRecordRow>, StoreError>;
 }
 
 #[async_trait::async_trait]
@@ -6497,6 +6744,45 @@ impl AuthStore for SqliteStore {
             max_requests,
         )
         .await
+    }
+    async fn try_reserve_llm_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        calls: i64,
+        tokens: i64,
+        max_calls: Option<i64>,
+        max_tokens: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        SqliteStore::try_reserve_llm_usage(
+            self,
+            principal_id,
+            day,
+            calls,
+            tokens,
+            max_calls,
+            max_tokens,
+        )
+        .await
+    }
+    async fn adjust_llm_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        calls_delta: i64,
+        tokens_delta: i64,
+    ) -> Result<(), StoreError> {
+        SqliteStore::adjust_llm_usage(self, principal_id, day, calls_delta, tokens_delta).await
+    }
+    async fn record_llm_usage(&self, rec: &LlmUsageRecordRow) -> Result<i64, StoreError> {
+        SqliteStore::record_llm_usage(self, rec).await
+    }
+    async fn list_llm_usage(
+        &self,
+        principal_id: &str,
+        limit: usize,
+    ) -> Result<Vec<LlmUsageRecordRow>, StoreError> {
+        SqliteStore::list_llm_usage(self, principal_id, limit).await
     }
 }
 
@@ -7746,6 +8032,58 @@ impl AuthStore for AnyStore {
                 )
                 .await
             }
+        }
+    }
+    async fn try_reserve_llm_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        calls: i64,
+        tokens: i64,
+        max_calls: Option<i64>,
+        max_tokens: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                AuthStore::try_reserve_llm_usage(s, principal_id, day, calls, tokens, max_calls, max_tokens)
+                    .await
+            }
+            AnyStore::Postgres(p) => {
+                AuthStore::try_reserve_llm_usage(p, principal_id, day, calls, tokens, max_calls, max_tokens)
+                    .await
+            }
+        }
+    }
+    async fn adjust_llm_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        calls_delta: i64,
+        tokens_delta: i64,
+    ) -> Result<(), StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                AuthStore::adjust_llm_usage(s, principal_id, day, calls_delta, tokens_delta).await
+            }
+            AnyStore::Postgres(p) => {
+                AuthStore::adjust_llm_usage(p, principal_id, day, calls_delta, tokens_delta).await
+            }
+        }
+    }
+    async fn record_llm_usage(&self, rec: &LlmUsageRecordRow) -> Result<i64, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => AuthStore::record_llm_usage(s, rec).await,
+            AnyStore::Postgres(p) => AuthStore::record_llm_usage(p, rec).await,
+        }
+    }
+    async fn list_llm_usage(
+        &self,
+        principal_id: &str,
+        limit: usize,
+    ) -> Result<Vec<LlmUsageRecordRow>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => AuthStore::list_llm_usage(s, principal_id, limit).await,
+            AnyStore::Postgres(p) => AuthStore::list_llm_usage(p, principal_id, limit).await,
         }
     }
 }

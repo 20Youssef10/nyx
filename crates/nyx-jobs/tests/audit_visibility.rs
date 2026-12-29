@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use nyx_auth::PrincipalService;
-use nyx_store::{AuditRecord, AuthStore, PrincipalRecord, Store, StoreError, UsageRecord};
+use nyx_store::{
+    AuditRecord, AuthStore, LlmUsageRecordRow, PrincipalRecord, Store, StoreError, UsageRecord,
+};
 
 const T0: i64 = 1_782_000_000;
 
@@ -93,6 +95,40 @@ impl AuthStore for FailingAuditStore {
         self.inner
             .try_reserve_usage(principal_id, day, pages, requests, max_pages, max_requests)
             .await
+    }
+    async fn try_reserve_llm_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        calls: i64,
+        tokens: i64,
+        max_calls: Option<i64>,
+        max_tokens: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .try_reserve_llm_usage(principal_id, day, calls, tokens, max_calls, max_tokens)
+            .await
+    }
+    async fn adjust_llm_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        calls_delta: i64,
+        tokens_delta: i64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .adjust_llm_usage(principal_id, day, calls_delta, tokens_delta)
+            .await
+    }
+    async fn record_llm_usage(&self, rec: &LlmUsageRecordRow) -> Result<i64, StoreError> {
+        self.inner.record_llm_usage(rec).await
+    }
+    async fn list_llm_usage(
+        &self,
+        principal_id: &str,
+        limit: usize,
+    ) -> Result<Vec<LlmUsageRecordRow>, StoreError> {
+        self.inner.list_llm_usage(principal_id, limit).await
     }
 }
 

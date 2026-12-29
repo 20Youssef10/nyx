@@ -47,6 +47,8 @@ async fn capped_agent_key(auth: &PrincipalService<AnyStore>, name: &str, max_pag
                 budget: Budget {
                     max_pages_per_day: Some(max_pages),
                     max_requests_per_day: None,
+                    llm_calls_per_day: None,
+                    llm_tokens_per_day: None,
                 },
             },
             &owner,

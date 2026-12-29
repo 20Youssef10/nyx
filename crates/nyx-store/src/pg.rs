@@ -24,6 +24,7 @@ use crate::{
     ActionLogRecord, AuditRecord, BudgetRecord, CompletePage, CompletePageResult,
     DatasetItemRecord, DatasetRecord, DatasetVersionRecord, DeliveryRecord, DiffRecord,
     FrontierClaim, FrontierCounts, FrontierOutcome, JobClaim, JobEventRecord, JobRecord,
+    LlmUsageRecordRow,
     MonitorRecord, PageBaseline, PrincipalRecord, ProfileRecord, PurgeOutcome, RecipeRecord,
     RecipeVersionRecord, ScheduleRecord, SessionBudgetRecord, SessionGrantRecord, SessionRecord,
     SnapshotRecord, StateStore, StoreError, StoreHealth, UsageRecord, VaultSecretRecord,
@@ -442,6 +443,26 @@ const PG_SCHEMA_V9: [&str; 2] = [
     "CREATE INDEX IF NOT EXISTS idx_recipe_versions_id ON recipe_versions(id, version)",
 ];
 
+/// v10 (Phase 3 Batch 4): `llm_usage` ledger + LLM counters.
+const PG_SCHEMA_V10: [&str; 4] = [
+    "CREATE TABLE IF NOT EXISTS llm_usage (
+        id BIGSERIAL PRIMARY KEY,
+        principal_id TEXT NOT NULL,
+        op TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        prompt_tokens BIGINT,
+        completion_tokens BIGINT,
+        total_tokens BIGINT,
+        reported BIGINT NOT NULL DEFAULT 0,
+        estimated_tokens BIGINT NOT NULL DEFAULT 0,
+        created_at BIGINT NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_llm_usage_principal_day ON llm_usage(principal_id, created_at)",
+    "ALTER TABLE usage_daily ADD COLUMN IF NOT EXISTS llm_calls BIGINT NOT NULL DEFAULT 0",
+    "ALTER TABLE usage_daily ADD COLUMN IF NOT EXISTS llm_tokens BIGINT NOT NULL DEFAULT 0",
+];
+
 const PG_V7_ALTERS: [&str; 2] = [
     "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS session_id TEXT",
     "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS principal_id TEXT",
@@ -745,6 +766,13 @@ impl PgStore {
                 sqlx::query(stmt).execute(pool).await?;
             }
             mark(9).await?;
+        }
+        if !applied.contains(&10) {
+            // v10 (Phase 3 Batch 4): llm_usage ledger + counters.
+            for stmt in PG_SCHEMA_V10 {
+                sqlx::query(stmt).execute(pool).await?;
+            }
+            mark(10).await?;
         }
         Ok(())
     }
@@ -3059,7 +3087,7 @@ impl crate::AuthStore for PgStore {
 
     async fn get_usage(&self, principal_id: &str, day: &str) -> Result<UsageRecord, StoreError> {
         let row = sqlx::query(
-            "SELECT principal_id, day, pages, requests FROM usage_daily \
+            "SELECT principal_id, day, pages, requests, llm_calls, llm_tokens FROM usage_daily \
              WHERE principal_id = $1 AND day = $2",
         )
         .bind(principal_id)
@@ -3072,14 +3100,123 @@ impl crate::AuthStore for PgStore {
                 day: r.get("day"),
                 pages: r.get("pages"),
                 requests: r.get("requests"),
+                llm_calls: r.get("llm_calls"),
+                llm_tokens: r.get("llm_tokens"),
             },
             None => UsageRecord {
                 principal_id: principal_id.to_string(),
                 day: day.to_string(),
                 pages: 0,
                 requests: 0,
+                llm_calls: 0,
+                llm_tokens: 0,
             },
         })
+    }
+
+    async fn try_reserve_llm_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        calls: i64,
+        tokens: i64,
+        max_calls: Option<i64>,
+        max_tokens: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let res = sqlx::query(
+            "INSERT INTO usage_daily(principal_id, day, pages, requests, llm_calls, llm_tokens) \
+             SELECT $1, $2, 0, 0, $3, $4 \
+             WHERE ($5::BIGINT IS NULL OR $3 <= $5) AND ($6::BIGINT IS NULL OR $4 <= $6) \
+             ON CONFLICT (principal_id, day) DO UPDATE SET \
+               llm_calls = usage_daily.llm_calls + EXCLUDED.llm_calls, \
+               llm_tokens = usage_daily.llm_tokens + EXCLUDED.llm_tokens \
+             WHERE ($5::BIGINT IS NULL OR usage_daily.llm_calls + EXCLUDED.llm_calls <= $5) \
+               AND ($6::BIGINT IS NULL OR usage_daily.llm_tokens + EXCLUDED.llm_tokens <= $6)",
+        )
+        .bind(principal_id)
+        .bind(day)
+        .bind(calls)
+        .bind(tokens)
+        .bind(max_calls)
+        .bind(max_tokens)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn adjust_llm_usage(
+        &self,
+        principal_id: &str,
+        day: &str,
+        calls_delta: i64,
+        tokens_delta: i64,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO usage_daily(principal_id, day, pages, requests, llm_calls, llm_tokens) VALUES($1, $2, 0, 0, $3, $4) \
+             ON CONFLICT(principal_id, day) DO UPDATE SET \
+               llm_calls = usage_daily.llm_calls + EXCLUDED.llm_calls, \
+               llm_tokens = usage_daily.llm_tokens + EXCLUDED.llm_tokens",
+        )
+        .bind(principal_id)
+        .bind(day)
+        .bind(calls_delta)
+        .bind(tokens_delta)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn record_llm_usage(&self, rec: &LlmUsageRecordRow) -> Result<i64, StoreError> {
+        let row: (i64,) = sqlx::query_as(
+            "INSERT INTO llm_usage(principal_id, op, provider, model, prompt_tokens, \
+             completion_tokens, total_tokens, reported, estimated_tokens, created_at) \
+             VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
+        )
+        .bind(&rec.principal_id)
+        .bind(&rec.op)
+        .bind(&rec.provider)
+        .bind(&rec.model)
+        .bind(rec.prompt_tokens)
+        .bind(rec.completion_tokens)
+        .bind(rec.total_tokens)
+        .bind(i64::from(rec.reported))
+        .bind(rec.estimated_tokens)
+        .bind(rec.created_at)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.0)
+    }
+
+    async fn list_llm_usage(
+        &self,
+        principal_id: &str,
+        limit: usize,
+    ) -> Result<Vec<LlmUsageRecordRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, principal_id, op, provider, model, prompt_tokens, \
+             completion_tokens, total_tokens, reported, estimated_tokens, created_at \
+             FROM llm_usage WHERE principal_id = $1 ORDER BY id DESC LIMIT $2",
+        )
+        .bind(principal_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| LlmUsageRecordRow {
+                id: r.get("id"),
+                principal_id: r.get("principal_id"),
+                op: r.get("op"),
+                provider: r.get("provider"),
+                model: r.get("model"),
+                prompt_tokens: r.get("prompt_tokens"),
+                completion_tokens: r.get("completion_tokens"),
+                total_tokens: r.get("total_tokens"),
+                reported: r.get::<i64, _>("reported") != 0,
+                estimated_tokens: r.get("estimated_tokens"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
     }
 }
 

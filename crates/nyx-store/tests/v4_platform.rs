@@ -94,6 +94,8 @@ async fn platform_crud_round_trips() {
             budget: BudgetRecord {
                 max_pages_per_day: Some(100),
                 max_requests_per_day: None,
+                llm_calls_per_day: None,
+                llm_tokens_per_day: None,
             },
             api_key_hash: Some("$argon2id$fake".into()),
             api_key_lookup_hash: Some("lookup-a".into()),
@@ -412,7 +414,7 @@ async fn v8_database_upgrades_to_v9_recipes() {
             .fetch_all(store.pool())
             .await
             .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     let legacy = store
         .get_recipe("rec-legacy")
         .await
@@ -420,5 +422,59 @@ async fn v8_database_upgrades_to_v9_recipes() {
         .expect("legacy row");
     assert_eq!(legacy.name, "legacy");
     assert!(store.list_recipe_versions().await.unwrap().is_empty());
+    cleanup(&db);
+}
+
+/// v10 upgrade (Batch 4): a database at schema v9 (migration row
+/// 10 absent, `llm_usage` absent, `usage_daily` without LLM
+/// counters) upgrades cleanly on re-init, preserving usage rows;
+/// a second init is a no-op (the ALTERs must not re-run).
+#[tokio::test]
+async fn v9_database_upgrades_to_v10_llm_usage() {
+    let db = temp_db("v9up10");
+    {
+        let store = Store::connect(&db).await.unwrap();
+        store.init_schema().await.unwrap();
+        let pool = store.pool().clone();
+        sqlx::query("DELETE FROM schema_migrations WHERE version = 10")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE llm_usage")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE usage_daily DROP COLUMN llm_calls")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE usage_daily DROP COLUMN llm_tokens")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO usage_daily(principal_id, day, pages, requests) VALUES('prn-legacy', '2026-12-29', 3, 4)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let store = Store::connect(&db).await.unwrap();
+    store.init_schema().await.unwrap();
+    store.init_schema().await.unwrap(); // idempotent
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    let usage = nyx_store::AuthStore::get_usage(&store, "prn-legacy", "2026-12-29")
+        .await
+        .unwrap();
+    assert_eq!(usage.pages, 3);
+    assert_eq!(usage.requests, 4);
+    assert_eq!(usage.llm_calls, 0);
+    assert_eq!(usage.llm_tokens, 0);
+    assert!(store.list_llm_usage("prn-legacy", 10).await.unwrap().is_empty());
     cleanup(&db);
 }

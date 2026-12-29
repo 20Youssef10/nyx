@@ -319,6 +319,8 @@ async fn capped_agent(auth: &PrincipalService<Store>, name: &str, max_pages: u64
                 budget: Budget {
                     max_pages_per_day: Some(max_pages),
                     max_requests_per_day: None,
+                    llm_calls_per_day: None,
+                    llm_tokens_per_day: None,
                 },
             },
             &owner,

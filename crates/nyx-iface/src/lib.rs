@@ -1372,6 +1372,15 @@ pub struct Budget {
     /// Maximum requests (job submissions + sync ops) per day, when bounded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_requests_per_day: Option<u64>,
+    /// Maximum LLM calls per day (`llm_calls_per_day`, Batch 4),
+    /// when bounded. Additive: absent on pre-Batch 4 principals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_calls_per_day: Option<u64>,
+    /// Maximum LLM tokens per day (provider-reported, Batch 4),
+    /// when bounded. Estimates reserve against this cap pre-flight;
+    /// reported actuals settle it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_tokens_per_day: Option<u64>,
 }
 
 /// A principal (human or agent identity, or the local owner).
