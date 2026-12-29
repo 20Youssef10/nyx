@@ -1,0 +1,9 @@
+{
+  "fields": {
+    "name": "Trail Boots",
+    "price": 12.5,
+    "sku": "TB-100",
+    "availability": "In stock",
+    "rating": 4.5
+  }
+}

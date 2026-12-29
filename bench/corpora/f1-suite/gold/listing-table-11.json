@@ -1,0 +1,8 @@
+{
+  "fields": {
+    "name": "Camp Stove",
+    "price": 34.5,
+    "sku": "CS-121",
+    "stock": "In stock"
+  }
+}

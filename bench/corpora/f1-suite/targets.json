@@ -1,0 +1,2314 @@
+{
+  "suite_id": "nyxbench-f1-suite-v1",
+  "scorer": "deterministic-extraction-f1",
+  "f1_definition": "f1-definition-v1",
+  "frozen_on": "2026-12-27",
+  "composition": {
+    "product-detail": 12,
+    "article": 12,
+    "listing-table": 12,
+    "docs-like": 12,
+    "event-detail": 12
+  },
+  "target_definition": "scalar record per page; listing-table targets the first data row",
+  "targets": [
+    {
+      "id": "product-detail-01",
+      "class": "product-detail",
+      "path": "pages/product-detail/product-detail-01.html",
+      "gold": "gold/product-detail-01.json",
+      "sha256": "sha256:3bb6bca1c758ab6d357398532e4d21462b3eb8170edf5bb544c71e11e52c676e",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string"
+          },
+          "rating": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    {
+      "id": "product-detail-02",
+      "class": "product-detail",
+      "path": "pages/product-detail/product-detail-02.html",
+      "gold": "gold/product-detail-02.json",
+      "sha256": "sha256:1c32207d3070068137942dbdb7ab43dc14f19f0cdcfa97b2e3c4bf2d231a87c3",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string"
+          },
+          "rating": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    {
+      "id": "product-detail-03",
+      "class": "product-detail",
+      "path": "pages/product-detail/product-detail-03.html",
+      "gold": "gold/product-detail-03.json",
+      "sha256": "sha256:959bfe5dd7c3534918740e680364f1594b71008f3d802678ec49a1892d3ba30e",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string"
+          },
+          "rating": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    {
+      "id": "product-detail-04",
+      "class": "product-detail",
+      "path": "pages/product-detail/product-detail-04.html",
+      "gold": "gold/product-detail-04.json",
+      "sha256": "sha256:d667d60d0accfafd6ed8d6d4724ed4bc8aa0c88f5d8e912bfae19dd4ab697229",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string"
+          },
+          "rating": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    {
+      "id": "product-detail-05",
+      "class": "product-detail",
+      "path": "pages/product-detail/product-detail-05.html",
+      "gold": "gold/product-detail-05.json",
+      "sha256": "sha256:b9a8ba71ee573f9ffea39efaeea6f8e978c8e328f96e9f93a5a91855193b6d7c",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string"
+          },
+          "rating": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    {
+      "id": "product-detail-06",
+      "class": "product-detail",
+      "path": "pages/product-detail/product-detail-06.html",
+      "gold": "gold/product-detail-06.json",
+      "sha256": "sha256:bad4228f63d5778f5a1675a347f2ea5f6d772606f679f7d02f03889603294d8c",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string"
+          },
+          "rating": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    {
+      "id": "product-detail-07",
+      "class": "product-detail",
+      "path": "pages/product-detail/product-detail-07.html",
+      "gold": "gold/product-detail-07.json",
+      "sha256": "sha256:03637980766d0cb863f1ea5a0f556cc9803479037483dc575adf16451d8471ac",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string"
+          },
+          "rating": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    {
+      "id": "product-detail-08",
+      "class": "product-detail",
+      "path": "pages/product-detail/product-detail-08.html",
+      "gold": "gold/product-detail-08.json",
+      "sha256": "sha256:f00af6d0926b79b05b0a9b9d178b6e2d10bbaec7c99d5f996ec9839c89175d80",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string"
+          },
+          "rating": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    {
+      "id": "product-detail-09",
+      "class": "product-detail",
+      "path": "pages/product-detail/product-detail-09.html",
+      "gold": "gold/product-detail-09.json",
+      "sha256": "sha256:13345b49422bc8b28694f78d66d47f9ae19b306e52f9166228ee07d1536ee83b",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string"
+          },
+          "rating": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    {
+      "id": "product-detail-10",
+      "class": "product-detail",
+      "path": "pages/product-detail/product-detail-10.html",
+      "gold": "gold/product-detail-10.json",
+      "sha256": "sha256:3666842c3a4f538244aa4019a22bd45ab8d9a96cf04a4bf2cd849fbe9585a3ec",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string"
+          },
+          "rating": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    {
+      "id": "product-detail-11",
+      "class": "product-detail",
+      "path": "pages/product-detail/product-detail-11.html",
+      "gold": "gold/product-detail-11.json",
+      "sha256": "sha256:da07b4005ecee793a23a53792c2b4211ff6a810dfade15d14b44993e8f9125c0",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string"
+          },
+          "rating": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    {
+      "id": "product-detail-12",
+      "class": "product-detail",
+      "path": "pages/product-detail/product-detail-12.html",
+      "gold": "gold/product-detail-12.json",
+      "sha256": "sha256:1e22a31a30639a56b329e5f8289f43792db8daa050366fc42642835ae7f316d3",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string"
+          },
+          "rating": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    {
+      "id": "article-01",
+      "class": "article",
+      "path": "pages/article/article-01.html",
+      "gold": "gold/article-01.json",
+      "sha256": "sha256:511b2a1a1729a9682fb2df4c6a3eb6584864d96c6b91af6fc18ee8809ce8214e",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "author",
+          "published_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "category": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "article-02",
+      "class": "article",
+      "path": "pages/article/article-02.html",
+      "gold": "gold/article-02.json",
+      "sha256": "sha256:fa4f690c8de3c18f248359f87a7142a46a7174bc174eb31f7995f80760bf1d48",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "author",
+          "published_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "x-jsonld": "headline"
+          },
+          "author": {
+            "type": "string"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date",
+            "x-jsonld": "datePublished"
+          },
+          "category": {
+            "type": "string",
+            "x-jsonld": "articleSection"
+          }
+        },
+        "x-jsonld-type": "Article"
+      }
+    },
+    {
+      "id": "article-03",
+      "class": "article",
+      "path": "pages/article/article-03.html",
+      "gold": "gold/article-03.json",
+      "sha256": "sha256:fa5c336a428cb967cee664a13780d2b21cc20266642939cb5c00dd1623ee5ee7",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "author",
+          "published_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "category": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "article-04",
+      "class": "article",
+      "path": "pages/article/article-04.html",
+      "gold": "gold/article-04.json",
+      "sha256": "sha256:49d9f57b44325f34f0ce3c530605e6e6e3bd399515481cba78387a72fbb805e0",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "author",
+          "published_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "category": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "article-05",
+      "class": "article",
+      "path": "pages/article/article-05.html",
+      "gold": "gold/article-05.json",
+      "sha256": "sha256:7646a2ddff51d430fd4908f4aa1aaefc1ac837de78162876a6b04feea887e194",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "author",
+          "published_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "category": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "article-06",
+      "class": "article",
+      "path": "pages/article/article-06.html",
+      "gold": "gold/article-06.json",
+      "sha256": "sha256:0de6dc8e3e66289d3023a6d41922e33325fd693b3b1507a66c7b2d77ea4661f5",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "author",
+          "published_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "x-jsonld": "headline"
+          },
+          "author": {
+            "type": "string"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date",
+            "x-jsonld": "datePublished"
+          },
+          "category": {
+            "type": "string",
+            "x-jsonld": "articleSection"
+          }
+        },
+        "x-jsonld-type": "Article"
+      }
+    },
+    {
+      "id": "article-07",
+      "class": "article",
+      "path": "pages/article/article-07.html",
+      "gold": "gold/article-07.json",
+      "sha256": "sha256:7b9267e5a1a1aa2ae6ef952f3f5653d2c3508dd761ca80b74140224beeeb59db",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "author",
+          "published_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "category": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "article-08",
+      "class": "article",
+      "path": "pages/article/article-08.html",
+      "gold": "gold/article-08.json",
+      "sha256": "sha256:4ecf2823123af5391a2ffc4d5dfddcecdf153f9097a5d1e62933f35f42b56029",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "author",
+          "published_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "category": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "article-09",
+      "class": "article",
+      "path": "pages/article/article-09.html",
+      "gold": "gold/article-09.json",
+      "sha256": "sha256:c5f01fe9ffe740fd7b35f5a1ff6dc38a58e18aab41e24ccf4c6377a4d40f32fc",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "author",
+          "published_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "category": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "article-10",
+      "class": "article",
+      "path": "pages/article/article-10.html",
+      "gold": "gold/article-10.json",
+      "sha256": "sha256:fea32bcae748ddf97102b9e74cd03bf316cf6a4582f278402a11fc71f76c9dd6",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "author",
+          "published_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "x-jsonld": "headline"
+          },
+          "author": {
+            "type": "string"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date",
+            "x-jsonld": "datePublished"
+          },
+          "category": {
+            "type": "string",
+            "x-jsonld": "articleSection"
+          }
+        },
+        "x-jsonld-type": "Article"
+      }
+    },
+    {
+      "id": "article-11",
+      "class": "article",
+      "path": "pages/article/article-11.html",
+      "gold": "gold/article-11.json",
+      "sha256": "sha256:159854ee6bf41428a54636b8907f8b0ec93623972076fab319a94527c6bfad7a",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "author",
+          "published_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "category": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "article-12",
+      "class": "article",
+      "path": "pages/article/article-12.html",
+      "gold": "gold/article-12.json",
+      "sha256": "sha256:e9a02f56d078287ca7c155fe047c94858284afd07da2cc0b6d00d4773b38c9df",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "author",
+          "published_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "category": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "listing-table-01",
+      "class": "listing-table",
+      "path": "pages/listing-table/listing-table-01.html",
+      "gold": "gold/listing-table-01.json",
+      "sha256": "sha256:5981d7493fb1ba9af8ac40864862e1d7ddd90f73d4abe12f4f80da1e35758d2f",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "listing-table-02",
+      "class": "listing-table",
+      "path": "pages/listing-table/listing-table-02.html",
+      "gold": "gold/listing-table-02.json",
+      "sha256": "sha256:dff2a18be9b2b8887c845456026a84058cbd17fc7cf4265aeba8e2eb1655b9cd",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "listing-table-03",
+      "class": "listing-table",
+      "path": "pages/listing-table/listing-table-03.html",
+      "gold": "gold/listing-table-03.json",
+      "sha256": "sha256:b63c3a8cffb5cf37cde910789cc0ab1679450f256ecea882f3bdacb47627b72b",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "listing-table-04",
+      "class": "listing-table",
+      "path": "pages/listing-table/listing-table-04.html",
+      "gold": "gold/listing-table-04.json",
+      "sha256": "sha256:d36a36d82c72803ec4a01b3d381716aa2859216232679569ae56d6e0d0b39e11",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "string",
+            "x-jsonld": "availability"
+          }
+        },
+        "x-jsonld-type": "Product"
+      }
+    },
+    {
+      "id": "listing-table-05",
+      "class": "listing-table",
+      "path": "pages/listing-table/listing-table-05.html",
+      "gold": "gold/listing-table-05.json",
+      "sha256": "sha256:28ff2c2bbbbf21940064ee0c8de8914891a250bc6bfbf9f36a74bdbe70b515dc",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "listing-table-06",
+      "class": "listing-table",
+      "path": "pages/listing-table/listing-table-06.html",
+      "gold": "gold/listing-table-06.json",
+      "sha256": "sha256:825777135c201314d8e907c108657295b085990313e3c547c7417ab21302fee4",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "listing-table-07",
+      "class": "listing-table",
+      "path": "pages/listing-table/listing-table-07.html",
+      "gold": "gold/listing-table-07.json",
+      "sha256": "sha256:4bf9fd2ccf53b0f7b4e3d5a5faef0b91acb8805e5706001dbce756c895781f47",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "listing-table-08",
+      "class": "listing-table",
+      "path": "pages/listing-table/listing-table-08.html",
+      "gold": "gold/listing-table-08.json",
+      "sha256": "sha256:842994640504eeaf3ea7ec9556ef4b5f4a8bb96f44e96ea2340efdfc1bd95244",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "string",
+            "x-jsonld": "availability"
+          }
+        },
+        "x-jsonld-type": "Product"
+      }
+    },
+    {
+      "id": "listing-table-09",
+      "class": "listing-table",
+      "path": "pages/listing-table/listing-table-09.html",
+      "gold": "gold/listing-table-09.json",
+      "sha256": "sha256:a29f2f157ce2b8b7296271d0674d67ccc576ba38f29473c5028fb0deccfa045a",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "listing-table-10",
+      "class": "listing-table",
+      "path": "pages/listing-table/listing-table-10.html",
+      "gold": "gold/listing-table-10.json",
+      "sha256": "sha256:abe4e967d52d5b517be227d42362785743b704f64b4e65659a379860066be5c4",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "listing-table-11",
+      "class": "listing-table",
+      "path": "pages/listing-table/listing-table-11.html",
+      "gold": "gold/listing-table-11.json",
+      "sha256": "sha256:ab3b0201be3a105b22fe905a9a117b3a454a93c07781558301e85765acecabda",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "listing-table-12",
+      "class": "listing-table",
+      "path": "pages/listing-table/listing-table-12.html",
+      "gold": "gold/listing-table-12.json",
+      "sha256": "sha256:ca35d1633219fe2137af50c72bace422c26eda6acc2a1b0371c3819fbe2c584a",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "string",
+            "x-jsonld": "availability"
+          }
+        },
+        "x-jsonld-type": "Product"
+      }
+    },
+    {
+      "id": "docs-like-01",
+      "class": "docs-like",
+      "path": "pages/docs-like/docs-like-01.html",
+      "gold": "gold/docs-like-01.json",
+      "sha256": "sha256:0fe3a8fec487fb89e0006ed2491f99c2cddf5d6a727a5c7c06a971c62f169d54",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "audience": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "docs-like-02",
+      "class": "docs-like",
+      "path": "pages/docs-like/docs-like-02.html",
+      "gold": "gold/docs-like-02.json",
+      "sha256": "sha256:fa791d395beff8d4a480b96ea21bc00928a36dcf7df1cbfc9f62b59934b1e4b4",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "x-jsonld": "headline"
+          },
+          "version": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date",
+            "x-jsonld": "dateModified"
+          },
+          "audience": {
+            "type": "string"
+          }
+        },
+        "x-jsonld-type": "TechArticle"
+      }
+    },
+    {
+      "id": "docs-like-03",
+      "class": "docs-like",
+      "path": "pages/docs-like/docs-like-03.html",
+      "gold": "gold/docs-like-03.json",
+      "sha256": "sha256:54540821255cc97ed5bfe5d5071af30425962a67e58c8f631edc44c945e3d892",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "audience": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "docs-like-04",
+      "class": "docs-like",
+      "path": "pages/docs-like/docs-like-04.html",
+      "gold": "gold/docs-like-04.json",
+      "sha256": "sha256:021cb693e46a3f7c248beb59b3777ec7267c45e796445a2224f46ab815d908b0",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "audience": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "docs-like-05",
+      "class": "docs-like",
+      "path": "pages/docs-like/docs-like-05.html",
+      "gold": "gold/docs-like-05.json",
+      "sha256": "sha256:a42c0905fc70c81375356987d7f5b516cc636c29826887cb19ee814fd4bca115",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "audience": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "docs-like-06",
+      "class": "docs-like",
+      "path": "pages/docs-like/docs-like-06.html",
+      "gold": "gold/docs-like-06.json",
+      "sha256": "sha256:651c83439425143112cd112461f5f52a7764dcc21804bbea895829eb6808b3bc",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "x-jsonld": "headline"
+          },
+          "version": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date",
+            "x-jsonld": "dateModified"
+          },
+          "audience": {
+            "type": "string"
+          }
+        },
+        "x-jsonld-type": "TechArticle"
+      }
+    },
+    {
+      "id": "docs-like-07",
+      "class": "docs-like",
+      "path": "pages/docs-like/docs-like-07.html",
+      "gold": "gold/docs-like-07.json",
+      "sha256": "sha256:1986e8249ea0c78c1012dbe91c0c44fc8ef0cbba29dd3928f11567c509da0f1b",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "audience": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "docs-like-08",
+      "class": "docs-like",
+      "path": "pages/docs-like/docs-like-08.html",
+      "gold": "gold/docs-like-08.json",
+      "sha256": "sha256:10ce5d833361b0a0b432c443b4e0351e4fa9d00df6acb37a3a4c7b66c03bd416",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "audience": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "docs-like-09",
+      "class": "docs-like",
+      "path": "pages/docs-like/docs-like-09.html",
+      "gold": "gold/docs-like-09.json",
+      "sha256": "sha256:5152ed7f1d2fbd00514efc1cd918f654ec967ee2e8b6d10019c51b39a3d9c70d",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "audience": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "docs-like-10",
+      "class": "docs-like",
+      "path": "pages/docs-like/docs-like-10.html",
+      "gold": "gold/docs-like-10.json",
+      "sha256": "sha256:03bd7263c217c27d8683f39a5979c520eea49c5687568297607d6143af2274f8",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "x-jsonld": "headline"
+          },
+          "version": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date",
+            "x-jsonld": "dateModified"
+          },
+          "audience": {
+            "type": "string"
+          }
+        },
+        "x-jsonld-type": "TechArticle"
+      }
+    },
+    {
+      "id": "docs-like-11",
+      "class": "docs-like",
+      "path": "pages/docs-like/docs-like-11.html",
+      "gold": "gold/docs-like-11.json",
+      "sha256": "sha256:793e0a31fa204a9484d6c3f07499c22f2b5f5da53588ba8e9aea8dc62a5a2793",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "audience": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "docs-like-12",
+      "class": "docs-like",
+      "path": "pages/docs-like/docs-like-12.html",
+      "gold": "gold/docs-like-12.json",
+      "sha256": "sha256:5617997b6f86bd6c3e7a93ec39fb2135321005d2596af158aeaa40c2437b44b8",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "audience": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "event-detail-01",
+      "class": "event-detail",
+      "path": "pages/event-detail/event-detail-01.html",
+      "gold": "gold/event-detail-01.json",
+      "sha256": "sha256:03da5e9cf39532c90d1a5285f17b47c893fd1010353c2dbe01ae6dc6127b3900",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "starts_at",
+          "location"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "location": {
+            "type": "string"
+          },
+          "organizer": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "event-detail-02",
+      "class": "event-detail",
+      "path": "pages/event-detail/event-detail-02.html",
+      "gold": "gold/event-detail-02.json",
+      "sha256": "sha256:ec68564586b7f4afdba661b95fe84a2ae8f4e30d88aa1f2a55a80b2cba057851",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "starts_at",
+          "location"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "x-jsonld": "name"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date",
+            "x-jsonld": "startDate"
+          },
+          "location": {
+            "type": "string"
+          },
+          "organizer": {
+            "type": "string"
+          }
+        },
+        "x-jsonld-type": "Event"
+      }
+    },
+    {
+      "id": "event-detail-03",
+      "class": "event-detail",
+      "path": "pages/event-detail/event-detail-03.html",
+      "gold": "gold/event-detail-03.json",
+      "sha256": "sha256:19046ce5764f4e5b8fec3ba3267c183ebc55a8444e6f8c90cb96616d2bd32bea",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "starts_at",
+          "location"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "location": {
+            "type": "string"
+          },
+          "organizer": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "event-detail-04",
+      "class": "event-detail",
+      "path": "pages/event-detail/event-detail-04.html",
+      "gold": "gold/event-detail-04.json",
+      "sha256": "sha256:cd7ef63b2ea854a8590897df3ab35faf1b66e107f769d5b0ebb2d78f662df7ef",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "starts_at",
+          "location"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "location": {
+            "type": "string"
+          },
+          "organizer": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "event-detail-05",
+      "class": "event-detail",
+      "path": "pages/event-detail/event-detail-05.html",
+      "gold": "gold/event-detail-05.json",
+      "sha256": "sha256:5f21324270bf215020d6f27e4a43ecd8d716157b7e2ab198411f790c983c627d",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "starts_at",
+          "location"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "location": {
+            "type": "string"
+          },
+          "organizer": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "event-detail-06",
+      "class": "event-detail",
+      "path": "pages/event-detail/event-detail-06.html",
+      "gold": "gold/event-detail-06.json",
+      "sha256": "sha256:abe89b2e5971ae4c09ee13ce5cf061d72fa2a71b535752ff8bb529464ae6c6e7",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "starts_at",
+          "location"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "x-jsonld": "name"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date",
+            "x-jsonld": "startDate"
+          },
+          "location": {
+            "type": "string"
+          },
+          "organizer": {
+            "type": "string"
+          }
+        },
+        "x-jsonld-type": "Event"
+      }
+    },
+    {
+      "id": "event-detail-07",
+      "class": "event-detail",
+      "path": "pages/event-detail/event-detail-07.html",
+      "gold": "gold/event-detail-07.json",
+      "sha256": "sha256:94ed261a924aeb0b800802ec23aea194a684e5ded9e62702640f7ecb57bc2b63",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "starts_at",
+          "location"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "location": {
+            "type": "string"
+          },
+          "organizer": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "event-detail-08",
+      "class": "event-detail",
+      "path": "pages/event-detail/event-detail-08.html",
+      "gold": "gold/event-detail-08.json",
+      "sha256": "sha256:0c3d00bcbbd4c769340a0daac6468cc2c0df72d36044abc7bfa7334572cd69be",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "starts_at",
+          "location"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "location": {
+            "type": "string"
+          },
+          "organizer": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "event-detail-09",
+      "class": "event-detail",
+      "path": "pages/event-detail/event-detail-09.html",
+      "gold": "gold/event-detail-09.json",
+      "sha256": "sha256:c253fc7cc27b2b84fda2ddc4ca2145918048a2483b5fc5ee9a80db159057d691",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "starts_at",
+          "location"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "location": {
+            "type": "string"
+          },
+          "organizer": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "event-detail-10",
+      "class": "event-detail",
+      "path": "pages/event-detail/event-detail-10.html",
+      "gold": "gold/event-detail-10.json",
+      "sha256": "sha256:86f7231eeb32ceb377f2d5d660d6ed4bbd57cd922537d683e41e51ec792082df",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "starts_at",
+          "location"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "x-jsonld": "name"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date",
+            "x-jsonld": "startDate"
+          },
+          "location": {
+            "type": "string"
+          },
+          "organizer": {
+            "type": "string"
+          }
+        },
+        "x-jsonld-type": "Event"
+      }
+    },
+    {
+      "id": "event-detail-11",
+      "class": "event-detail",
+      "path": "pages/event-detail/event-detail-11.html",
+      "gold": "gold/event-detail-11.json",
+      "sha256": "sha256:14cd324846a93b9163946b16d79ad398cdc4ce6f4dcd764695c50da2ee3ff5c1",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "starts_at",
+          "location"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "location": {
+            "type": "string"
+          },
+          "organizer": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "event-detail-12",
+      "class": "event-detail",
+      "path": "pages/event-detail/event-detail-12.html",
+      "gold": "gold/event-detail-12.json",
+      "sha256": "sha256:8f86f5bfba9e7064d54fdf0535bf6c4446e1628fc64840f1b3077856d744f329",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "starts_at",
+          "location"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "location": {
+            "type": "string"
+          },
+          "organizer": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ],
+  "training": [
+    {
+      "id": "train-product-detail-1",
+      "class": "product-detail",
+      "path": "training/train-product-detail-1.html",
+      "sha256": "sha256:d82c095abf85efa3a0eb6db60377c4ea54b36d548071cb823a4dfb3e8b1ad722",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string"
+          },
+          "rating": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    {
+      "id": "train-product-detail-2",
+      "class": "product-detail",
+      "path": "training/train-product-detail-2.html",
+      "sha256": "sha256:d385fe11c8eb3aa1de4349d3a1ee2ea110f54efeb7195d05bd3be42d46206005",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string"
+          },
+          "rating": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    {
+      "id": "train-product-detail-3",
+      "class": "product-detail",
+      "path": "training/train-product-detail-3.html",
+      "sha256": "sha256:89a137860965f1ec17b5b7b093253fb1f584d8d060ff09bccc5b3d4a4a17c1e5",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "string"
+          },
+          "rating": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    {
+      "id": "train-article-1",
+      "class": "article",
+      "path": "training/train-article-1.html",
+      "sha256": "sha256:6341c9b1bbc99e5bf5868b0a212b7ed238a4208b31c4c1af50b21d49d690d23c",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "author",
+          "published_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "category": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "train-article-2",
+      "class": "article",
+      "path": "training/train-article-2.html",
+      "sha256": "sha256:60c913eaff7498c8601594bb8e0f82f85c0f7a810674c1ab55ba683044cec8ec",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "author",
+          "published_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "x-jsonld": "headline"
+          },
+          "author": {
+            "type": "string"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date",
+            "x-jsonld": "datePublished"
+          },
+          "category": {
+            "type": "string",
+            "x-jsonld": "articleSection"
+          }
+        },
+        "x-jsonld-type": "Article"
+      }
+    },
+    {
+      "id": "train-article-3",
+      "class": "article",
+      "path": "training/train-article-3.html",
+      "sha256": "sha256:7f4ca8ebcf9ff706016cb072cbe2d8321e0e74ae6910784e3b869b33c83ee020",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "author",
+          "published_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "category": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "train-listing-table-1",
+      "class": "listing-table",
+      "path": "training/train-listing-table-1.html",
+      "sha256": "sha256:621194c68deefdd4e0aba0a7a171da9848ccdc4523b497768b43bcdd5b342529",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "train-listing-table-2",
+      "class": "listing-table",
+      "path": "training/train-listing-table-2.html",
+      "sha256": "sha256:af497d36355bd812195f40c55e23e5b1c9ee32c7c07a35093f9046d26543e679",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "train-listing-table-3",
+      "class": "listing-table",
+      "path": "training/train-listing-table-3.html",
+      "sha256": "sha256:41b0a3cf0af04b67a39a30665fd46da312dff04a50c9dc20a966d978dbe28798",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name",
+          "price",
+          "sku"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "train-docs-like-1",
+      "class": "docs-like",
+      "path": "training/train-docs-like-1.html",
+      "sha256": "sha256:88ad1321157908fcb0808919a2f3875cce2968133269d3290d191e32f922b52b",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "audience": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "train-docs-like-2",
+      "class": "docs-like",
+      "path": "training/train-docs-like-2.html",
+      "sha256": "sha256:32e6cfdc81dc17b27b395af0ea944a0e190922633f0c7cfcdb7050d314db89a3",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "x-jsonld": "headline"
+          },
+          "version": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date",
+            "x-jsonld": "dateModified"
+          },
+          "audience": {
+            "type": "string"
+          }
+        },
+        "x-jsonld-type": "TechArticle"
+      }
+    },
+    {
+      "id": "train-docs-like-3",
+      "class": "docs-like",
+      "path": "training/train-docs-like-3.html",
+      "sha256": "sha256:3d34489c178d6722b092f9cc3a82d00f5b2430c846d4b6b014a7e83de4b6861b",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "version",
+          "updated_at"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "audience": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "train-event-detail-1",
+      "class": "event-detail",
+      "path": "training/train-event-detail-1.html",
+      "sha256": "sha256:e59e9f5f73c6e3ce1f9896af807fdb8feecf325d09d15b6649ab544426f770bd",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "starts_at",
+          "location"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "location": {
+            "type": "string"
+          },
+          "organizer": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "id": "train-event-detail-2",
+      "class": "event-detail",
+      "path": "training/train-event-detail-2.html",
+      "sha256": "sha256:c34473845c221c41f5d10af06ac8f10d3394fa63794da030e941a1ea76ef8e63",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "starts_at",
+          "location"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "x-jsonld": "name"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date",
+            "x-jsonld": "startDate"
+          },
+          "location": {
+            "type": "string"
+          },
+          "organizer": {
+            "type": "string"
+          }
+        },
+        "x-jsonld-type": "Event"
+      }
+    },
+    {
+      "id": "train-event-detail-3",
+      "class": "event-detail",
+      "path": "training/train-event-detail-3.html",
+      "sha256": "sha256:fe7aa39efce6e4751021a4caa372feb8ab28954ad5d87ccddf1e21ab2ee00a87",
+      "schema": {
+        "type": "object",
+        "required": [
+          "title",
+          "starts_at",
+          "location"
+        ],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "location": {
+            "type": "string"
+          },
+          "organizer": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "fields": {
+    "name": "Water Bottle",
+    "price": 11.0,
+    "sku": "WB-111",
+    "availability": "In stock"
+  }
+}

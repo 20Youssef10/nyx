@@ -1,0 +1,9 @@
+{
+  "fields": {
+    "name": "Pocket Torch",
+    "price": 9.99,
+    "sku": "PT-910",
+    "availability": "Low stock",
+    "rating": 3.9
+  }
+}

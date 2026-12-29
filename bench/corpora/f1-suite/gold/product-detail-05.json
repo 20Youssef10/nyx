@@ -1,0 +1,9 @@
+{
+  "fields": {
+    "name": "Travel Kettle",
+    "price": 14.25,
+    "sku": "TK-520",
+    "availability": "In stock",
+    "rating": 4.2
+  }
+}

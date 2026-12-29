@@ -1,0 +1,8 @@
+{
+  "fields": {
+    "name": "Wool Hat",
+    "price": 16.25,
+    "sku": "WH-131",
+    "availability": "In stock"
+  }
+}
