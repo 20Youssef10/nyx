@@ -37,7 +37,7 @@ use nyx_iface::{
     SessionActRequest, SessionAction, SessionBudget, SessionInfo, SessionState, SessionSummary,
     Target,
 };
-use nyx_store::{now_unix, SessionStore};
+use nyx_store::{now_unix, SessionStore, StateStore};
 use sha2::{Digest, Sha256};
 
 /// Crate name, for diagnostics wiring.
@@ -1046,7 +1046,7 @@ pub trait ErasedSessionService: Send + Sync {
 
 impl<S> SessionService<S>
 where
-    S: SessionStore + nyx_store::AuthStore + Send + Sync + 'static,
+    S: SessionStore + nyx_store::AuthStore + nyx_store::StateStore + Send + Sync + 'static,
 {
     /// Build over store + principal service + audit sink + factory.
     pub fn new(
@@ -3014,9 +3014,9 @@ where
     async fn execute_one(
         &self,
         actor: &Principal,
-        /// ActionLog/audit actor label: the principal id for agent
-        /// actions, `human/<principal_id>` for HITL human input
-        /// (Batch 5; additive — old rows keep plain principal ids).
+        // ActionLog/audit actor label: the principal id for agent
+        // actions, `human/<principal_id>` for HITL human input
+        // (Batch 5; additive — old rows keep plain principal ids).
         actor_label: &str,
         session_id: &str,
         rec: &nyx_store::SessionRecord,
@@ -4006,7 +4006,7 @@ where
 #[async_trait]
 impl<S> ErasedSessionService for SessionService<S>
 where
-    S: SessionStore + nyx_store::AuthStore + Send + Sync + 'static,
+    S: SessionStore + nyx_store::AuthStore + nyx_store::StateStore + Send + Sync + 'static,
 {
     async fn create(
         &self,
