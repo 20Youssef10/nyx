@@ -657,7 +657,7 @@ async fn run_cycle(ctx: &WorkerCtx, worker_id: usize, cycle: u64) -> Result<(), 
         // live driver, then recover through the journal. Assertions:
         // recovery succeeds, `fill` is a replay gap (never replayed),
         // and no fill kind appears in the replayed set.
-        if ctx.crash_every_cycles > 0 && cycle % ctx.crash_every_cycles == 0 {
+        if ctx.crash_every_cycles > 0 && cycle.is_multiple_of(ctx.crash_every_cycles) {
             ctx.service
                 .crash_session(&ctx.principal, &sid)
                 .await
@@ -727,7 +727,7 @@ async fn run_cycle(ctx: &WorkerCtx, worker_id: usize, cycle: u64) -> Result<(), 
             &ctx.counters,
         )
         .await?;
-        if ctx.screenshot_every_cycles > 0 && cycle % ctx.screenshot_every_cycles == 0 {
+        if ctx.screenshot_every_cycles > 0 && cycle.is_multiple_of(ctx.screenshot_every_cycles) {
             act_counted(
                 &ctx.service,
                 &ctx.principal,

@@ -145,7 +145,7 @@ pub fn compare_pages(
         names.sort();
         let mut downstream_equal_by_artefact = BTreeMap::new();
         for name in &names {
-            let equal = artefacts.get(&page_id).map_or(true, |per_version| {
+            let equal = artefacts.get(&page_id).is_none_or(|per_version| {
                 let hashes: Vec<&str> = per_version
                     .values()
                     .filter_map(|by_name| by_name.get(name).map(|s| s.as_str()))
@@ -611,7 +611,7 @@ mod tests {
         assert_eq!(comps.len(), 1);
         assert!(comps[0].snapshot_equal);
         assert!(comps[0].downstream_equal);
-        assert_eq!(comps[0].downstream_equal_by_artefact["record.json"], true);
+        assert!(comps[0].downstream_equal_by_artefact["record.json"]);
     }
 
     #[test]
