@@ -21,8 +21,8 @@ use std::sync::Arc;
 use nyx_store::{
     AnyBlobStore, AnyStore, AuthStore, BlobStore, BudgetRecord, CompletePage, DiffRecord,
     FrontierOutcome, LlmUsageRecordRow, LocalBlobStore, MonitorRecord, PageSnapshot, PgStore,
-    PrincipalRecord,
-    RecipeVersionRecord, S3BlobStore, S3Config, ScheduleRecord, SqliteStore, StateStore,
+    PrincipalRecord, RecipeVersionRecord, S3BlobStore, S3Config, ScheduleRecord, SqliteStore,
+    StateStore,
 };
 
 const T0: i64 = 1_782_000_000;
@@ -842,10 +842,7 @@ async fn llm_usage_reservation_roundtrip_and_contention() {
         .adjust_llm_usage(&pid, day, 0, 70 - 100)
         .await
         .unwrap();
-    h.store
-        .adjust_llm_usage(&pid, day, -1, -100)
-        .await
-        .unwrap();
+    h.store.adjust_llm_usage(&pid, day, -1, -100).await.unwrap();
     let usage = h.store.get_usage(&pid, day).await.unwrap();
     assert_eq!(usage.llm_calls, 1, "{usage:?}");
     assert_eq!(usage.llm_tokens, 70, "{usage:?}");

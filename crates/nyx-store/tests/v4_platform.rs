@@ -475,6 +475,10 @@ async fn v9_database_upgrades_to_v10_llm_usage() {
     assert_eq!(usage.requests, 4);
     assert_eq!(usage.llm_calls, 0);
     assert_eq!(usage.llm_tokens, 0);
-    assert!(store.list_llm_usage("prn-legacy", 10).await.unwrap().is_empty());
+    assert!(store
+        .list_llm_usage("prn-legacy", 10)
+        .await
+        .unwrap()
+        .is_empty());
     cleanup(&db);
 }

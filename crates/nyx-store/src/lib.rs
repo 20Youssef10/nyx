@@ -3661,10 +3661,7 @@ impl SqliteStore {
     }
 
     /// Append one `llm_usage` ledger row; returns its id.
-    pub async fn record_llm_usage(
-        &self,
-        rec: &LlmUsageRecordRow,
-    ) -> Result<i64, StoreError> {
+    pub async fn record_llm_usage(&self, rec: &LlmUsageRecordRow) -> Result<i64, StoreError> {
         let _guard = self.write_lock.lock().await;
         let res = sqlx::query(
             "INSERT INTO llm_usage(principal_id, op, provider, model, prompt_tokens, \
@@ -8045,12 +8042,28 @@ impl AuthStore for AnyStore {
     ) -> Result<bool, StoreError> {
         match self {
             AnyStore::Sqlite(s) => {
-                AuthStore::try_reserve_llm_usage(s, principal_id, day, calls, tokens, max_calls, max_tokens)
-                    .await
+                AuthStore::try_reserve_llm_usage(
+                    s,
+                    principal_id,
+                    day,
+                    calls,
+                    tokens,
+                    max_calls,
+                    max_tokens,
+                )
+                .await
             }
             AnyStore::Postgres(p) => {
-                AuthStore::try_reserve_llm_usage(p, principal_id, day, calls, tokens, max_calls, max_tokens)
-                    .await
+                AuthStore::try_reserve_llm_usage(
+                    p,
+                    principal_id,
+                    day,
+                    calls,
+                    tokens,
+                    max_calls,
+                    max_tokens,
+                )
+                .await
             }
         }
     }

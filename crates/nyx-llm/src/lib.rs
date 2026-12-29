@@ -257,7 +257,10 @@ pub trait LlmProvider: Send + Sync {
 /// follow a redirect to a different host (the configured endpoint
 /// is the trust boundary; a silent cross-host bounce would not be)
 /// and stops after a small hop budget.
-fn http_client(connect_timeout: Duration, total_timeout: Duration) -> Result<reqwest::Client, LlmError> {
+fn http_client(
+    connect_timeout: Duration,
+    total_timeout: Duration,
+) -> Result<reqwest::Client, LlmError> {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() > 3 {
             return attempt.stop();
@@ -303,18 +306,14 @@ fn status_error(status: reqwest::StatusCode) -> LlmError {
 
 /// Read a success body with the size cap applied before parsing.
 async fn read_capped(resp: reqwest::Response) -> Result<serde_json::Value, LlmError> {
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| map_reqwest_err(&e))?;
+    let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
     if bytes.len() > MAX_RESPONSE_BYTES {
         return Err(LlmError::MalformedResponse(
             "provider response exceeds size cap".to_string(),
         ));
     }
-    serde_json::from_slice(&bytes).map_err(|_| {
-        LlmError::MalformedResponse("provider response is not JSON".to_string())
-    })
+    serde_json::from_slice(&bytes)
+        .map_err(|_| LlmError::MalformedResponse("provider response is not JSON".to_string()))
 }
 
 /// OpenAI-compatible Chat Completions provider
@@ -388,9 +387,7 @@ impl LlmProvider for OpenAiCompatProvider {
             .get("choices")
             .and_then(|c| c.as_array())
             .and_then(|choices| choices.first())
-            .ok_or_else(|| {
-                LlmError::MalformedResponse("missing choices[0]".to_string())
-            })?;
+            .ok_or_else(|| LlmError::MalformedResponse("missing choices[0]".to_string()))?;
         let text = choice
             .pointer("/message/content")
             .and_then(|c| c.as_str())
@@ -497,9 +494,7 @@ impl LlmProvider for OllamaProvider {
         let text = value
             .pointer("/message/content")
             .and_then(|c| c.as_str())
-            .ok_or_else(|| {
-                LlmError::MalformedResponse("missing message.content".to_string())
-            })?
+            .ok_or_else(|| LlmError::MalformedResponse("missing message.content".to_string()))?
             .to_string();
         let model = value
             .get("model")

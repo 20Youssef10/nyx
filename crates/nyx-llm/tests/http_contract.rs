@@ -33,13 +33,9 @@ fn stub_server(responses: Vec<String>) -> (String, mpsc::Receiver<String>) {
                     Ok(n) => {
                         buf.extend_from_slice(&chunk[..n]);
                         if header_end.is_none() {
-                            if let Some(pos) = buf
-                                .windows(4)
-                                .position(|w| w == b"\r\n\r\n")
-                            {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                                 header_end = Some(pos + 4);
-                                let head =
-                                    String::from_utf8_lossy(&buf[..pos]).into_owned();
+                                let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
                                 for line in head.lines() {
                                     if let Some((k, v)) = line.split_once(':') {
                                         if k.trim().eq_ignore_ascii_case("content-length") {
@@ -72,7 +68,11 @@ fn http_response(status: &str, body: &str) -> String {
     )
 }
 
-fn provider(base: &str, provider_id: &str, key: Option<&str>) -> std::sync::Arc<dyn nyx_llm::LlmProvider> {
+fn provider(
+    base: &str,
+    provider_id: &str,
+    key: Option<&str>,
+) -> std::sync::Arc<dyn nyx_llm::LlmProvider> {
     let mut pairs = vec![
         ("NYX_LLM_PROVIDER", provider_id),
         ("NYX_LLM_BASE_URL", base),
