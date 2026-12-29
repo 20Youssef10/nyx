@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nyx_auth::{require_scope, scopes, AuthError};
-use nyx_iface::{AnswerRequest, AnswerResult, Citation, LlmUsageSummary, Principal};
+use nyx_iface::{AnswerRequest, AnswerResult, Citation, Principal};
 use nyx_llm::{estimate_tokens, LlmError};
 use nyx_store::{now_unix, LlmUsageRecordRow, StateStore, StoreError};
 
@@ -137,7 +137,8 @@ const STOPWORDS: &[&str] = &[
     "does", "did", "done", "have", "has", "had", "how", "why", "who", "the", "and", "for", "are",
     "was", "were", "been", "being", "this", "that", "these", "those", "from", "into", "about",
     "can", "could", "should", "would", "will", "shall", "may", "might", "must", "there", "their",
-    "they", "them", "then", "than", "too", "very", "just", "also",
+    "they", "them", "then", "than", "too", "very", "just", "also", "is", "of", "a", "an", "in",
+    "on", "at", "to", "by", "it", "its", "as", "or", "be", "am",
 ];
 
 fn query_tokens(text: &str) -> Vec<String> {
@@ -401,15 +402,12 @@ where
             );
         }
         let (answer_text, citations, dropped) = validate_citations(&completion.text, &valid);
-        let summary = LlmUsageSummary {
-            provider: provider.id().to_string(),
-            model: completion.model.clone(),
-            prompt_tokens: completion.usage.prompt_tokens,
-            completion_tokens: completion.usage.completion_tokens,
-            total_tokens: completion.usage.total_observed(),
-            reported: completion.usage.reported,
+        let summary = nyx_llm::usage_summary(
+            &completion.usage,
+            provider.id(),
+            &completion.model,
             estimated_tokens,
-        };
+        );
         self.auth
             .audit(
                 &principal.id,
@@ -563,6 +561,23 @@ fn retrieve(sources: &[(String, String, String)], query: &[String]) -> Vec<Retri
             .then_with(|| a.chunk_index.cmp(&b.chunk_index))
     });
     hits.truncate(ANSWER_TOP_K);
+    // Pinned refusal floor (architecture §5.3): at least one
+    // distinct query content token must match a retrieved chunk,
+    // and matched tokens must cover at least a third of the
+    // query's content tokens — otherwise retrieval confidence is
+    // below the floor and the caller refuses without an LLM call.
+    let mut matched: BTreeSet<&str> = BTreeSet::new();
+    for hit in &hits {
+        let doc_tokens: BTreeSet<String> = query_tokens_raw(&hit.text).into_iter().collect();
+        for term in query {
+            if doc_tokens.contains(term) {
+                matched.insert(term.as_str());
+            }
+        }
+    }
+    if matched.is_empty() || matched.len() * 3 < query.len() {
+        return Vec::new();
+    }
     hits
 }
 

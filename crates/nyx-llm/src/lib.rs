@@ -252,6 +252,27 @@ pub trait LlmProvider: Send + Sync {
     async fn complete(&self, req: &CompletionRequest) -> Result<Completion, LlmError>;
 }
 
+/// Project a completion's usage onto the shared wire summary
+/// shape (`nyx_iface::LlmUsageSummary`, FR-17). Callers supply
+/// provider/model/estimate context; reported figures pass
+/// through untouched and unreported stays `None`.
+pub fn usage_summary(
+    usage: &Usage,
+    provider: &str,
+    model: &str,
+    estimated_tokens: u64,
+) -> nyx_iface::LlmUsageSummary {
+    nyx_iface::LlmUsageSummary {
+        provider: provider.to_string(),
+        model: model.to_string(),
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        total_tokens: usage.total_observed(),
+        reported: usage.reported,
+        estimated_tokens,
+    }
+}
+
 /// Build the HTTP client shared by both providers: bounded
 /// connect/total timeouts, and a redirect policy that refuses to
 /// follow a redirect to a different host (the configured endpoint

@@ -155,6 +155,21 @@ async fn boots_snapshot(store: &Store) -> String {
         .unwrap()
 }
 
+/// Agent-visible variant: sync snapshots are owner-visible only,
+/// so agent-principal tests attribute the snapshot to the agent.
+async fn boots_snapshot_for(store: &Store, principal_id: &str) -> String {
+    store
+        .put_snapshot_attributed(
+            BOOTS_PAGE.as_bytes(),
+            Some("text/html"),
+            "ses_answer_test",
+            principal_id,
+            T0,
+        )
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn happy_path_citations_valid_and_usage_recorded() {
     let (store, auth, jobs, fake, owner, db) = setup(
@@ -368,7 +383,6 @@ async fn unreported_usage_keeps_reservation_as_floor() {
         FakeMode::Text("Waterproof [1].".to_string(), unreported),
     )
     .await;
-    let snapshot_id = boots_snapshot(&store).await;
     let agent = agent_with(
         &auth,
         &owner,
@@ -380,6 +394,7 @@ async fn unreported_usage_keeps_reservation_as_floor() {
         },
     )
     .await;
+    let snapshot_id = boots_snapshot_for(&store, &agent.id).await;
     let result = jobs
         .answer(
             &agent,
@@ -414,7 +429,6 @@ async fn budget_exhaustion_denies_second_call_before_network() {
         FakeMode::Text("Waterproof [1].".to_string(), reported_usage()),
     )
     .await;
-    let snapshot_id = boots_snapshot(&store).await;
     let agent = agent_with(
         &auth,
         &owner,
@@ -426,6 +440,7 @@ async fn budget_exhaustion_denies_second_call_before_network() {
         },
     )
     .await;
+    let snapshot_id = boots_snapshot_for(&store, &agent.id).await;
     let req = AnswerRequest {
         question: "Are the trail boots waterproof?".to_string(),
         snapshot_ids: vec![snapshot_id.clone()],
@@ -493,7 +508,6 @@ async fn provider_error_releases_the_reservation() {
         FakeMode::Error(LlmError::ProviderError { status: 503 }),
     )
     .await;
-    let snapshot_id = boots_snapshot(&store).await;
     let agent = agent_with(
         &auth,
         &owner,
@@ -506,6 +520,7 @@ async fn provider_error_releases_the_reservation() {
         },
     )
     .await;
+    let snapshot_id = boots_snapshot_for(&store, &agent.id).await;
     let err = jobs
         .answer(
             &agent,

@@ -132,15 +132,7 @@ where
                 created_at: now,
             })
             .await?;
-        let summary = LlmUsageSummary {
-            provider: provider.id().to_string(),
-            model: done.model.clone(),
-            prompt_tokens: usage.prompt_tokens,
-            completion_tokens: usage.completion_tokens,
-            total_tokens: usage.total_observed(),
-            reported: usage.reported,
-            estimated_tokens,
-        };
+        let summary = nyx_llm::usage_summary(&usage, provider.id(), &done.model, estimated_tokens);
         self.auth
             .audit(
                 &principal.id,
