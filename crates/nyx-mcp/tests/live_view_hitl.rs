@@ -381,8 +381,10 @@ async fn elicitation_gate_reused_and_takeover_never_satisfies_it() {
 
     // Takeover held by the same principal: the gate is NOT satisfied
     // by takeover (architecture §6.3) — incapable still unavailable…
+    // Real-clock base: session_act inside the service reads wall time,
+    // so a synthetic past lease would read as idle-expired there.
     sessions
-        .takeover_acquire_at(&agent, &session_id, T0)
+        .takeover_acquire_at(&agent, &session_id, nyx_store::now_unix())
         .await
         .unwrap();
     let incapable2 = pair(
@@ -426,7 +428,7 @@ async fn elicitation_gate_reused_and_takeover_never_satisfies_it() {
 
     // Release → approve path executes again exactly once.
     sessions
-        .takeover_release_at(&agent, &session_id, T0 + 1)
+        .takeover_release_at(&agent, &session_id, nyx_store::now_unix())
         .await
         .unwrap();
     let approver3 = pair(
