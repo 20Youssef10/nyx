@@ -3629,10 +3629,12 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                     } else {
                         cfg.max_height.max(1)
                     };
-                    // `Binary` decodes the base64 wire form (R12 leg
-                    // measured decoded lengths off the same accessor).
+                    // `Binary` wraps the base64 wire form as text
+                    // (its AsRef<[u8]> yields the base64 bytes — the
+                    // R12 leg's size estimates were taken off the same
+                    // accessor), so decode to the JPEG bytes here.
                     let raw: &[u8] = frame.data.as_ref();
-                    let jpeg: Vec<u8> = raw.to_vec();
+                    let jpeg: Vec<u8> = decode_base64(raw);
                     *task_shared.latest.lock().unwrap_or_else(|p| p.into_inner()) =
                         Some(ScreencastFrame {
                             frame_id: seq,
@@ -3720,6 +3722,39 @@ impl BrowserRuntime for ChromiumCdpRuntime {
             Ok(())
         }
     }
+}
+
+/// Minimal standard-alphabet base64 decoder for CDP `Binary` wire
+/// text (screencast frames; no extra dependency). Whitespace and
+/// padding are tolerated; an invalid byte stops decoding at the
+/// last complete group (browser-produced frames are well-formed).
+fn decode_base64(input: &[u8]) -> Vec<u8> {
+    fn sextet(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(input.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut nbits: u32 = 0;
+    for &b in input {
+        if b == b'=' || b.is_ascii_whitespace() {
+            continue;
+        }
+        let Some(v) = sextet(b) else { break };
+        acc = (acc << 6) | u32::from(v);
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((acc >> nbits) as u8);
+        }
+    }
+    out
 }
 
 /// Lowercase hex encoding for sha256 digests (no extra dependency).
@@ -3978,6 +4013,22 @@ mod tests {
         assert_eq!(cfg.max_width, 1280);
         assert_eq!(cfg.max_height, 800);
         assert_eq!(cfg.every_nth_frame, 1);
+    }
+
+    /// The CDP Binary wire form is base64 text; the decoder must
+    /// reproduce the JPEG SOI prefix and handle padding/whitespace.
+    #[test]
+    fn screencast_base64_decode_round_trip_vectors() {
+        // "/9j/4AAQ" is the base64 of FF D8 FF E0 00 10 (JPEG SOI + APP0 len).
+        assert_eq!(
+            decode_base64(b"/9j/4AAQ"),
+            vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]
+        );
+        assert_eq!(decode_base64(b"QQ=="), vec![0x41]);
+        assert_eq!(decode_base64(b"QUI="), vec![0x41, 0x42]);
+        assert_eq!(decode_base64(b"QUJD"), vec![0x41, 0x42, 0x43]);
+        assert_eq!(decode_base64(b""), Vec::<u8>::new());
+        assert_eq!(decode_base64(b" Q U\nJ D "), vec![0x41, 0x42, 0x43]);
     }
 
     /// An adapter that implements nothing screencast-shaped (the
