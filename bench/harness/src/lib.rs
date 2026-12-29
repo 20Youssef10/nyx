@@ -8,6 +8,7 @@
 
 pub mod bench_suites;
 pub mod experiment;
+pub mod f1suite;
 pub mod manifest;
 pub mod results;
 pub mod score;

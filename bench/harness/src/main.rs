@@ -168,6 +168,17 @@ enum Cmd {
         #[arg(long = "size-bytes")]
         size_bytes: usize,
     },
+    /// Frozen 60-target deterministic extraction F1 suite
+    /// (Phase 3 Batch 3, exit criterion 1 machinery).
+    F1Suite {
+        /// Suite root directory holding targets.json (default:
+        /// bench/corpora/f1-suite in this checkout).
+        #[arg(long)]
+        suite: Option<PathBuf>,
+        /// Run output directory (scores.json/methodology.md).
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// CLI scrape smoke against a running fixture server.
     ScrapeSmoke {
         /// Fixture server base URL (e.g. http://127.0.0.1:PORT).
@@ -205,6 +216,10 @@ async fn main() -> ExitCode {
             &out,
             exclude_held_out,
         ),
+        Cmd::F1Suite { suite, out } => {
+            let suite = suite.unwrap_or_else(nyx_bench::f1suite::default_suite_root);
+            nyx_bench::f1suite::run_f1_suite(&suite, &out)
+        }
         Cmd::ScrapeSmoke {
             base,
             manifest,
