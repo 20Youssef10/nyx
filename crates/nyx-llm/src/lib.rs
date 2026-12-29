@@ -374,7 +374,14 @@ impl LlmProvider for OpenAiCompatProvider {
             "max_tokens": req.max_tokens,
             "temperature": req.temperature,
         });
-        let mut builder = self.client.post(self.endpoint()).json(&body);
+        // Manual JSON body: the workspace reqwest stack does not
+        // enable reqwest's `json` feature.
+        let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
+        let mut builder = self
+            .client
+            .post(self.endpoint())
+            .header("content-type", "application/json")
+            .body(body_text);
         if let Some(key) = &self.api_key {
             builder = builder.bearer_auth(key);
         }
@@ -480,10 +487,12 @@ impl LlmProvider for OllamaProvider {
                 "num_predict": req.max_tokens,
             },
         });
+        let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
         let resp = self
             .client
             .post(self.endpoint())
-            .json(&body)
+            .header("content-type", "application/json")
+            .body(body_text)
             .send()
             .await
             .map_err(|e| map_reqwest_err(&e))?;
