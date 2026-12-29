@@ -3633,15 +3633,13 @@ impl BrowserRuntime for ChromiumCdpRuntime {
                     // measured decoded lengths off the same accessor).
                     let raw: &[u8] = frame.data.as_ref();
                     let jpeg: Vec<u8> = raw.to_vec();
-                    *task_shared
-                        .latest
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = Some(ScreencastFrame {
-                        frame_id: seq,
-                        jpeg,
-                        width: width.max(1),
-                        height: height.max(1),
-                    });
+                    *task_shared.latest.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(ScreencastFrame {
+                            frame_id: seq,
+                            jpeg,
+                            width: width.max(1),
+                            height: height.max(1),
+                        });
                     // Flow control: Chromium withholds further frames
                     // until this one is acked, so at most one frame is
                     // ever outstanding. Wait for the consumer ack
@@ -5923,7 +5921,10 @@ mod tests {
         rt.stop_screencast().await.expect("stop screencast");
         rt.stop_screencast().await.expect("idempotent re-stop");
         assert!(
-            rt.next_screencast_frame().await.expect("poll after stop").is_none(),
+            rt.next_screencast_frame()
+                .await
+                .expect("poll after stop")
+                .is_none(),
             "no frames after stop"
         );
         rt.start_screencast(&ScreencastConfig::default())
