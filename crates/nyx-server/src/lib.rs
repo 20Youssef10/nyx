@@ -1098,7 +1098,9 @@ async fn profiles_grant(
 )]
 async fn recipes_list(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let op = "recipe.list";
-    let _principal = authorize(&state, &headers, "extract").await?;
+    let _principal = authorize(&state, &headers, scopes::EXTRACT)
+        .await
+        .map_err(|e| err(op, e))?;
     let rows = state
         .store
         .list_recipe_versions()
@@ -1136,7 +1138,9 @@ async fn recipes_get(
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
     let op = "recipe.get";
-    let _principal = authorize(&state, &headers, "extract").await?;
+    let _principal = authorize(&state, &headers, scopes::EXTRACT)
+        .await
+        .map_err(|e| err(op, e))?;
     let row = state
         .store
         .latest_recipe_version(&id)
