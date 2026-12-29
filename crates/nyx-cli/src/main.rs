@@ -196,6 +196,15 @@ enum Command {
         #[command(subcommand)]
         profile: ProfileCommand,
     },
+    /// Extraction recipes (Batch 3): heuristic learning over a
+    /// frozen snapshot set, stored versioned recipes, artefact
+    /// export. Internal format only — there is no public import
+    /// surface in v1 (F-1 gate).
+    Recipe {
+        /// Recipe subcommand.
+        #[command(subcommand)]
+        recipe: RecipeCommand,
+    },
     /// Diagnose environment, browser runtime, and storage (`nyx doctor`).
     Doctor {
         /// Emit machine-readable JSON.
@@ -524,6 +533,42 @@ enum ProfileCommand {
         profile: String,
         /// Principal id or name.
         principal: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum RecipeCommand {
+    /// Learn a recipe from frozen snapshot files (deterministic
+    /// meta-op; same inputs ⇒ byte-identical artefact) and store
+    /// it as a versioned row.
+    Learn {
+        /// JSON Schema file the recipe is learned for.
+        #[arg(long)]
+        schema: String,
+        /// Frozen training snapshot HTML files (disjoint from any
+        /// eval suite; learning never sees other pages).
+        #[arg(required = true, num_args = 1..)]
+        files: Vec<String>,
+    },
+    /// List stored recipe versions (id/version/hash).
+    Ls {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the latest stored artefact for a recipe id (validated
+    /// on load: allowlist + hash pin).
+    Show {
+        /// Recipe identifier.
+        id: String,
+    },
+    /// Export the validated artefact to a file (internal format).
+    Export {
+        /// Recipe identifier.
+        id: String,
+        /// Output file path.
+        #[arg(long)]
+        out: String,
     },
 }
 
@@ -1648,6 +1693,111 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     Err(e) => {
                         eprintln!("nyx profile grant failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                }
+            }
+        },
+        Some(Command::Recipe { recipe }) => match recipe {
+            RecipeCommand::Learn { schema, files } => {
+                let db_path = nyx_cli::default_db_path();
+                let files: Vec<std::path::PathBuf> =
+                    files.iter().map(std::path::PathBuf::from).collect();
+                match nyx_cli::recipe_learn_cli(
+                    &db_path,
+                    &std::path::PathBuf::from(&schema),
+                    &files,
+                )
+                .await
+                {
+                    Ok(recipe) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "recipe_id": recipe.recipe_id,
+                                "recipe_hash": recipe.recipe_hash,
+                                "version": recipe.version,
+                                "fields": recipe.fields.len(),
+                            })
+                        );
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx recipe learn failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                }
+            }
+            RecipeCommand::Ls { json } => {
+                let db_path = nyx_cli::default_db_path();
+                match nyx_cli::recipe_list_cli(&db_path).await {
+                    Ok(rows) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "recipes": rows.iter().map(|r| serde_json::json!({
+                                        "id": r.id,
+                                        "version": r.version,
+                                        "recipe_hash": r.recipe_hash,
+                                        "created_at": r.created_at,
+                                    })).collect::<Vec<_>>(),
+                                }))
+                                .unwrap_or_else(|_| "{}".into())
+                            );
+                        } else {
+                            for r in &rows {
+                                println!(
+                                    "{} v{} {} created_at={}",
+                                    r.id, r.version, r.recipe_hash, r.created_at
+                                );
+                            }
+                            if rows.is_empty() {
+                                println!("(no recipes)");
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx recipe ls failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                }
+            }
+            RecipeCommand::Show { id } => {
+                let db_path = nyx_cli::default_db_path();
+                match nyx_cli::recipe_show_cli(&db_path, &id).await {
+                    Ok(recipe) => {
+                        println!(
+                            "{}",
+                            nyx_extract::recipe_to_json(&recipe).unwrap_or_else(|_| "{}".into())
+                        );
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx recipe show failed: {e}");
+                        std::process::exit(platform_exit(&e));
+                    }
+                }
+            }
+            RecipeCommand::Export { id, out } => {
+                let db_path = nyx_cli::default_db_path();
+                match nyx_cli::recipe_export_cli(&db_path, &id, &std::path::PathBuf::from(&out))
+                    .await
+                {
+                    Ok(recipe) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "exported": out,
+                                "recipe_id": recipe.recipe_id,
+                                "recipe_hash": recipe.recipe_hash,
+                            })
+                        );
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("nyx recipe export failed: {e}");
                         std::process::exit(platform_exit(&e));
                     }
                 }

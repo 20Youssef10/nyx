@@ -91,7 +91,9 @@ const STUB_TIMESTAMP: &str = "2026-12-13T00:00:00Z";
         vault_rotate,
         profiles_create,
         profiles_list,
-        profiles_grant
+        profiles_grant,
+        recipes_list,
+        recipes_get
     ),
     components(schemas(
         ScrapeRequest,
@@ -1080,6 +1082,75 @@ async fn profiles_grant(
     Ok(Json(
         serde_json::json!({ "granted": true, "profile_id": id }),
     ))
+}
+
+/// REST `GET /v1/recipes` (scope `extract`): stored recipe
+/// versions, describe-only (id/version/hash — no artefact bodies
+/// in the list). Recipes are data, never code; there is no
+/// import route in v1 (F-1 gate).
+#[utoipa::path(
+    get,
+    path = "/v1/recipes",
+    responses(
+        (status = 200, description = "Stored recipe versions", body = Value),
+        (status = 403, description = "Missing extract scope", body = ErrorBody)
+    )
+)]
+async fn recipes_list(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let op = "recipe.list";
+    let _principal = authorize(&state, &headers, "extract").await?;
+    let rows = state
+        .store
+        .list_recipe_versions()
+        .await
+        .map_err(|e| err(op, JobError::Store(e)))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(serde_json::json!({
+        "recipes": rows.iter().map(|r| serde_json::json!({
+            "id": r.id,
+            "version": r.version,
+            "recipe_hash": r.recipe_hash,
+            "created_at": r.created_at,
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+/// REST `GET /v1/recipes/{id}` (scope `extract`): the latest
+/// stored artefact for a recipe, fully re-validated on read
+/// (allowlist + hash pin) — a tampered/off-allowlist row is a
+/// typed rejection, never recipe output.
+#[utoipa::path(
+    get,
+    path = "/v1/recipes/{id}",
+    params(("id" = String, Path, description = "Recipe id")),
+    responses(
+        (status = 200, description = "Validated recipe artefact", body = Value),
+        (status = 403, description = "Missing extract scope", body = ErrorBody),
+        (status = 404, description = "Recipe not found", body = ErrorBody),
+        (status = 400, description = "Stored recipe failed validation", body = ErrorBody)
+    )
+)]
+async fn recipes_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    let op = "recipe.get";
+    let _principal = authorize(&state, &headers, "extract").await?;
+    let row = state
+        .store
+        .latest_recipe_version(&id)
+        .await
+        .map_err(|e| err(op, JobError::Store(e)))?;
+    let Some(row) = row else {
+        return Err(not_found(op, "recipe"));
+    };
+    let recipe = nyx_extract::parse_recipe_json(&row.artefact_json)
+        .map_err(|m| err(op, JobError::InvalidRequest(m)))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(serde_json::json!({
+        "recipe": serde_json::to_value(&recipe).unwrap_or_default(),
+    })))
 }
 
 fn not_found(op: &str, what: &str) -> ApiErrorResponse {
@@ -3292,6 +3363,8 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/v1/profiles", post(profiles_create))
         .route("/v1/profiles", get(profiles_list))
         .route("/v1/profiles/{id}/grant", post(profiles_grant))
+        .route("/v1/recipes", get(recipes_list))
+        .route("/v1/recipes/{id}", get(recipes_get))
         .route("/ui", get(studio_index))
         .route("/ui/", get(studio_index))
         .route("/ui/{*path}", get(studio_asset))

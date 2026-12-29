@@ -2572,6 +2572,89 @@ pub async fn profile_grant_cli(
     Ok(meta)
 }
 
+/// `nyx recipe learn --schema <file> <snapshot-files…>`:
+/// deterministic heuristic learning over a frozen file set into a
+/// versioned store row (schema v9). The training files are the
+/// caller's frozen set — learning never sees any other pages.
+/// There is deliberately no `recipe import` command in v1 (F-1:
+/// the public import surface is gated on a product-spec §8
+/// amendment; export + store-load are the internal boundary).
+pub async fn recipe_learn_cli(
+    db_path: &Path,
+    schema_path: &Path,
+    files: &[std::path::PathBuf],
+) -> PlatformResult<nyx_extract::Recipe> {
+    let schema_text = std::fs::read_to_string(schema_path)
+        .map_err(|e| PlatformCliError::Message(format!("cannot read schema file: {e}")))?;
+    let schema: serde_json::Value = serde_json::from_str(&schema_text)
+        .map_err(|e| PlatformCliError::Message(format!("schema file is not valid JSON: {e}")))?;
+    let mut inputs: Vec<nyx_extract::LearnInput> = Vec::new();
+    for file in files {
+        let html = std::fs::read_to_string(file).map_err(|e| {
+            PlatformCliError::Message(format!("cannot read snapshot {file:?}: {e}"))
+        })?;
+        inputs.push(nyx_extract::LearnInput {
+            snapshot_id: nyx_extract::snapshot_id_for_html(&html),
+            html,
+        });
+    }
+    let recipe = nyx_extract::learn_recipe(&inputs, &schema).map_err(PlatformCliError::Message)?;
+    let store = open_platform_store(db_path).await?;
+    let record = nyx_store::RecipeVersionRecord {
+        id: recipe.recipe_id.clone(),
+        version: i64::from(recipe.version),
+        recipe_hash: recipe.recipe_hash.clone(),
+        artefact_json: nyx_extract::recipe_to_json(&recipe).map_err(PlatformCliError::Message)?,
+        provenance_json: serde_json::json!({
+            "learner_version": recipe.learner_version,
+            "pipeline_version": recipe.pipeline_version,
+            "schema_hash": recipe.schema_hash,
+            "source_snapshots": recipe.source_snapshots,
+        })
+        .to_string(),
+        created_at: nyx_store::now_unix(),
+    };
+    store.create_recipe_version(&record).await?;
+    Ok(recipe)
+}
+
+/// `nyx recipe ls`: stored recipe versions (id/version/hash only —
+/// the artefact bodies are fetched via `show`/`export`).
+pub async fn recipe_list_cli(
+    db_path: &Path,
+) -> PlatformResult<Vec<nyx_store::RecipeVersionRecord>> {
+    let store = open_platform_store(db_path).await?;
+    store.list_recipe_versions().await.map_err(Into::into)
+}
+
+/// `nyx recipe show <id>`: load the latest stored artefact and
+/// fully validate it (allowlist + hash pin) before returning it —
+/// a tampered or off-allowlist row is a typed rejection, never
+/// recipe output.
+pub async fn recipe_show_cli(db_path: &Path, id: &str) -> PlatformResult<nyx_extract::Recipe> {
+    let store = open_platform_store(db_path).await?;
+    let record = store
+        .latest_recipe_version(id)
+        .await?
+        .ok_or_else(|| PlatformCliError::Target(format!("recipe '{id}' not found in store")))?;
+    nyx_extract::parse_recipe_json(&record.artefact_json).map_err(PlatformCliError::Message)
+}
+
+/// `nyx recipe export <id> --out <file>`: write the validated
+/// artefact in the internal JSON file format. Export only — the
+/// matching import surface stays gated (F-1).
+pub async fn recipe_export_cli(
+    db_path: &Path,
+    id: &str,
+    out: &Path,
+) -> PlatformResult<nyx_extract::Recipe> {
+    let recipe = recipe_show_cli(db_path, id).await?;
+    let text = nyx_extract::recipe_to_json(&recipe).map_err(PlatformCliError::Message)?;
+    std::fs::write(out, text)
+        .map_err(|e| PlatformCliError::Message(format!("cannot write export file: {e}")))?;
+    Ok(recipe)
+}
+
 fn session_cli_error(e: nyx_session::SessionError) -> PlatformCliError {
     match &e {
         nyx_session::SessionError::NotFound => PlatformCliError::Target("session not found".into()),
