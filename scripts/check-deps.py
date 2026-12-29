@@ -131,6 +131,8 @@ ALLOWED: dict[str, set[str]] = {
         # Batch 2: `nyx vault …` lifecycle commands + session hosts
         # attach the vault lease surface.
         "nyx-vault",
+        # Batch 4: doctor LLM line + `nyx answer` config resolution.
+        "nyx-llm",
     },
     # nyx-bench is a top-of-tree test surface (bench-v0-plan §1.1): it may
     # link engine crates directly for embedded replay measurement.

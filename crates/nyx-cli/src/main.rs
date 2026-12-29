@@ -205,6 +205,25 @@ enum Command {
         #[command(subcommand)]
         recipe: RecipeCommand,
     },
+    /// Answer a question over your own snapshots with citations
+    /// (Batch 4, BYO LLM endpoint). Unconfigured LLM config exits
+    /// honestly (exit 3) — never a fake answer.
+    Answer {
+        /// Question to answer.
+        question: String,
+        /// Snapshot id(s) in the local store (repeatable).
+        #[arg(long = "snapshot")]
+        snapshots: Vec<String>,
+        /// Single source URL resolved in the local corpus.
+        #[arg(long)]
+        url: Option<String>,
+        /// Dataset name whose items supply the snapshots.
+        #[arg(long)]
+        dataset: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Diagnose environment, browser runtime, and storage (`nyx doctor`).
     Doctor {
         /// Emit machine-readable JSON.
@@ -1803,6 +1822,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         },
+        Some(Command::Answer {
+            question,
+            snapshots,
+            url,
+            dataset,
+            json,
+        }) => {
+            let db_path = nyx_cli::default_db_path();
+            let req = nyx_iface::AnswerRequest {
+                question,
+                snapshot_ids: snapshots,
+                url,
+                dataset,
+            };
+            match nyx_cli::answer_cli(&db_path, &req).await {
+                Ok(result) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(
+                                &serde_json::to_value(&result).unwrap_or_default()
+                            )
+                            .unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        println!("{}", result.answer);
+                        for citation in &result.citations {
+                            println!(
+                                "[{}] {} {}",
+                                citation.n, citation.url, citation.chunk_anchor
+                            );
+                        }
+                        if result.refused {
+                            println!("(refused: not found in these pages)");
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("nyx answer failed: {e}");
+                    std::process::exit(platform_exit(&e));
+                }
+            }
+        }
         Some(Command::Doctor { json }) => match nyx_cli::doctor().await {
             Ok(report) => {
                 if json {
@@ -1837,6 +1900,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         join_or(&report.browser_system, "none found")
                     );
                     println!("browser (remote): {}", report.browser_remote);
+                    println!("llm: {}", report.llm);
                     for line in &report.network {
                         println!("network: {line}");
                     }

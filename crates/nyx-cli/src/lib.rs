@@ -913,8 +913,30 @@ pub struct DoctorReport {
     pub browser_system: Vec<String>,
     /// Remote browser endpoint configuration status.
     pub browser_remote: String,
+    /// LLM configuration status (Batch 4): configured-or-not with
+    /// provider/endpoint-host/model only — never the API key.
+    pub llm: String,
     /// Network posture statements.
     pub network: Vec<String>,
+}
+
+/// Doctor LLM line: configured-or-not, provider, endpoint host,
+/// and model — the key's value is never shown (presence only).
+pub fn llm_doctor_line() -> String {
+    let cfg = nyx_llm::config::resolve_from_env_and_file();
+    let desc = cfg.describe();
+    if desc.configured {
+        format!(
+            "configured: provider={} endpoint={} model={} key_present={}",
+            desc.provider.as_deref().unwrap_or("?"),
+            desc.endpoint_host.as_deref().unwrap_or("?"),
+            desc.model.as_deref().unwrap_or("?"),
+            if desc.key_present { "yes" } else { "no" }
+        )
+    } else {
+        "not configured (set [llm] provider/base_url/model in nyx.toml or NYX_LLM_PROVIDER/NYX_LLM_BASE_URL/NYX_LLM_MODEL)"
+            .to_string()
+    }
 }
 
 /// One `path + status` doctor line.
@@ -1056,6 +1078,7 @@ pub async fn doctor() -> Result<DoctorReport, DoctorError> {
         browser_managed: list_dir_names(&managed_runtimes_dir()),
         browser_system: find_on_path(&SYSTEM_BROWSER_NAMES, std::env::var_os("PATH").as_deref()),
         browser_remote: remote.to_string(),
+        llm: llm_doctor_line(),
         network: vec![
             "no Nyx-operated hosts are contacted in any mode".to_string(),
             "fetch/render egress goes only to operator-chosen targets".to_string(),
@@ -2655,6 +2678,35 @@ pub async fn recipe_export_cli(
     std::fs::write(out, text)
         .map_err(|e| PlatformCliError::Message(format!("cannot write export file: {e}")))?;
     Ok(recipe)
+}
+
+/// `nyx answer` (Batch 4): cited answer over the local store's
+/// snapshots as the owner principal. Unconfigured LLM config is
+/// the honest `ConfigRequired` (exit 3), never a fake answer.
+pub async fn answer_cli(
+    db_path: &Path,
+    req: &nyx_iface::AnswerRequest,
+) -> PlatformResult<nyx_iface::AnswerResult> {
+    let store = open_platform_store(db_path).await?;
+    let auth = std::sync::Arc::new(nyx_auth::PrincipalService::<nyx_store::AnyStore>::new(
+        std::sync::Arc::clone(&store),
+    ));
+    let owner = auth.bootstrap_owner(nyx_store::now_unix()).await?;
+    let mut jobs = nyx_jobs::JobService::new(std::sync::Arc::clone(&store), Arc::clone(&auth));
+    jobs.configure_llm_from_operator_config()
+        .map_err(|e| PlatformCliError::Message(e.to_string()))?;
+    jobs.answer(&owner, req, nyx_store::now_unix())
+        .await
+        .map_err(|e| match e {
+            nyx_jobs::AnswerError::Unconfigured(m) => PlatformCliError::ConfigRequired(m),
+            nyx_jobs::AnswerError::Auth(a) => PlatformCliError::Auth(a),
+            nyx_jobs::AnswerError::Store(s) => PlatformCliError::Store(s),
+            nyx_jobs::AnswerError::NotFound(m) => PlatformCliError::Target(m),
+            nyx_jobs::AnswerError::InvalidRequest(m) => PlatformCliError::Message(m),
+            nyx_jobs::AnswerError::Provider(e) => {
+                PlatformCliError::Message(format!("llm provider error ({})", e.kind()))
+            }
+        })
 }
 
 fn session_cli_error(e: nyx_session::SessionError) -> PlatformCliError {
