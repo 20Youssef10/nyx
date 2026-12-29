@@ -1512,6 +1512,91 @@
         }
       }
     },
+    "/v1/recipes": {
+      "get": {
+        "tags": [],
+        "summary": "REST `GET /v1/recipes` (scope `extract`): stored recipe\nversions, describe-only (id/version/hash — no artefact bodies\nin the list). Recipes are data, never code; there is no\nimport route in v1 (F-1 gate).",
+        "operationId": "recipes_list",
+        "responses": {
+          "200": {
+            "description": "Stored recipe versions",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "403": {
+            "description": "Missing extract scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/recipes/{id}": {
+      "get": {
+        "tags": [],
+        "summary": "REST `GET /v1/recipes/{id}` (scope `extract`): the latest\nstored artefact for a recipe, fully re-validated on read\n(allowlist + hash pin) — a tampered/off-allowlist row is a\ntyped rejection, never recipe output.",
+        "operationId": "recipes_get",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Recipe id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Validated recipe artefact",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "Stored recipe failed validation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing extract scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Recipe not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/schedules": {
       "get": {
         "tags": [],
