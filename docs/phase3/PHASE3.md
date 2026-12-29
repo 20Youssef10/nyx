@@ -1753,6 +1753,261 @@ PARTIAL PASS = 52 ack-flow-controlled frames/65.2s on pinned Chromium 159.0.8154
 _Working notes (appended per item below; verdicts once recorded are
 annotated, never rewritten). No exit language: Batch 6 arbitrates._
 
+**Item 1 — screencast trait + Chromium adapter (`e6df780`, fmt
+`4d126ce`, clippy `5e8a835`, base64 decode `6a8c6ce`).**
+Engine-agnostic primitives in `nyx-render` (no CDP/BiDi types above
+the trait): `start_screencast` / `next_screencast_frame` (poll,
+latest-only) / `ack_screencast_frame` / idempotent `stop_screencast`,
+defaulting to `UnsupportedCapability("screencast")` (stop defaults
+Ok). `ScreencastConfig` defaults quote the measured envelope only
+(JPEG q80, 1280×800 cap, every-nth-frame 1 — no fps knob, no
+adaptive claim); `ScreencastFrame` carries a monotonic `frame_id`
+(no wall-clock claim). The Chromium adapter runs a listener task
+behind the trait: at most one unacked frame outstanding, CDP ack
+sent only on consumer ack (consumed-or-dropped), slow consumers
+pause the stream with no buffering growth; stop/Drop/close clean up
+the task. **Base64 correction (evidence, s3-spike 52568548894):**
+chromiumoxide `Binary::as_ref()` yields base64 *text* (the R12 size
+estimates were wire lengths off the same accessor), so the adapter
+now decodes to JPEG bytes (dependency-free decoder + vectors).
+Decoded sizes are ~¾ of the R12 wire lengths (contract leg observed
+6,338 / 7,231 / 12,198 decoded bytes); the entry boundary above
+keeps the R12 numbers verbatim. `Capabilities.screencast` is true
+only for managed launches (proxy-pointed `launch_config` and the
+isolated launch); CDP-attached runtimes stay false;
+`network_isolated` unchanged (false). Contract evidence: s3-spike
+dispatch **52571544188** — `screencast_contract_chromium` ok
+(`SCREENCAST_CONTRACT_OK`, `SCREENCAST_TEST_EXIT=0`): capability
+claim on managed launch, JPEG magic/dimensions, monotonic ids,
+withheld-ack bound (no frame, no hang) then resume, idempotent
+stop + restart. The same dispatch re-ran R12 identically (52
+frames / 65.1 s, same envelope, ≥60 bar still `R12_VERDICT_FAIL` in
+log — partial-pass mapping unchanged) and the by-design red legs
+(MAIN WebRTC UDP assert, R1/isolated environment-incapable) —
+workflow colour is not the verdict; markers govern.
+
+**Item 2 — ticket + input-owner service (`f87d061`, fixes
+`2edfe85`, `384939e`, `c6e93a7`).** Ticket review record
+(architecture §6.1, as implemented): **entropy** — 32 bytes from the
+workspace CSPRNG (`rand::fill`, already used for session ids; no new
+dependency), hex-encoded (256-bit); **storage** — only
+sha256(ticket) hex keys a host-memory map
+`{session_id, principal_id, expires_at, used}` (never DB/logs; the
+record type has no field that can hold a raw ticket — unit-pinned);
+**TTL** — 60 s (`VIEW_TICKET_TTL_S`), boundary `now >= expires_at`
+refuses; **binding** — consume checks session id + expiry + single
+use atomically under the ticket lock (mismatch does not burn;
+expired/replayed burn); **revocation** — session close/expire/crash
+purge the session's tickets; **issue gates (before mint)** — session
+scope, owner ACL (`load_owned`, foreign = not-found), terminal
+state, credentialed-profile deny-by-default (no probed frame policy
+permits it in v1; unclassifiable profiles deny too), and screencast
+capability of the live driver — refusals are `configuration_required`
+503 audited `session.view.ticket_issue` deny (fail-closed), so no
+usable ticket exists on refusal; allow is audited fail-closed
+*before* insert, audit detail carries ids only (tested: ticket
+string absent from every audit row; hash-as-ticket does not
+consume). Connect consumes then audits `session.view.connect`;
+every refusal is the generic `ViewTicketInvalid`.
+**Input owner:** lease `{Agent | Human(principal_id), since,
+last_input_at}` on the live session with a per-session gate mutex
+(mirrored in a gates map — see run log hang root cause). Agent
+`act` acquires the gate for the whole batch (blocking) and rejects
+`conflict` 422 naming `human/<id>` while held; takeover acquire and
+human input `try_lock` and deny deterministically while a batch
+runs (no interleaving within a batch, tested with a blocking fake
+driver). Idle expiry pinned at **120 s** (`HUMAN_INPUT_IDLE_TIMEOUT_S`,
+configurable; lazy, audited `session.hitl.release` reason
+`idle_timeout`). Takeover/release are owner-ACL, audited
+fail-closed before the lease changes; release also fires on socket
+close (server path), session close (entry dropped), and driver
+death (crash path). Human input dispatches click/press_key through
+the same `execute_one` gate path as agent actions; ActionLog rows
+carry actor `human/<principal_id>` (additive — old rows keep plain
+principal ids; recovery replays human rows as gaps, never
+auto-replayed) and human single-char keys are redacted like
+fill/type text. View stream is single-holder (principal-bound);
+frames are `untrusted_web_content` data end-to-end.
+
+**Item 3 — server WS + routes (`983a2e9`, harvest `dda4263`, fixes
+`3235572`, `b7a4596`, `26ae9f0`).** `POST /v1/sessions/{id}/view-ticket`
+(normal authenticated principal; service-gated mint; response
+`{ticket, ws_url, expires_at}`, ticket never in the URL),
+`WS /v1/sessions/{id}/view` (ticket is the only socket authority —
+a long-lived bearer alone consumes nothing and closes 4401;
+`Authorization: Bearer` preferred, `nyx.view.<ticket>`
+subprotocol fallback for browsers; missing/invalid/replayed →
+upgrade-then-close 4401 generic, no session detail), frames as
+header-text + binary JPEG with one outstanding at a time (ack
+gates the next fetch; slow viewers pause, nothing buffers),
+control ack/input(click/key/type-via-keys)/resize/release
+(resize honestly refused `configuration_required` — fixed probe
+envelope; malformed/unknown → typed error + close 1008, no panic),
+takeover/release REST, `GET /v1/sessions` list, and
+`GET /v1/sessions/{id}/snapshots/{snapshot_id}` for the
+screenshot-poll fallback (session+principal attributed bytes only).
+Middleware ordering examined: the implicit-owner peer gate still
+applies undecided subprotocol connects in implicit-owner mode;
+bearer-ticket connects present an Authorization header (the gate
+passes) but the handler never resolves a long-lived principal, so
+no bypass exists. **Dependency record (verified 29 Dec 2026,
+crates.io primary source):** axum 0.8.9 `ws` requires
+tokio-tungstenite ^0.29.0 (MIT, rust 1.63; tungstenite 0.29.0 MIT OR
+Apache-2.0, rust 1.71) plus sha1/base64 already locked — the single
+newly locked crate family; workspace pin aligns at 0.29 for the
+test client too. Gen artefacts harvested from CI (run 52559916763
+artefact): OpenAPI/SDK additive (5 routes, 2 schemas), lock edges
+only. Pins intact (rmcp/chromiumoxide/object_store unchanged).
+
+**Item 4 — HITL reuse (`51f53d8`, dev-dep fix `cc0f186`, time-base
+fix `893bfd5`).** No second confirmation system and no new gate
+store: confirmations remain the Phase 2 MRTR elicitation gate in
+the MCP flow (gate summaries already actor/scope/target-ids only).
+Search finding recorded: the gate is synchronous in-request — there
+is no server-side pending queue to list, so no Studio pending-gate
+approval surface is built in this batch (fail-closed
+`elicitation_unavailable`/`elicitation_declined` behaviour and the
+existing "use the Studio confirmation UI" hint text are unchanged;
+the async-approval redesign is residual (g) below). Test
+`elicitation_gate_reused_and_takeover_never_satisfies_it`
+(nyx-mcp): approve executes evaluate exactly once through the gate;
+deny → `elicitation_declined`, incapable →
+`elicitation_unavailable`, driver untouched both times; with
+takeover held, an incapable client still gets
+`elicitation_unavailable` (takeover ≠ elicitation, §6.3) and an
+approving client's batch still rejects `conflict` (lease blocks
+agent act; approval does not override it); after release, approve
+executes exactly once more.
+
+**Item 5 — Studio live view (`d76d5b9`, TS fix `1a2ba0d`, e2e
+stimulus fix `48524ec`).** New Live view screen (PRODUCT/DESIGN
+conventions, honest loading/empty/error states): session picker
+from `GET /v1/sessions` plus manual ID entry (no fake sessions),
+ticket fetch over the authenticated API, WebSocket via
+`nyx.view.<ticket>` subprotocol (never the URL), binary JPEG
+rendered as image only (latest-only `Blob` URLs, revoked on
+replace/unmount; never innerHTML), ack per frame, takeover/release
+buttons, click-to-input mapped through frame dimensions, key and
+type inputs, measured-envelope honesty text (partial pass, max fps
+unmeasured, no adaptive claim), `configuration_required` state with
+screenshot-poll fallback via the existing screenshot action +
+snapshot-bytes endpoint (no fake frames). Recording→editable
+script surface deferred: no action-log endpoint exists (Batch 1
+export via `nyx-session` script/CLI stands); recorded as residual
+(h) and noted in the screen's Advanced details — no second
+recording system built. CLI `session watch` remains absent by
+design (grep-verified; the v1.1 placeholder text untouched).
+Playwright `live-view.spec.ts`: creates a fixture session, navigates,
+connects, races live frames vs honest degradation, then (live path)
+asserts frame count growth under DOM-mutation stimulus (a static
+page correctly emits one frame then silence), takeover click →
+`input ok`, release → agent act via API 200. ui-e2e exports the
+Playwright Chromium as `NYX_CHROMIUM_PATH` (+ no-sandbox +
+loopback grant) for the serve session factory. Evidence: Studio
+dispatch **52571534984** at `48524ec` — ui + ui-e2e jobs success
+(live-view spec live branch + U11 smoke both green); push-triggered
+Studio run **52571534393** also success at the same SHA.
+
+**Item 6 — degradation: not taken as primary (evidence forced the
+live path).** Screencast shipped within the measured envelope on
+managed Chromium (contract leg + e2e live branch above), so
+`Capabilities.screencast` flipped for managed launches only. The
+§6.4 degradation surfaces are nonetheless shipped and honest where
+screencast genuinely cannot start: ticket endpoint 503 pre-mint and
+Studio screenshot-poll state (exercised by the e2e degraded branch
+shape and Rust 503 tests). HITL takeover remains functional via
+REST independent of screencast (a superset of §6.4(c)'s disable —
+takeover needs no frames to be safe, and input over a dead view
+still refuses typed). No silent degradation occurred.
+
+**Run log (append-only; real IDs).** Step 0 resume: QA delta
+`841fd53` → entry `2215f46`. Item 1 `e6df780` → Rust 52547156815
+failure (fmt check) → `4d126ce` → 52548719165 failure (clippy
+`never_loop` + `manual_async_fn` ×4) → `5e8a835` → **52550171051
+success**. Item 2 `f87d061` → 52553004882 failure (doc-comment on
+parameter; `get_snapshot` on StateStore not SessionStore) →
+`2edfe85` → 52553929727 failure (non-exhaustive SessionError match
+in nyx-mcp; unused-import warning) → `384939e` → 52554975585
+**hung** (test/msrv in progress >15 min; root cause: `session_gate`
+cloned the gate under the live-map lock held across a blocking
+driver call, deadlocking the race test — fixed by the gates map
+(`c6e93a7`), run cancelled by the new push) → **52558470852
+success** (lint/gen/MSRV/test). Item 3 `983a2e9` → 52559916763
+failure (stale lock + gen diff expected; test compile: anonymous
+StreamExt import, missing nyx-render dev-dep) → harvest `dda4263`
+(artefact from that run; lock hand-aligned to tokio-tungstenite
+0.29 single version, verified above) → 52561071861 failure
+(reqwest `json` feature absent; generic Sink error not Debug) →
+`3235572` → 52563062715 failure (concrete-type patch had missed
+the rustfmt-reformatted signature; then two test failures: socket
+loop never cleared `outstanding` on ack — frames stalled after
+the first — and tungstenite names close 1008 `Policy`) → `26ae9f0`
+→ **52564779931 success**. Item 4 `51f53d8` → 52566247978 failure
+(nyx-render dev-dep) → bundled with Item 5 push `cc0f186` →
+52567246779 failure (hitl test synthetic-past lease read
+idle-expired by wall-clock `act`) → `893bfd5` (+ UI TS fix
+`1a2ba0d`, same push) → **52568472529 success** + Studio
+52568472606 success. Item 1 evidence dispatch s3-spike
+52568548894: contract leg failed on base64-text vs JPEG magic
+(first frame 8,452 wire bytes = R12 minimum) → decode fix
+`6a8c6ce` → Rust 52570072622 success; re-dispatch **52571544188**:
+`SCREENCAST_TEST_EXIT=0`, R12 envelope reproduced identically,
+workflow red only on by-design legs. UI dispatch 52569769470
+(at `1a2ba0d`): U11 green, live-view failed frame-count (static
+page, one frame — test stimulus flaw) → `48524ec` → Rust
+52571534290 success, Studio push 52571534393 success, Studio
+dispatch **52571534984 success** (ui + ui-e2e).
+
+**Push counts (reported per discipline).** Pushes to origin in
+Batch 5: 1 QA delta; 2 entry docs; Items 1: 3 pushes (compile →
+fmt → clippy frontier); Item 2: 4 pushes (compile → exhaustive
+match → hang root-cause); Item 3: **5 pushes — the >4 guideline
+was exceeded** with a named root cause per push (lock/gen harvest
+→ test compile ×2 shapes → ack-clearing behaviour), converging
+with no oscillation and no push without reading the failure;
+Item 4: 2 pushes (initial test bundled with Item 5's push, then
+the time-base fix bundled likewise); Item 5: 3 pushes counting
+the bundled ones (initial, TS fix, e2e stimulus fix); final docs
+entry: 1. **20 pushes total through this entry** (19 through
+`48524ec`); commits `cf1cff7..48524ec` = 21 (counted).
+
+**Residuals carried.** (a) R12 ≥60-frame probe bar still failed
+in-log; partial-pass mapping stands, max sustainable fps remains
+unmeasured/unclaimed, and no adaptive quality exists. R12 byte
+sizes are base64 wire lengths (decoded JPEG ≈ ¾: contract leg
+6,338–12,198 observed). (b) Screencast claim is per-construction:
+managed Chromium launches only (proxy-pointed + isolated) on the
+pinned-build evidence; CDP-attached/external runtimes and
+non-Chromium adapters stay `UnsupportedCapability`. The ui-e2e
+Playwright-bundled Chromium is flow evidence only, not a version
+claim. (c) Single viewer (principal-bound) and single input owner
+are the v1 model; multi-viewer collaboration out of scope.
+(d) Resize is refused (fixed 1280×800 probe envelope); no
+viewport emulation. (e) Human input subset is click / press_key /
+type-via-per-char-keys (≤200 chars/message); drag, scroll-wheel,
+hover, paste, and IME composition are not mapped. (f) Credentialed
+profiles deny live view by default in v1 (no probed frame policy);
+ticket issue records the typed/audited refusal. (g) Studio
+pending-gate approval surface deferred: the elicitation gate is
+synchronous in-request (no pending state exists server-side to
+list or approve asynchronously); fail-closed behaviour + hint text
+unchanged, takeover explicitly does not satisfy elicitation
+(tested). (h) Studio editable recording surface deferred (no
+action-log endpoint this batch; Batch 1 script export stands).
+(i) QA Batch 4 smallest fixes (redirect-deny wire test,
+transport-level egress-denial tests, refusal-floor boundary case,
+settle-upward store assert) remain carried Batch 4 residuals —
+nyx-llm/jobs/store surfaces untouched by this batch. (j) `ws_url`
+is built from the request Host header (same-origin Studio
+assumption, as with the rest of the REST surface). (k) F1 suite
+untouched (extract not modified; bench-exit not rerun — Batch 4
+restated 245/0/0 at `6796a61` stands); `search` still advertised
+503 (asserted in the unchanged mcp_surface suite); `answer`
+unchanged. (l) R1/R5/R7/R9/R10/R11 unchanged. Security/QA delta
+reviews for Batch 5 are briefed by the chief separately (record
+slots under `docs/phase3/reviews/`); this batch pre-writes no
+verdict and no exit language.
+
 ### Batch 6 status
 
 _Not started._

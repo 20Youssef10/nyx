@@ -1150,6 +1150,9 @@ per-session ticket**, single input owner. Sketch:
    owner, §6.2), `{type:"resize", width, height}`, `{type:"release"}`.
    Frame rate/size envelope comes from the §7.2 probe (defaults in
    spec: adaptive JPEG, ~2–5 fps, 10 max — claim only probed values).
+   Batch 5 note (29 Dec 2026): as built, the envelope is fixed —
+   JPEG q80, 1280x800 cap, every-nth-frame 1, no resize/adaptive
+   claim (the resize control is refused `configuration_required`).
 4. **Screencast gating:** `Capabilities.screencast` false → the ticket
    endpoint and WS route return `configuration_required` (503) with a
    hint; the session action API keeps working (degradation in §6.4).
@@ -1171,7 +1174,9 @@ Human(principal_id), since}`. While `Human` holds it:
 Takeover acquire/release are Studio actions by an authenticated
 principal holding `session` scope on that session (owner-ACL);
 audited `session.hitl.takeover` / `session.hitl.release`. Release on
-socket close, explicit release, idle timeout (pinned in Batch 5), or
+socket close, explicit release, idle timeout (pinned in Batch 5 at
+120 s of no human input, `HUMAN_INPUT_IDLE_TIMEOUT_S` in
+nyx-session; lazy expiry audited with reason `idle_timeout`), or
 session close. The CLI `session watch` remains v1.1 (roadmap) — Batch 5
 ships Studio view + takeover only.
 
@@ -1289,6 +1294,18 @@ fps unmeasured and unclaimed); JPEG sizes 8,452–38,396 bytes
 max 2 ms; stream resumed after a 3 s slow-consumer pause. Batch 5
 claims only this measured envelope; `Capabilities.screencast`
 stays false until the trait implementation lands.
+
+**Batch 5 outcome (29 Dec 2026):** the trait implementation landed
+(architecture §6 as built in `nyx-render`/`nyx-session`/`nyx-server`;
+PHASE3.md Batch 5 status). `Capabilities.screencast` is now true
+only for managed Chromium launches (proxy-pointed and isolated);
+CDP-attached runtimes stay false. Contract evidence: s3-spike
+dispatch 52571544188 (`screencast_contract_chromium` ok,
+`SCREENCAST_TEST_EXIT=0` on the pinned build; decoded frame sizes
+6,338–12,198 bytes in that leg — R12 wire lengths above are base64
+text lengths off the same accessor, decoded JPEG ≈ ¾). Maximum
+sustainable fps remains unmeasured and unclaimed; the ≥60-frame
+probe bar failure in the R12 log stands as recorded.
 
 ### 7.3 Budget-estimate / audit-append fixes (design touchpoints)
 
