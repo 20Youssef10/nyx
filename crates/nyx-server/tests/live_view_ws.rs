@@ -242,12 +242,13 @@ async fn live_harness() -> LiveHarness {
     let client = reqwest::Client::new();
     let resp = client
         .post(format!("{base}/v1/sessions"))
-        .json(&serde_json::json!({}))
+        .header("content-type", "application/json")
+        .body("{}")
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 201, "session create");
-    let info: serde_json::Value = resp.json().await.unwrap();
+    let info: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
     let session_id = info["id"].as_str().expect("session id").to_string();
     LiveHarness {
         base,
@@ -272,7 +273,7 @@ impl LiveHarness {
             .await
             .unwrap();
         assert_eq!(resp.status(), 201, "ticket issue");
-        let body: serde_json::Value = resp.json().await.unwrap();
+        let body: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
         let ticket = body["ticket"].as_str().expect("ticket").to_string();
         let ws_url = body["ws_url"].as_str().expect("ws_url").to_string();
         assert!(ws_url.ends_with(&format!("/v1/sessions/{}/view", self.session_id)));
@@ -411,7 +412,7 @@ async fn ws_ticket_frames_ack_takeover_input_release_roundtrip() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 422, "agent act conflict while human holds");
-    let body: serde_json::Value = resp.json().await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
     assert_eq!(body["error"]["code"], "conflict");
 
     ws.send(WsMessage::Text(
