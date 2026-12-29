@@ -1732,7 +1732,26 @@ pre-writes no verdict and no exit language.
 
 ### Batch 5 status
 
-_Not started._
+_Entered 29 December 2026. Entry conditions: Batch 4 security
+sign-off YES ([`reviews/security-batch4-delta.md`](reviews/security-batch4-delta.md),
+committed `cf1cff7`) and Batch 4 QA technical gate CLEARS Batch 5
+entry ([`reviews/qa-batch4-delta.md`](reviews/qa-batch4-delta.md),
+committed `841fd53`). Inherited entry conditions from both reviews:
+ticketed-WS auth (single-use, short-lived, session+principal-bound);
+screencast frames are `untrusted_web_content` end-to-end (rendered as
+images only, never HTML); HITL takeover reuses the Phase 2
+elicitation gate rather than a parallel confirmation path. QA's
+smallest remaining fixes (redirect-deny wire test, transport-level
+egress-denial tests, refusal-floor boundary case, settle-upward
+store assert) are nyx-llm/jobs/store items outside this batch's file
+surfaces; they are carried as Batch 4 residuals (Batch 4 status
+residuals (a)–(h) stand) and are not folded into Batch 5 code._
+
+**Entry claim boundary (verbatim, recorded before implementation).**
+PARTIAL PASS = 52 ack-flow-controlled frames/65.2s on pinned Chromium 159.0.8154.59 under proxy-pointed launch; 0.80 fps stimulus-bound (max sustainable fps unmeasured/unclaimed); JPEG 8,452-38,396 bytes mean 28,825 at 1280x800 q80; ack mean 0ms/max 2ms; resumed after 3s slow-consumer pause; probe >=60 bar failed in-log (R12_VERDICT_FAIL) and partial-pass is disclosed mapping, not probe-bar pass. Capabilities.screencast remains false until this batch's real Chromium implementation + contract evidence lands; automatic/adaptive quality or fps claims beyond measured envelope are prohibited.
+
+_Working notes (appended per item below; verdicts once recorded are
+annotated, never rewritten). No exit language: Batch 6 arbitrates._
 
 ### Batch 6 status
 
