@@ -33,6 +33,10 @@ serde.workspace = true
 utoipa.workspace = true
 
 [dev-dependencies]
+tokio-tungstenite.workspace = true
+reqwest.workspace = true
+nyx-session = { path = "../nyx-session" }
+async-trait.workspace = true
 nyx-iface = { path = "../nyx-iface", features = ["utoipa"] }
 serde_json.workspace = true
 schemars.workspace = true

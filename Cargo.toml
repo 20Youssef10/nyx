@@ -64,7 +64,15 @@ croner = "5.0.2"
 rust-embed = "=8.14.0"
 futures-core = "0.3"
 clap = { version = "4.6", features = ["derive"] }
-axum = "0.8"
+# Batch 5: axum `ws` feature for the ticketed live-view socket.
+# Verified against crates.io primary source 29 Dec 2026: axum 0.8.9
+# (MIT, rust 1.80); its `ws` feature enables dep:tokio-tungstenite +
+# dep:sha1 + dep:base64 — sha1 0.10.7 and base64 0.22.1 are already
+# in Cargo.lock via chromiumoxide, and tokio-tungstenite 0.28.0
+# (MIT, rust 1.63, pairs with the locked tungstenite 0.28.0) is the
+# single newly-locked crate. No other new external crates.
+axum = { version = "0.8", features = ["ws"] }
+tokio-tungstenite = "0.28"
 utoipa = { version = "6", features = ["axum_extras"] }
 rmcp = "=3.13.0"
 # Phase 1 engine dependencies (verified 13 Dec 2026 against crates.io).

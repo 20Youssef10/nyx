@@ -84,8 +84,13 @@ const STUB_TIMESTAMP: &str = "2026-12-13T00:00:00Z";
         answer_handler,
         screenshot,
         sessions_create,
+        sessions_list,
         sessions_act,
         sessions_close,
+        sessions_view_ticket,
+        sessions_takeover,
+        sessions_release,
+        sessions_snapshot_bytes,
         vault_secrets_set,
         vault_secrets_list,
         vault_secrets_delete,
@@ -142,6 +147,8 @@ const STUB_TIMESTAMP: &str = "2026-12-13T00:00:00Z";
         nyx_iface::AnswerResult,
         nyx_iface::Citation,
         nyx_iface::LlmUsageSummary,
+        nyx_iface::ViewTicketIssue,
+        nyx_iface::InputOwnerInfo,
         VaultSecretSetRequest,
         VaultRotateRequest,
         ProfileCreateRequest,
@@ -367,6 +374,7 @@ use std::path::{Path as StdPath, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse as _;
@@ -600,6 +608,30 @@ fn session_err(op: &str, e: nyx_session::SessionError) -> ApiErrorResponse {
             }),
         ),
         nyx_session::SessionError::NotFound => not_found(op, "session"),
+        // Batch 5: input-owner conflicts keep their typed code (422
+        // `conflict`, owner named in the message) instead of being
+        // flattened to invalid_request.
+        nyx_session::SessionError::InputOwnerConflict(m)
+        | nyx_session::SessionError::InputNotOwner(m) => {
+            let mut detail = nyx_iface::ErrorDetail::new("conflict", m, 422);
+            detail.op = Some(op.to_string());
+            ApiErrorResponse(Box::new((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(ErrorBody::new(detail)),
+            )))
+        }
+        nyx_session::SessionError::ViewTicketInvalid => {
+            let mut detail = nyx_iface::ErrorDetail::new(
+                "view_ticket_invalid",
+                "view ticket invalid, expired or already used",
+                401,
+            );
+            detail.op = Some(op.to_string());
+            ApiErrorResponse(Box::new((
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorBody::new(detail)),
+            )))
+        }
         _ => err(op, JobError::InvalidRequest(e.detail().message.clone())),
     }
 }
@@ -712,6 +744,536 @@ async fn sessions_close(
         .map_err(|e| session_err("session.close", e))?;
     state.metrics.requests.fetch_add(1, Ordering::Relaxed);
     Ok(Json(summary))
+}
+
+// ---------------------------------------------------------------------------
+// Live view + HITL (Phase 3 Batch 5): ticketed WebSocket (arch §6).
+// The ticket endpoint uses the normal authenticated principal; the
+// WS socket itself is authorised ONLY by the single-use ticket
+// (never a long-lived bearer, never a URL query). Screencast
+// capability is checked inside the session service before any
+// ticket is minted; sessions=None mirrors the other session routes.
+// ---------------------------------------------------------------------------
+
+/// Shared 503 for session routes on hosts without a session service.
+fn sessions_unconfigured(op: &str) -> ApiErrorResponse {
+    err(
+        op,
+        JobError::ConfigurationRequired(
+            "browser sessions are not configured on this host (no session factory)".into(),
+        ),
+    )
+}
+
+/// REST `GET /v1/sessions` — the caller's live sessions (Studio picker).
+#[utoipa::path(
+    get,
+    path = "/v1/sessions",
+    responses(
+        (status = 200, description = "Live sessions", body = Vec<nyx_iface::SessionInfo>),
+        (status = 503, description = "Sessions not configured on this host", body = ErrorBody)
+    )
+)]
+async fn sessions_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Vec<nyx_iface::SessionInfo>>> {
+    let principal = authorize(&state, &headers, scopes::SESSION)
+        .await
+        .map_err(|e| err("session.list", e))?;
+    let Some(sessions) = &state.sessions else {
+        return Err(sessions_unconfigured("session.list"));
+    };
+    let infos = sessions
+        .list_sessions(&principal)
+        .await
+        .map_err(|e| session_err("session.list", e))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(infos))
+}
+
+/// REST `POST /v1/sessions/{id}/view-ticket` — mint a single-use
+/// live-view ticket (scope + owner ACL + capability + credentialed
+/// policy all enforced in the session service before minting;
+/// audited `session.view.ticket_issue`, ids only).
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}/view-ticket",
+    params(("id" = String, Path, description = "Session identifier")),
+    responses(
+        (status = 201, description = "View ticket issued", body = nyx_iface::ViewTicketIssue),
+        (status = 404, description = "Not found", body = ErrorBody),
+        (status = 503, description = "Live view not available (screencast unsupported or sessions not configured)", body = ErrorBody)
+    )
+)]
+async fn sessions_view_ticket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<(StatusCode, Json<nyx_iface::ViewTicketIssue>)> {
+    let principal = authorize(&state, &headers, scopes::SESSION)
+        .await
+        .map_err(|e| err("session.view_ticket_issue", e))?;
+    let Some(sessions) = &state.sessions else {
+        return Err(sessions_unconfigured("session.view_ticket_issue"));
+    };
+    let issued = sessions
+        .issue_view_ticket(&principal, &id)
+        .await
+        .map_err(|e| session_err("session.view_ticket_issue", e))?;
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("127.0.0.1");
+    let ws_scheme = if uri.scheme_str() == Some("https") {
+        "wss"
+    } else {
+        "ws"
+    };
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok((
+        StatusCode::CREATED,
+        Json(nyx_iface::ViewTicketIssue {
+            ticket: issued.ticket,
+            ws_url: format!("{ws_scheme}://{host}/v1/sessions/{id}/view"),
+            expires_at: nyx_auth::rfc3339(issued.expires_at),
+        }),
+    ))
+}
+
+/// REST `POST /v1/sessions/{id}/takeover` — acquire the HITL input
+/// lease (audited fail-closed in the session service).
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}/takeover",
+    params(("id" = String, Path, description = "Session identifier")),
+    responses(
+        (status = 200, description = "Input owner after takeover", body = nyx_iface::InputOwnerInfo),
+        (status = 404, description = "Not found", body = ErrorBody),
+        (status = 422, description = "Input owned by another human or an agent batch is running", body = ErrorBody),
+        (status = 503, description = "Sessions not configured on this host", body = ErrorBody)
+    )
+)]
+async fn sessions_takeover(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<nyx_iface::InputOwnerInfo>> {
+    let principal = authorize(&state, &headers, scopes::SESSION)
+        .await
+        .map_err(|e| err("session.hitl.takeover", e))?;
+    let Some(sessions) = &state.sessions else {
+        return Err(sessions_unconfigured("session.hitl.takeover"));
+    };
+    let info = sessions
+        .takeover_acquire(&principal, &id)
+        .await
+        .map_err(|e| session_err("session.hitl.takeover", e))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(info))
+}
+
+/// REST `POST /v1/sessions/{id}/release` — release the HITL input
+/// lease (holder only; audited fail-closed in the session service).
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}/release",
+    params(("id" = String, Path, description = "Session identifier")),
+    responses(
+        (status = 200, description = "Input owner after release", body = nyx_iface::InputOwnerInfo),
+        (status = 404, description = "Not found", body = ErrorBody),
+        (status = 422, description = "Input owned by another human", body = ErrorBody),
+        (status = 503, description = "Sessions not configured on this host", body = ErrorBody)
+    )
+)]
+async fn sessions_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<nyx_iface::InputOwnerInfo>> {
+    let principal = authorize(&state, &headers, scopes::SESSION)
+        .await
+        .map_err(|e| err("session.hitl.release", e))?;
+    let Some(sessions) = &state.sessions else {
+        return Err(sessions_unconfigured("session.hitl.release"));
+    };
+    let info = sessions
+        .takeover_release(&principal, &id)
+        .await
+        .map_err(|e| session_err("session.hitl.release", e))?;
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(Json(info))
+}
+
+/// REST `GET /v1/sessions/{id}/snapshots/{snapshot_id}` — bytes of a
+/// session-attributed snapshot (Studio screenshot-poll fallback;
+/// foreign snapshots are indistinguishable not-found).
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{id}/snapshots/{snapshot_id}",
+    params(
+        ("id" = String, Path, description = "Session identifier"),
+        ("snapshot_id" = String, Path, description = "Snapshot identifier")
+    ),
+    responses(
+        (status = 200, description = "Snapshot bytes", content_type = "image/png"),
+        (status = 404, description = "Not found", body = ErrorBody),
+        (status = 503, description = "Sessions not configured on this host", body = ErrorBody)
+    )
+)]
+async fn sessions_snapshot_bytes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath((id, snapshot_id)): AxumPath<(String, String)>,
+) -> ApiResult<axum::response::Response> {
+    let principal = authorize(&state, &headers, scopes::SESSION)
+        .await
+        .map_err(|e| err("session.snapshot", e))?;
+    let Some(sessions) = &state.sessions else {
+        return Err(sessions_unconfigured("session.snapshot"));
+    };
+    let bytes = sessions
+        .snapshot_bytes(&principal, &id, &snapshot_id)
+        .await
+        .map_err(|e| session_err("session.snapshot", e))?;
+    // Sniff the image kind for Content-Type (JPEG screencast-era
+    // screenshots vs PNG): magic bytes only, no parsing.
+    let content_type = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        "image/jpeg"
+    } else {
+        "image/png"
+    };
+    state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    Ok(([(CONTENT_TYPE, content_type)], bytes).into_response())
+}
+
+/// Client→server live-view control message (JSON text). Flat shape
+/// validated per `type` in `handle_view_control`.
+#[derive(Debug, serde::Deserialize)]
+struct ViewClientMessage {
+    #[serde(rename = "type")]
+    ty: String,
+    #[serde(default)]
+    frame_id: Option<u64>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    x: Option<f64>,
+    #[serde(default)]
+    y: Option<f64>,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    modifiers: Option<Vec<String>>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+}
+
+fn view_error_json(code: &str, message: &str) -> String {
+    serde_json::json!({"type": "error", "code": code, "message": message}).to_string()
+}
+
+fn ws_close(code: u16, reason: &'static str) -> Message {
+    Message::Close(Some(CloseFrame {
+        code,
+        reason: Utf8Bytes::from(reason),
+    }))
+}
+
+/// Outcome of one control message: optional text reply to send, and
+/// whether the socket then closes (protocol violations only —
+/// typed service refusals reply and stay open).
+struct ControlReply {
+    reply: Option<String>,
+    close: bool,
+}
+
+fn malformed(message: &str) -> ControlReply {
+    ControlReply {
+        reply: Some(view_error_json("invalid_request", message)),
+        close: true,
+    }
+}
+
+async fn handle_view_control(
+    sessions: &Arc<dyn nyx_session::ErasedSessionService>,
+    principal: &Principal,
+    session_id: &str,
+    text: &str,
+) -> ControlReply {
+    let msg: ViewClientMessage = match serde_json::from_str(text) {
+        Ok(m) => m,
+        Err(_) => return malformed("malformed control message"),
+    };
+    let no_reply = |reply: String| ControlReply {
+        reply: Some(reply),
+        close: false,
+    };
+    match msg.ty.as_str() {
+        "ack" => {
+            let Some(frame_id) = msg.frame_id else {
+                return malformed("ack requires frame_id");
+            };
+            match sessions
+                .ack_view_frame(principal, session_id, frame_id)
+                .await
+            {
+                Ok(()) => ControlReply {
+                    reply: None,
+                    close: false,
+                },
+                // Session/stream gone: stop polling (cleanup runs).
+                Err(_) => ControlReply {
+                    reply: None,
+                    close: true,
+                },
+            }
+        }
+        "input" => {
+            let kind = msg.kind.clone().unwrap_or_default();
+            // Build the typed action(s): click → coord click; key →
+            // press_key; type → one press_key per character (capped;
+            // per-char keys are redacted in the ActionLog for humans).
+            let mut actions: Vec<nyx_iface::SessionAction> = Vec::new();
+            match kind.as_str() {
+                "click" => {
+                    let (Some(x), Some(y)) = (msg.x, msg.y) else {
+                        return malformed("click input requires x and y");
+                    };
+                    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+                        return malformed("click coordinates must be finite and non-negative");
+                    }
+                    actions.push(nyx_iface::SessionAction::Click {
+                        target: Some(nyx_iface::Target::Coord { x, y }),
+                        selector: None,
+                        mode: nyx_iface::ClickMode::Coord,
+                    });
+                }
+                "key" => {
+                    let Some(key) = msg.key.clone().filter(|k| !k.is_empty()) else {
+                        return malformed("key input requires a non-empty key");
+                    };
+                    actions.push(nyx_iface::SessionAction::PressKey {
+                        key,
+                        modifiers: msg.modifiers.clone().unwrap_or_default(),
+                    });
+                }
+                "type" => {
+                    let Some(text) = msg.text.clone() else {
+                        return malformed("type input requires text");
+                    };
+                    if text.chars().count() > 200 {
+                        return no_reply(view_error_json(
+                            "invalid_request",
+                            "type input exceeds 200 characters",
+                        ));
+                    }
+                    for ch in text.chars() {
+                        actions.push(nyx_iface::SessionAction::PressKey {
+                            key: ch.to_string(),
+                            modifiers: vec![],
+                        });
+                    }
+                }
+                _ => return malformed("unknown input kind"),
+            }
+            for action in &actions {
+                match sessions.human_action(principal, session_id, action).await {
+                    Ok(result) => {
+                        if result.status != "ok" {
+                            return no_reply(
+                                serde_json::json!({
+                                    "type": "input_result",
+                                    "status": result.status,
+                                    "kind": kind,
+                                })
+                                .to_string(),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        return no_reply(view_error_json(e.code(), &e.detail().message.clone()));
+                    }
+                }
+            }
+            no_reply(
+                serde_json::json!({"type": "input_result", "status": "ok", "kind": kind})
+                    .to_string(),
+            )
+        }
+        "resize" => {
+            if msg.width.is_none() || msg.height.is_none() {
+                return malformed("resize requires width and height");
+            }
+            // Honest no-op refusal: the probed envelope is fixed at
+            // 1280x800; no adaptive resize is claimed (Batch 5).
+            no_reply(view_error_json(
+                "configuration_required",
+                "resize is not supported (fixed 1280x800 probe envelope)",
+            ))
+        }
+        "release" => match sessions.takeover_release(principal, session_id).await {
+            Ok(info) => {
+                no_reply(serde_json::json!({"type": "released", "owner": info.owner}).to_string())
+            }
+            Err(e) => no_reply(view_error_json(e.code(), &e.detail().message.clone())),
+        },
+        _ => malformed("unknown control type"),
+    }
+}
+
+/// One live-view socket session: ticket already consumed by the
+/// caller. Server→client: JSON frame header then binary JPEG per
+/// frame (one outstanding at a time — drop-to-latest by ack gating).
+/// Client→server: JSON control (ack/input/resize/release).
+async fn handle_view_socket(
+    mut socket: WebSocket,
+    sessions: Arc<dyn nyx_session::ErasedSessionService>,
+    session_id: String,
+    ticket: Option<String>,
+) {
+    use futures_util::StreamExt as _;
+    // Missing/invalid/replayed/expired ticket → generic 4401, no
+    // session detail (architecture §6.1). A long-lived API bearer
+    // presented as the ticket fails here by construction.
+    let Some(ticket) = ticket else {
+        let _ = socket.send(ws_close(4401, "unauthorized")).await;
+        return;
+    };
+    let principal = match sessions.consume_view_ticket(&ticket, &session_id).await {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = socket.send(ws_close(4401, "unauthorized")).await;
+            return;
+        }
+    };
+    if sessions.start_view(&principal, &session_id).await.is_err() {
+        let _ = socket.send(ws_close(1011, "live view unavailable")).await;
+        return;
+    }
+    let mut outstanding: Option<u64> = None;
+    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
+    'outer: loop {
+        tokio::select! {
+            msg = socket.next() => {
+                match msg {
+                    None => break 'outer,
+                    Some(Err(_)) => break 'outer,
+                    Some(Ok(message)) => match message {
+                        Message::Text(text) => {
+                            let reply = handle_view_control(&sessions, &principal, &session_id, &text).await;
+                            if let Some(r) = reply.reply {
+                                if socket.send(Message::Text(r.as_str().into())).await.is_err() {
+                                    break 'outer;
+                                }
+                            }
+                            if reply.close {
+                                let _ = socket.send(ws_close(1008, "invalid control message")).await;
+                                break 'outer;
+                            }
+                        }
+                        Message::Binary(_) => {
+                            let _ = socket.send(Message::Text(view_error_json("invalid_request", "binary control messages are not accepted").as_str().into())).await;
+                            let _ = socket.send(ws_close(1008, "invalid control message")).await;
+                            break 'outer;
+                        }
+                        Message::Close(_) => break 'outer,
+                        Message::Ping(_) | Message::Pong(_) => {}
+                    },
+                }
+            }
+            _ = ticker.tick(), if outstanding.is_none() => {
+                match sessions.next_view_frame(&principal, &session_id).await {
+                    Ok(Some(frame)) => {
+                        let frame_id = frame.frame_id;
+                        let header = serde_json::json!({
+                            "type": "frame",
+                            "frame_id": frame_id,
+                            "width": frame.width,
+                            "height": frame.height,
+                        }).to_string();
+                        if socket.send(Message::Text(header.as_str().into())).await.is_err() {
+                            break 'outer;
+                        }
+                        if socket.send(Message::Binary(frame.jpeg.into())).await.is_err() {
+                            break 'outer;
+                        }
+                        outstanding = Some(frame_id);
+                    }
+                    Ok(None) => {}
+                    // Session gone / driver dead: end the view.
+                    Err(_) => break 'outer,
+                }
+            }
+        }
+    }
+    // Socket close releases both the stream and (when held) the
+    // input lease — the socket-bound principal is the holder check.
+    let _ = sessions.stop_view(&principal, &session_id).await;
+    let _ = sessions.takeover_release(&principal, &session_id).await;
+}
+
+/// Extract a view ticket from handshake headers: `Authorization:
+/// Bearer <ticket>` preferred; `Sec-WebSocket-Protocol:
+/// nyx.view.<ticket>` fallback (browsers cannot set Authorization
+/// on the WebSocket constructor). Returns (ticket, offered token).
+fn view_ticket_from_headers(headers: &HeaderMap) -> (Option<String>, Option<String>) {
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_string);
+    let mut subprotocol: Option<(String, String)> = None;
+    for value in headers
+        .get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+    {
+        let Ok(value) = value.to_str() else { continue };
+        for token in value.split(',').map(str::trim) {
+            if let Some(ticket) = token.strip_prefix("nyx.view.") {
+                subprotocol = Some((ticket.to_string(), token.to_string()));
+                break;
+            }
+        }
+        if subprotocol.is_some() {
+            break;
+        }
+    }
+    match (bearer, subprotocol) {
+        (Some(t), _) => (Some(t), None),
+        (None, Some((ticket, token))) => (Some(ticket), Some(token)),
+        (None, None) => (None, None),
+    }
+}
+
+/// REST `WS /v1/sessions/{id}/view` — ticketed live-view socket.
+/// Not in the OpenAPI document (WebSocket has no OpenAPI shape);
+/// the ticket endpoint above is. The ticket is the socket authority:
+/// this handler never resolves a long-lived principal, so a bearer
+/// API key alone can never open a view (`implicit_owner_peer_gate`
+/// still applies undecided requests in implicit-owner mode).
+async fn sessions_view_ws(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    ws: WebSocketUpgrade,
+) -> axum::response::Response {
+    let Some(sessions) = state.sessions.clone() else {
+        return sessions_unconfigured("session.view").into_response();
+    };
+    let (ticket, offered) = view_ticket_from_headers(&headers);
+    // Client→server control messages are small; cap them well below
+    // the axum default (server→client frames are unaffected).
+    let mut upgrade = ws.max_message_size(1 << 20);
+    if let Some(token) = offered {
+        upgrade = upgrade.protocols([token]);
+    }
+    upgrade.on_upgrade(move |socket| handle_view_socket(socket, sessions, id, ticket))
 }
 
 // ---------------------------------------------------------------------------
@@ -3450,9 +4012,17 @@ pub fn router_with_state(state: AppState) -> Router {
         .route("/v1/principals/{id}", delete(principals_revoke))
         .route("/v1/recall", get(recall_handler))
         .route("/v1/answer", post(answer_handler))
-        .route("/v1/sessions", post(sessions_create))
+        .route("/v1/sessions", get(sessions_list).post(sessions_create))
         .route("/v1/sessions/{id}/actions", post(sessions_act))
         .route("/v1/sessions/{id}/close", post(sessions_close))
+        .route("/v1/sessions/{id}/view-ticket", post(sessions_view_ticket))
+        .route("/v1/sessions/{id}/view", get(sessions_view_ws))
+        .route("/v1/sessions/{id}/takeover", post(sessions_takeover))
+        .route("/v1/sessions/{id}/release", post(sessions_release))
+        .route(
+            "/v1/sessions/{id}/snapshots/{snapshot_id}",
+            get(sessions_snapshot_bytes),
+        )
         .route("/v1/vault/secrets", post(vault_secrets_set))
         .route("/v1/vault/secrets", get(vault_secrets_list))
         .route(
