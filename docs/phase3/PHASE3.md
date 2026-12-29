@@ -2010,7 +2010,153 @@ verdict and no exit language.
 
 ### Batch 6 status
 
-_Not started._
+#### Batch 6 entry pre-registration (29 December 2026)
+
+> Recorded **before any scored Batch 6 run**, per the Batch 6 entry
+> gate. Budgets and the Chromium version set below may **not** be
+> loosened after the scored campaign is dispatched. A short
+> non-evidence smoke (≤10 min of workload, labelled non-evidence) may
+> run before the scored campaign to shake out harness plumbing;
+> budgets are not tuned from its numbers.
+
+- **(a) Base SHA and code head.** Base SHA (Step 0 docs commit, Batch 5
+  security + QA delta sign-offs): `3e93cac7be2369e332f5f38e805443d35620e140`.
+  Code head to be evidenced: the descendant `main` head containing the
+  Batch 6 Items 1–3 implementations, green on `rust.yml`. Its full SHA
+  is recorded in a dated “scored code head” line in this section
+  **before** the scored dispatches (soak campaign, golden replay, demo,
+  F1 restatement) are fired; every scored run is dispatched at that SHA
+  and recorded with run ID + SHA + artefact names below.
+- **(b) Soak leak budgets.** Published Phase 1 precedent constants
+  (unchanged): post-warmup RSS slope **< 1.0 MiB/min**, post-warmup
+  growth **< 256 MiB**, **60 s** warmup exclusion, 10 s sampling.
+  Session-specific budgets fixed now (29 Dec 2026):
+  - Browser descendant-process count (descendants of the harness
+    process, `/proc` ppid scan) **returns to the segment baseline**
+    (sampled pre-workload, after service + fixture are up, before the
+    worker pool starts): final drained sample **≤ baseline + 2**
+    processes, polled for up to 60 s after workload stop. Summed
+    descendant RSS final (last-5 mean) **≤ baseline + 512 MiB**.
+  - Self FD count post-warmup growth (last-5 mean − first-5 mean over
+    samples at ≥60 s) **< +64 FDs per segment**.
+  - RSS slope/growth judged **per segment** against the published
+    constants above (fresh process per segment resets the baseline —
+    stated honestly; only counters and `samples.jsonl` carry across
+    segment artefacts).
+  - Minimum workload, whole campaign: **≥ 5,000 sessions created**,
+    **≥ 5,000 completed cycles**, **≥ 30,000 actions** (summed by
+    kind), **≥ 24 crash injections each followed by a successful
+    recovery**. Per segment minima: ≥ 500 sessions, ≥ 4
+    crash-recoveries.
+  - Failure budget: cycle failure rate **≤ 1%** of attempted cycles;
+    **every** injected crash must recover successfully (100%), with
+    recovery assertions: safe actions replayed, `fill`/`evaluate`/
+    credential rows recorded as replay gaps, and no `fill` reaching
+    the recovered driver.
+  - Crash cadence (scored): per worker, one `crash_session` +
+    `recover_session` per **100 completed cycles** of that worker
+    (harness `--crash-every-cycles`, default 100). Screenshot cadence:
+    every **25th** cycle per worker (bounds snapshot-store growth).
+  - A failed segment is recorded as failed; no rerun-until-green, no
+    budget narrowing/loosening after dispatch.
+- **(c) Golden determinism pinned Chromium version SET** (exact
+  versions only; no floating channels; verified 29 Dec 2026 against
+  official Chrome-for-Testing sources —
+  `known-good-versions-with-downloads.json`, direct download + sha256):
+  - `159.0.8154.59` — existing in-tree pin (`s3-spike.yml`).
+    URL: `https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.59/linux64/chrome-linux64.zip`.
+    sha256: `90a50ae501264dcba9ebacf3986475a8ca4fc42c455d06e431da85bea4cca423`
+    (matches the in-tree asserted constant; re-verified by download
+    29 Dec 2026).
+  - `159.0.8154.33` — nearest prior exact Chrome-for-Testing version
+    below the in-tree pin (same 159 milestone, preceding stable build
+    in the official known-good list).
+    URL: `https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.33/linux64/chrome-linux64.zip`.
+    sha256: `892ea184f6738de789b1e3fc18f66ac8d7a1f55b473f688cb27fe0b1b55f409e`
+    (downloaded and hashed 29 Dec 2026).
+  CI asserts both sha256 digests and records each `browser --version`.
+  Compared artefacts, defined precisely:
+  - **Snapshot DOM bytes**: the adapter-exposed page content
+    (`ChromiumCdpRuntime::page_content`, the DOM `outerHTML`
+    serialisation) as UTF-8 bytes after navigation + settle; sha256
+    per page per version. Snapshot hashes **must be equal across
+    versions** for a pass; if they differ for a page, that pair is
+    **not** a pass — the diff is recorded verbatim, with no post-hoc
+    canonicalisation and no page dropping.
+  - **Downstream deterministic extraction** (no `llm:`/`plugin:`
+    strategies; fixed options, pipeline version and schema per page):
+    canonical record JSON (`extract_record` “auto” outcome), markdown,
+    and links JSON — gated **byte-equal given identical snapshot
+    bytes**.
+  - **Screenshot PNG hashes are diagnostics only** and are excluded
+    from the pass definition: font/antialiasing rendering legitimately
+    varies by build. This exclusion is stated here, pre-registered.
+  Page list fixed now (12 pages): F1-suite first two targets in
+  `targets.json` order for classes docs-like, product-detail, article
+  (`docs-like-01`, `docs-like-02`, `product-detail-01`,
+  `product-detail-02`, `article-01`, `article-02`), plus fixture-site
+  golden pages `docs/getting-started.html`, `docs/api.html`,
+  `docs/faq.html`, `product/widget.html`, `product/gadget.html`,
+  `static-article/guide.html`. The replay report artefact restates
+  this exact list. **Pass = every page: snapshot hashes equal across
+  versions AND downstream artefacts byte-equal.** Anything else is
+  recorded verbatim as unmet/not-proven with diffs.
+- **(d) Demo protocol.** Timing definition: **MCP launch** (demo
+  client spawns `nyx mcp`) **→ final `answer` result ≤ 30 s**;
+  build/install is timed separately and excluded. Hermetic CI leg
+  (`demo.yml`, dispatch-only): build release `nyx`; build + install
+  the Python wheel from `sdks/nyx-python` into a fresh venv by
+  installing the **local wheel file** (`pip install` of the built
+  `nyx-py` wheel; Python/pip versions recorded); start the committed
+  loopback docs fixture and a tiny deterministic OpenAI-compatible
+  **stub** LLM server (stdlib-only Python, labelled a stub
+  everywhere); run the stdio-MCP demo client with `NYX_LLM_*` env
+  pointing at the stub. The demo principal is the local owner
+  (`nyx mcp --as-owner` under a PTY allocated by the demo client —
+  `--as-owner` is TTY-gated by design, and sync-scrape snapshots are
+  owner-visible by the carried R9 boundary; an `--agent` mode is
+  documented for provisioned-agent corpora). Assertions: answer text
+  contains the expected fixture fact; citation `[1]` resolves to the
+  retrieved snapshot (snapshot id/URL in the result); `llm_usage`
+  recorded with the stub-reported usage; measured elapsed
+  MCP-launch→answer printed and ≤ 30 s. Transcript uploaded as an
+  artefact. Security Batch 5 demo condition: demo materials never
+  present screenshot-poll as live view for credentialed profiles, and
+  the R12 partial-pass wording is kept verbatim:
+  “52 ack-flow-controlled frames/65.2 s on pinned Chromium
+  159.0.8154.59 under proxy-pointed launch; 0.80 fps stimulus-bound
+  (max sustainable fps unmeasured/unclaimed); JPEG 8,452–38,396 bytes
+  mean 28,825 at 1280×800 q80; ack mean 0 ms/max 2 ms; resumed after
+  3 s slow-consumer pause; probe ≥60 bar failed in-log
+  (R12_VERDICT_FAIL) and partial-pass is disclosed mapping, not
+  probe-bar pass.”
+  Claude Code real-client leg: bounded availability check only
+  (`command -v claude`, version, auth presence — no secret values
+  read) recorded at Item 3; a real-client run is claimed only if a
+  genuinely usable authenticated Claude Code is available without
+  local Rust builds, run against the CI-built binary artefact and
+  recorded as a REAL-CLIENT run (never dressed as CI); otherwise the
+  leg is recorded precisely as outstanding. No other client is
+  substituted and called Claude Code.
+- **(e) R11 status: trademark clearance still OUTSTANDING** (owner
+  gate, 29 Dec 2026). The demo uses a locally built wheel
+  (**`nyx-py`**, import name `nyx`) plus the CI-built `nyx` binary
+  located via `NYX_BINARY`. Never `pip install nyx`; never the bare
+  `nyx` crate name. The publish leg is recorded **gated**, never
+  worded as shipped.
+- **(f) Environment feasibility for 24 h.** Checked 29 Dec 2026:
+  every workflow in `.github/workflows/` uses GitHub-hosted runners
+  (`ubuntu-latest` and hosted platform labels); **no self-hosted/long
+  runner labels exist in-repo**. GitHub-hosted jobs cap at 360 min,
+  so the soak is a **segmented campaign**: one build job producing
+  the release `nyx-bench` artefact, then **6 sequential segment jobs
+  × 4 h workload each = ≥24 h of workload** (each job
+  `timeout-minutes: 300`, leaving build/upload headroom), each segment
+  downloading the prior segment’s cumulative state artefact (counters
+  + `samples.jsonl`), running with a fresh process and a fresh
+  temporary DB, and uploading updated cumulative state. This is
+  labelled exactly that — a segmented campaign totalling ≥24 h of
+  workload — **never “uninterrupted 24h process”**.
 
 ### Phase 3 exit declaration
 
