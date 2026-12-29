@@ -342,6 +342,7 @@ fn validate_candidate(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_from_data(
     strategy: &str,
     confidence: f64,
