@@ -356,6 +356,7 @@ class ProfileGrantRequest:
 class Provenance:
     confidence: float
     strategy: str
+    recipe_hash: str | None = None
     selector: str | None = None
 
 

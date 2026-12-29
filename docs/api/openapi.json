@@ -3614,6 +3614,13 @@
             "format": "double",
             "description": "Confidence in `[0, 1]`."
           },
+          "recipe_hash": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pinned recipe hash (`sha256:…`) when the `heuristic` rung\napplied a recipe (Batch 3). Additive: absent for every\nnon-recipe strategy; enters the determinism inputs\n(same snapshot + options incl. `recipe_hash` ⇒ same bytes)."
+          },
           "selector": {
             "type": [
               "string",

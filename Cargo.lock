@@ -1796,8 +1796,12 @@ name = "nyx-extract"
 version = "0.1.0"
 dependencies = [
  "ego-tree",
+ "nyx-iface",
+ "nyx-plugin-api",
  "scraper",
+ "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

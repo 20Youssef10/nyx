@@ -1275,6 +1275,13 @@ export interface components {
              * @description Confidence in `[0, 1]`.
              */
             confidence: number;
+            /**
+             * @description Pinned recipe hash (`sha256:…`) when the `heuristic` rung
+             *     applied a recipe (Batch 3). Additive: absent for every
+             *     non-recipe strategy; enters the determinism inputs
+             *     (same snapshot + options incl. `recipe_hash` ⇒ same bytes).
+             */
+            recipe_hash?: string | null;
             /** @description Selector or locator that matched, when applicable. */
             selector?: string | null;
             /** @description Strategy that produced the record (e.g. `"jsonld"`). */
