@@ -2561,7 +2561,7 @@ in the page text; omit fields the page does not support."
     match llm_reply_record(&first.text, &strategy, &model, &fields, &required) {
         Ok(record) => {
             let validation = record.validation.clone();
-            return LlmExtractOutcome {
+            LlmExtractOutcome {
                 outcome: ExtractRecordOutcome {
                     records: vec![record],
                     validation,
@@ -2570,7 +2570,7 @@ in the page text; omit fields the page does not support."
                 model,
                 calls,
                 provider_error: None,
-            };
+            }
         }
         Err(reason) => {
             // One repair round max (extraction-spec §3.2 step 5).

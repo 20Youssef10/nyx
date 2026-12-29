@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nyx_auth::{require_scope, scopes, AuthError};
 use nyx_iface::{AnswerRequest, AnswerResult, Citation, LlmUsageSummary, Principal};
-use nyx_llm::{estimate_tokens, LlmError, LlmProvider};
+use nyx_llm::{estimate_tokens, LlmError};
 use nyx_store::{now_unix, LlmUsageRecordRow, StateStore, StoreError};
 
 use crate::recall::recall_scope;
@@ -93,28 +93,26 @@ impl From<LlmError> for AnswerError {
 
 impl AnswerError {
     /// Map onto the shared job error model for MCP responses.
-    pub fn to_job_error(&self) -> JobError {
+    pub fn to_job_error(self) -> JobError {
         match self {
             AnswerError::Auth(e) => JobError::Auth(match e {
-                AuthError::ScopeMissing { scope } => AuthError::ScopeMissing {
-                    scope: scope.clone(),
-                },
+                AuthError::ScopeMissing { scope } => AuthError::ScopeMissing { scope },
                 AuthError::BudgetExceeded {
                     budget,
                     limit,
                     used,
                 } => AuthError::BudgetExceeded {
                     budget,
-                    limit: *limit,
-                    used: *used,
+                    limit,
+                    used,
                 },
                 AuthError::Revoked => AuthError::Revoked,
                 other => AuthError::InvalidRequest(other.to_string()),
             }),
-            AnswerError::Store(e) => JobError::Store(e.clone()),
-            AnswerError::Unconfigured(m) => JobError::ConfigurationRequired(m.clone()),
-            AnswerError::NotFound(m) => JobError::InvalidRequest(m.clone()),
-            AnswerError::InvalidRequest(m) => JobError::InvalidRequest(m.clone()),
+            AnswerError::Store(e) => JobError::Store(e),
+            AnswerError::Unconfigured(m) => JobError::ConfigurationRequired(m),
+            AnswerError::NotFound(m) => JobError::InvalidRequest(m),
+            AnswerError::InvalidRequest(m) => JobError::InvalidRequest(m),
             AnswerError::Provider(e) => {
                 JobError::Internal(format!("llm provider error ({})", e.kind()))
             }
