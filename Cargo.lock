@@ -1880,6 +1880,7 @@ dependencies = [
  "nyx-iface",
  "nyx-jobs",
  "nyx-monitors",
+ "nyx-render",
  "nyx-session",
  "nyx-store",
  "rand 0.10.5",
