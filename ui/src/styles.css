@@ -787,6 +787,19 @@ html.theme-transition *::after {
   }
 }
 
+/* --------------------------------------------------------- live view */
+
+.liveview-frame {
+  display: block;
+  width: 100%;
+  max-width: 1280px;
+  height: auto;
+  margin-top: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--code-bg);
+}
+
 /* --------------------------------------------------------- reduced motion */
 
 @media (prefers-reduced-motion: reduce) {

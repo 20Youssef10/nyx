@@ -185,3 +185,27 @@ export interface WebhookRegistration {
   enabled?: boolean;
   created_at: string;
 }
+
+export interface SessionInfo {
+  id: string;
+  browser_kind?: string;
+  created_at?: string;
+  state?: string;
+  principal_id?: string;
+  profile_id?: string;
+  engine?: string;
+  expires_at?: string;
+  source_trust?: string;
+}
+
+export interface ViewTicketIssue {
+  ticket: string;
+  ws_url: string;
+  expires_at: string;
+}
+
+export interface InputOwnerInfo {
+  owner: string;
+  principal_id?: string;
+  since?: string;
+}

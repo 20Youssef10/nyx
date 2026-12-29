@@ -17,15 +17,18 @@ import {
   type Dataset,
   type DatasetItem,
   type DiffEvent,
+  type InputOwnerInfo,
   type JobPage,
   type JobStatus,
   type Monitor,
   type Schedule,
+  type SessionInfo,
+  type ViewTicketIssue,
   type WebhookRegistration,
 } from "./api";
 import logoUrl from "./assets/nyx-logo.png";
 
-type Screen = "jobs" | "datasets" | "schedules" | "monitors";
+type Screen = "jobs" | "datasets" | "schedules" | "monitors" | "sessions";
 
 type Theme = "dark" | "light";
 
@@ -977,6 +980,472 @@ function MonitorsScreen() {
   );
 }
 
+// ------------------------------------------------------------------ Live view
+
+type LiveStatus =
+  | "idle"
+  | "connecting"
+  | "live"
+  | "polling"
+  | "unavailable"
+  | "closed"
+  | "error";
+
+interface FrameHeader {
+  frame_id: number;
+  width: number;
+  height: number;
+}
+
+function LiveViewScreen() {
+  const [sessions, setSessions] = useState<SessionInfo[] | null>(null);
+  const [sessionId, setSessionId] = useState("");
+  const [status, setStatus] = useState<LiveStatus>("idle");
+  const [frameUrl, setFrameUrl] = useState<string | null>(null);
+  const [frameCount, setFrameCount] = useState(0);
+  const [frameDims, setFrameDims] = useState<{ w: number; h: number } | null>(null);
+  const [owner, setOwner] = useState<InputOwnerInfo | null>(null);
+  const [keyText, setKeyText] = useState("Enter");
+  const [typeText, setTypeText] = useState("");
+  const [inputResult, setInputResult] = useState("");
+  const [error, setError] = useState<unknown>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const pendingRef = useRef<FrameHeader | null>(null);
+  const urlRef = useRef<string | null>(null);
+
+  const loadSessions = useCallback(async () => {
+    try {
+      const list = await apiJson<SessionInfo[]>("/v1/sessions");
+      setSessions(Array.isArray(list) ? list : []);
+      setSessionId((cur) => cur || (Array.isArray(list) && list[0] ? list[0].id : ""));
+    } catch {
+      // No session service on this host: the picker stays empty and
+      // the manual ID field below remains the honest path.
+      setSessions([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSessions();
+  }, [loadSessions]);
+
+  const disconnect = useCallback(() => {
+    const ws = wsRef.current;
+    wsRef.current = null;
+    pendingRef.current = null;
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        /* already closed */
+      }
+    }
+  }, []);
+
+  useEffect(() => disconnect, [disconnect]);
+
+  const showBlob = (blob: Blob) => {
+    if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+    const url = URL.createObjectURL(blob);
+    urlRef.current = url;
+    setFrameUrl(url);
+  };
+
+  const connect = async () => {
+    const id = sessionId.trim();
+    if (!id) {
+      setInputResult("Choose or enter a session ID first.");
+      return;
+    }
+    disconnect();
+    setError(null);
+    setInputResult("");
+    setFrameCount(0);
+    setStatus("connecting");
+    let issued: ViewTicketIssue;
+    try {
+      issued = await apiJson<ViewTicketIssue>(
+        `/v1/sessions/${encodeURIComponent(id)}/view-ticket`,
+        { method: "POST", body: {} },
+      );
+    } catch (e) {
+      if (e instanceof ApiError && e.code === "configuration_required") {
+        // Honest degradation: screencast cannot start for this
+        // session; screenshot poll remains available below.
+        setStatus("unavailable");
+      } else {
+        setError(e);
+        setStatus("error");
+      }
+      return;
+    }
+    // The ticket travels as a WebSocket subprotocol (browsers cannot
+    // set Authorization on the WebSocket constructor) — never in the URL.
+    const ws = new WebSocket(issued.ws_url, [`nyx.view.${issued.ticket}`]);
+    ws.binaryType = "arraybuffer";
+    wsRef.current = ws;
+    ws.onopen = () => setStatus("live");
+    ws.onmessage = (ev: MessageEvent) => {
+      if (typeof ev.data === "string") {
+        let parsed: { type?: string; frame_id?: number; width?: number; height?: number; status?: string; code?: string; message?: string; owner?: string } | null = null;
+        try {
+          parsed = JSON.parse(ev.data) as typeof parsed;
+        } catch {
+          parsed = null;
+        }
+        if (!parsed) return;
+        if (parsed.type === "frame" && typeof parsed.frame_id === "number") {
+          pendingRef.current = {
+            frame_id: parsed.frame_id,
+            width: parsed.width ?? 0,
+            height: parsed.height ?? 0,
+          };
+          if (parsed.width && parsed.height) {
+            setFrameDims({ w: parsed.width, h: parsed.height });
+          }
+        } else if (parsed.type === "input_result") {
+          setInputResult(`input ${parsed.status ?? "?"}`);
+        } else if (parsed.type === "error") {
+          setInputResult(`error ${parsed.code ?? "?"}: ${parsed.message ?? ""}`);
+        } else if (parsed.type === "released") {
+          setOwner({ owner: "agent" });
+          setInputResult("input released to the agent");
+        }
+        return;
+      }
+      // Binary JPEG frame: render latest only (drop-to-latest), then
+      // ack so the server releases the next frame.
+      const data = ev.data as ArrayBuffer;
+      showBlob(new Blob([data], { type: "image/jpeg" }));
+      setFrameCount((c) => c + 1);
+      const pending = pendingRef.current;
+      pendingRef.current = null;
+      if (pending && wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: "ack", frame_id: pending.frame_id }));
+      }
+    };
+    ws.onerror = () => setStatus("closed");
+    ws.onclose = (ev: CloseEvent) => {
+      if (wsRef.current === ws) wsRef.current = null;
+      setStatus((cur) => (cur === "live" || cur === "connecting" ? "closed" : cur));
+      if (ev.code === 4401) {
+        setInputResult("ticket refused or expired (4401) — reconnect for a fresh ticket");
+      }
+    };
+  };
+
+  const takeover = async () => {
+    const id = sessionId.trim();
+    if (!id) return;
+    try {
+      const info = await apiJson<InputOwnerInfo>(
+        `/v1/sessions/${encodeURIComponent(id)}/takeover`,
+        { method: "POST", body: {} },
+      );
+      setOwner(info);
+      setError(null);
+      setInputResult("you hold input — clicks and keys go to the page");
+    } catch (e) {
+      setError(e);
+    }
+  };
+
+  const release = async () => {
+    const id = sessionId.trim();
+    if (!id) return;
+    try {
+      const info = await apiJson<InputOwnerInfo>(
+        `/v1/sessions/${encodeURIComponent(id)}/release`,
+        { method: "POST", body: {} },
+      );
+      setOwner(info);
+      setInputResult("input released to the agent");
+    } catch (e) {
+      setError(e);
+    }
+  };
+
+  const sendInput = (payload: Record<string, unknown>) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      setInputResult("not connected — connect the live view first");
+      return;
+    }
+    ws.send(JSON.stringify(payload));
+  };
+
+  const onFrameClick = (e: React.MouseEvent<HTMLImageElement>) => {
+    if (owner?.owner !== "human") {
+      setInputResult("take over input first to click into the page");
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const w = frameDims?.w || e.currentTarget.naturalWidth || 1280;
+    const h = frameDims?.h || e.currentTarget.naturalHeight || 800;
+    const x = Math.round(((e.clientX - rect.left) / rect.width) * w);
+    const y = Math.round(((e.clientY - rect.top) / rect.height) * h);
+    sendInput({ type: "input", kind: "click", x, y });
+  };
+
+  const pollScreenshot = async () => {
+    const id = sessionId.trim();
+    if (!id) {
+      setInputResult("Choose or enter a session ID first.");
+      return;
+    }
+    try {
+      const res = await apiJson<{ results?: Array<{ screenshot_id?: string; status?: string }> }>(
+        `/v1/sessions/${encodeURIComponent(id)}/actions`,
+        { method: "POST", body: { actions: [{ type: "screenshot", format: "jpeg" }] } },
+      );
+      const snapId = res.results?.[0]?.screenshot_id;
+      if (!snapId) throw new Error("screenshot action returned no screenshot_id");
+      const blob = await apiBlob(
+        `/v1/sessions/${encodeURIComponent(id)}/snapshots/${encodeURIComponent(snapId)}`,
+      );
+      showBlob(blob);
+      setStatus("polling");
+      setInputResult("screenshot poll (still image, not live frames)");
+    } catch (e) {
+      setError(e);
+    }
+  };
+
+  const statusLabel =
+    status === "live"
+      ? "Live"
+      : status === "connecting"
+        ? "Connecting…"
+        : status === "polling"
+          ? "Screenshot poll (not live)"
+          : status === "unavailable"
+            ? "Live frames unavailable"
+            : status === "closed"
+              ? "Disconnected"
+              : status === "error"
+                ? "Error"
+                : "Not connected";
+  const humanHolds = owner?.owner === "human";
+
+  return (
+    <section aria-labelledby="liveview-heading">
+      <h2 id="liveview-heading" className="sr-only">
+        Live view
+      </h2>
+      <ErrorBanner error={error} />
+      <div className="panel">
+        <div className="panel-head">
+          <h3>Browser session</h3>
+          <span className="pill" data-testid="liveview-status">
+            <span className="pill-dot" aria-hidden="true" />
+            {statusLabel}
+          </span>
+        </div>
+        <div className="field">
+          <label htmlFor="liveview-session-select">Session</label>
+          {sessions && sessions.length > 0 ? (
+            <select
+              id="liveview-session-select"
+              data-testid="liveview-session-select"
+              value={sessionId}
+              onChange={(e) => setSessionId(e.target.value)}
+            >
+              {sessions.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.id}
+                  {s.state ? ` (${s.state})` : ""}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="field-hint" data-testid="liveview-no-sessions">
+              {sessions === null
+                ? "Loading sessions…"
+                : "No live sessions listed — create one (session create) or paste an ID below."}
+            </span>
+          )}
+        </div>
+        <div className="field">
+          <label htmlFor="liveview-session-id">Session ID</label>
+          <input
+            id="liveview-session-id"
+            data-testid="liveview-session-id"
+            className="mono-input"
+            value={sessionId}
+            onChange={(e) => setSessionId(e.target.value)}
+            placeholder="ses_…"
+            autoComplete="off"
+          />
+          <span className="field-hint">
+            Frames are untrusted page content, shown as images only.
+          </span>
+        </div>
+        <div className="inline-controls">
+          <button
+            type="button"
+            className="btn btn-primary"
+            data-testid="liveview-connect"
+            onClick={() => void connect()}
+          >
+            Connect live view
+          </button>
+          <button
+            type="button"
+            className="btn"
+            data-testid="liveview-disconnect"
+            disabled={status !== "live" && status !== "connecting"}
+            onClick={() => {
+              disconnect();
+              setStatus("idle");
+            }}
+          >
+            Disconnect
+          </button>
+          <button
+            type="button"
+            className="btn"
+            data-testid="liveview-poll"
+            onClick={() => void pollScreenshot()}
+          >
+            Poll screenshot
+          </button>
+        </div>
+        {status === "unavailable" && (
+          <p role="alert" className="error-banner" data-testid="liveview-config-required">
+            configuration_required: live frames cannot start for this session
+            (screencast unsupported here). Use Poll screenshot for a still
+            image — no fake live frames are shown.
+          </p>
+        )}
+        <p className="muted" data-testid="liveview-envelope">
+          Claimed envelope (R12 partial pass, pinned Chromium): JPEG quality
+          80 at 1280×800, every-nth-frame 1 — 52 frames measured over 65.2s.
+          Maximum fps was stimulus-bound and is unmeasured; no adaptive
+          quality is claimed.
+        </p>
+      </div>
+
+      <div className="panel" aria-label="Live page">
+        <div className="panel-head">
+          <h3>Live page</h3>
+          <span data-testid="liveview-owner">
+            Input owner:{" "}
+            {humanHolds
+              ? `human${owner?.principal_id ? ` (${owner.principal_id})` : ""}`
+              : "agent"}
+          </span>
+        </div>
+        <div className="inline-controls">
+          <button
+            type="button"
+            className="btn btn-primary"
+            data-testid="liveview-takeover"
+            disabled={humanHolds}
+            onClick={() => void takeover()}
+          >
+            Take over input
+          </button>
+          <button
+            type="button"
+            className="btn"
+            data-testid="liveview-release"
+            disabled={!humanHolds}
+            onClick={() => void release()}
+          >
+            Release input
+          </button>
+        </div>
+        {frameUrl ? (
+          <img
+            data-testid="liveview-frame"
+            className="liveview-frame"
+            src={frameUrl}
+            alt="Live page frame (untrusted web content, rendered as an image)"
+            onClick={onFrameClick}
+          />
+        ) : (
+          <div className="empty-state">
+            <h3>No frames yet</h3>
+            <p>
+              Connect the live view to stream frames from the session page,
+              or poll a screenshot for a still image.
+            </p>
+          </div>
+        )}
+        <p className="muted" data-testid="liveview-frame-count">
+          Frames received: {frameCount}
+        </p>
+        <div className="field">
+          <label htmlFor="liveview-key-input">Key</label>
+          <div className="inline-controls">
+            <input
+              id="liveview-key-input"
+              data-testid="liveview-key-input"
+              className="mono-input"
+              value={keyText}
+              onChange={(e) => setKeyText(e.target.value)}
+              placeholder="Enter, Escape, Tab, a…"
+              autoComplete="off"
+            />
+            <button
+              type="button"
+              className="btn"
+              data-testid="liveview-key-send"
+              disabled={!humanHolds}
+              onClick={() =>
+                sendInput({ type: "input", kind: "key", key: keyText.trim() })
+              }
+            >
+              Send key
+            </button>
+          </div>
+          <span className="field-hint">
+            Named keys (Enter, Escape, arrows) or a single character.
+          </span>
+        </div>
+        <div className="field">
+          <label htmlFor="liveview-type-input">Type text</label>
+          <div className="inline-controls">
+            <input
+              id="liveview-type-input"
+              data-testid="liveview-type-input"
+              className="mono-input"
+              value={typeText}
+              onChange={(e) => setTypeText(e.target.value)}
+              placeholder="text to type into the focused field"
+              autoComplete="off"
+            />
+            <button
+              type="button"
+              className="btn"
+              data-testid="liveview-type-send"
+              disabled={!humanHolds}
+              onClick={() => sendInput({ type: "input", kind: "type", text: typeText })}
+            >
+              Type
+            </button>
+          </div>
+        </div>
+        <p className="muted" role="status" aria-live="polite" data-testid="liveview-input-result">
+          {inputResult}
+        </p>
+        <details className="advanced">
+          <summary>Advanced details</summary>
+          <p className="muted">
+            Recording export to an editable script ships with the session
+            tooling (Batch 1); the editable recording surface in Studio is
+            deferred — no action-log endpoint exists in this batch (see the
+            Batch 5 status in the project docs). Confirmations for
+            consequential agent actions still run through the elicitation
+            gate in your MCP client; taking over input here does not
+            approve them.
+          </p>
+        </details>
+      </div>
+    </section>
+  );
+}
+
 // ------------------------------------------------------------------ App shell
 
 const SCREEN_TITLES: Record<Screen, string> = {
@@ -984,6 +1453,7 @@ const SCREEN_TITLES: Record<Screen, string> = {
   datasets: "Datasets",
   schedules: "Schedules",
   monitors: "Monitors",
+  sessions: "Live view",
 };
 
 export default function App() {
@@ -1060,6 +1530,7 @@ export default function App() {
           {navButton("datasets", "Datasets")}
           {navButton("schedules", "Schedules")}
           {navButton("monitors", "Monitors")}
+          {navButton("sessions", "Live view")}
           <a className="nav-link" href="/openapi.json">
             OpenAPI
           </a>
@@ -1131,6 +1602,7 @@ export default function App() {
           {screen === "datasets" && <DatasetsScreen onNavigate={setScreen} />}
           {screen === "schedules" && <SchedulesScreen />}
           {screen === "monitors" && <MonitorsScreen />}
+          {screen === "sessions" && <LiveViewScreen />}
         </main>
       </div>
     </div>

@@ -100,6 +100,18 @@ jobs:
           npm run build
           npx playwright install --with-deps chromium
 
+      # Batch 5: give `nyx serve` a Chromium for session/live-view legs
+      # (the Playwright bundle just installed), container sandbox off,
+      # and the loopback fixture grant for session navigations.
+      - name: Locate Chromium for live-view session legs
+        run: |
+          CHROME=$(find "$HOME/.cache/ms-playwright" -name chrome -type f | head -1)
+          test -n "$CHROME" || { echo "::error::playwright chromium binary not found"; exit 1; }
+          echo "NYX_CHROMIUM_PATH=$CHROME" >> "$GITHUB_ENV"
+          echo "NYX_CHROMIUM_NO_SANDBOX=1" >> "$GITHUB_ENV"
+          echo "NYX_SESSION_ALLOW_LOOPBACK=127.0.0.1" >> "$GITHUB_ENV"
+          echo "chromium for sessions: $CHROME"
+
       - name: Build nyx binary (embeds fresh dist)
         run: cargo build -p nyx-cli
 
