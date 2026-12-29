@@ -1483,7 +1483,252 @@ this batch pre-writes no verdict and no exit language.
 
 ### Batch 4 status
 
-_Not started._
+_Entered 29 December 2026 on the Batch 3 reviews above (security
+YES with inherited conditions; QA verified with the push-total
+correction at Step 0). Entry conditions landed first; every item
+below is gated by the green run at `6796a61` (Rust 52540777468 —
+lint, gen, MSRV, test all success), the Postgres store-contract
+leg (52542063846 @`6796a61` success), and the frozen-suite
+regression (bench-exit 52542072473 @`6796a61`, f1-suite leg:
+245/0/0, invented 0, determinism true — unchanged). No exit
+language: Batch 6 arbitrates Phase 3 exit._
+
+**Step 0 (`b1c43ef`).** Both Batch 3 reviews committed; the
+Batch 3 push-count correction appended to the Batch 3 run log
+(39 commits in `c1a3a8b..77452bb`, named-root-cause chain
+retained).
+
+**Entry conditions B4-E1/B4-E2 (`a750fa0`, test fix `6941767`).**
+B4-E1 (security Batch 3 delta §5): `candidate_value_text` — the
+crate's sole `value`-attribute harvester (css/heuristic paths
+read element text, empty for inputs) — never returns values of
+`type=password` inputs or `autocomplete=current-password` /
+`new-password` controls; the semantic claim filter drops the
+empty result, ordinary labelled inputs unaffected. Test
+`password_inputs_are_never_harvested_by_semantic_rung` (labelled
+password + autocomplete controls absent, username harvested,
+direct helper pin). B4-E2: named test
+`llm_rung_without_provider_is_configuration_required` pins the
+synchronous ladder's `llm:` as honest `configuration_required`
+(and absent from `auto`) until Item 2's accounting landed — the
+pin remains true for the sync entry by construction (the wired
+rung is the separate async `extract_record_llm`).
+
+**Item 1 — `nyx-llm` crate (`fdb1ccb`, fix `c823b2f`).** Provider
+abstraction only (`nyx-llm → nyx-iface`; HTTP inside the crate
+only, workspace reqwest rustls). Verified 29 December 2026
+against `Cargo.lock` at `77452bb`: reqwest 0.13.5 and
+async-trait 0.1.92 are already in the workspace graph via
+nyx-fetch/nyx-jobs; `url` is reached via the `reqwest::Url`
+re-export — **no new external crates** beyond that existing tree
+(licence/MSRV therefore already adopted). Trait shape per
+architecture §5.1 (`complete` over `Arc<dyn LlmProvider>` via
+async-trait objects; the pseudocode's `impl Future` spelled as
+the trait-object-usable form). Providers: OpenAI-compatible
+Chat Completions (`/v1/chat/completions`, bearer) and Ollama
+native (`/api/chat`). Config resolution: `nyx.toml [llm]`
+(file keys + flat `llm.*` lines) under `NYX_LLM_PROVIDER` /
+`NYX_LLM_BASE_URL` / `NYX_LLM_MODEL` / `NYX_LLM_API_KEY` /
+timeout env (env wins); keys only from operator sources; no
+default endpoints (unconfigured = `configuration_required` 503
+on every surface); unknown provider id is a typed error at
+config load; `https` required off-loopback, `http` loopback
+only, enforced at load; timeouts bounded (120s/10s defaults,
+600s/60s ceilings); cross-host redirects denied (operator
+endpoint is operator trust; DNS uses the normal resolver —
+stated in crate docs). Typed error taxonomy (unconfigured /
+unknown-provider / invalid-config / auth-rejected /
+rate-limited / timeout / provider-5xx / malformed / transport)
+carries status + kind only — provider bodies are never echoed
+(asserted in the hermetic HTTP contract tests, which run the
+real reqwest path against a loopback stub in CI; no external
+network). Usage honesty: provider-reported figures are
+authoritative; `estimate_tokens` (chars/4) is planning-only;
+unreported responses record `reported: false` with `None`
+figures, never estimated-as-actual. Dependency direction:
+`nyx-extract → nyx-llm` (injected trait object only, §5.1) and
+`nyx-llm → nyx-iface` added to `scripts/check-deps.py` — the
+iface edge is genuine (`usage_summary()` projects onto
+`nyx_iface::LlmUsageSummary`), not decorative.
+
+**Item 2 — `llm_usage` budgets (`843d8e2`, guards `09f90d7`).**
+Schema **v10** both backends: `llm_usage` ledger rows
+(principal, op, provider, model, reported prompt/completion/
+total or NULL + unreported flag, estimated tokens, created_at)
+plus `llm_calls`/`llm_tokens` counters on `usage_daily`;
+fresh asserts `[1..=10]` (SQLite exact, PG current-max), v9→v10
+SQLite upgrade test preserving usage rows, PG fresh/contract
+leg green in store-contract 52542063846. **Budget-kind choice:
+both kinds end-to-end** — `llm_calls_per_day` *and*
+`llm_tokens_per_day` (iface `Budget`, store `BudgetRecord`,
+principal create/round-trip, `BudgetStatus`): the registry
+support is additive `Option<u64>` fields, so no new-kind
+machinery was needed and an untracked kind is never silently
+unlimited. Reservation discipline (architecture §5.2 pinned):
+atomic pre-flight reserve (1 call + estimated tokens) before
+any network call in both backends; settle to provider-reported
+actuals; unreported success keeps the reservation as floor;
+provider failure/timeout releases. Store contract test covers
+contention denial + settle/release arithmetic + reported and
+unreported rows. `llm:egress` is required for **all** LLM
+egress (answer, `llm:` rung): denial is audited fail-closed
+before any network call in the jobs services (`llm.answer` /
+`llm.extract` deny rows; scope-denial tests assert the fake
+provider call counter stays 0).
+
+**Item 3 — cited `answer` + FR-18 chunking (`25a84d6`).**
+Chunking (FR-18 disposition, Flag F-5 — Batch 3 evidence showed
+no trivial fold-in, so Batch 4 owns it): `nyx-extract::chunk`
+ships **token-window** packing and **structure-aware**
+(heading/paragraph) segmentation as pure deterministic ops
+(chunk spans are exact source slices; double-run equality
+tested). The **semantic-embedding stage is deferred**: FR-18
+words it optional via BYO/local model, no local embedding path
+exists without new dependencies, and the `answer` contract
+does not need it — recorded here and in `chunk.rs`. BM25
+keyword filtering ships at the answer retrieval layer where
+§5.3 needs it; link/reference compaction is **not** shipped
+(prompt chunks carry their URL + text as-is) — recorded
+residual. Answer service (`nyx-jobs::answer`, architecture
+§5.3): own-corpus scoping (foreign snapshot refs are
+not-found, indistinguishable from absent); BM25 top-6 over
+512-estimate-token chunks; **pinned refusal floor** — at
+least one distinct query content token matched and matched
+tokens covering ≥⅓ of the query's content tokens, else the
+fixed "Not found in these pages." data result with **no LLM
+call** (off-topic test asserts provider calls == 0);
+untrusted-delimited prompt assembly (`source_trust:
+untrusted_web_content`; injection fixture sits inside the
+delimiters, asserted); post-generation citation validation
+(every `[n]` must resolve to a retrieved chunk; unresolved
+markers stripped and counted in `citations_dropped` — bogus
+`[99]` test); `llm_usage` ledger row + `llm_used` audit stamp.
+Request types carry no key/provider/model fields and
+`deny_unknown_fields` rejects them at parse (tested). The
+`url` reference resolves against snapshots already in the
+caller's corpus rather than live-fetching (disposition +
+residual below). Fake-provider test inventory (all in
+`crates/nyx-jobs/tests/answer.rs`): happy-path citations +
+reported usage + audit stamp; off-topic refusal (0 calls);
+injection fixture inside delimiters; bogus citation stripped;
+scope denial before network (0 calls, deny audit row);
+unreported settle-keeps-floor; budget exhaustion on second
+call; foreign snapshot not-found; provider-error release;
+multi-chunk citation offsets; key-in-request rejection.
+
+**Item 4 — `llm:` rung (`f130b5c`).** `extract_record_llm` in
+nyx-extract over the injected trait object: opt-in per extract
+request, after `heuristic` in ladder order (never in `auto` —
+asserted against the F1 suite path `auto` uses); page text
+delimited untrusted; schema-constrained projection (extra
+model keys dropped — invented fields cannot enter records);
+one repair round max, then typed `strategy_failed`; provider
+errors typed by kind with no garbage fields. Provenance:
+strategy `llm:<provider>`, additive `model` on
+`Provenance`/`RecordProvenance`, `recipe_hash` stays `None` —
+`llm:` records are **excluded from determinism guarantees**
+(extraction-spec split) and the rung lives outside the sync
+ladder's determinism claim. Jobs helper mirrors the answer
+discipline (scope gate, reservation, settle/release,
+`llm-extract` ledger row). Wired on MCP + REST sync extract;
+async scrape.batch / session-extract / CLI-extract paths keep
+the honest sync-ladder `configuration_required` (residual).
+
+**Item 5 — surfaces/docs (`f5b03d3`, `537251b`, harvest
+`e14b72b`).** MCP `answer` → real service (params gain
+`snapshot_ids`/`dataset`, `deny_unknown_fields`; unconfigured
+hosts still return `configuration_required` — the existing
+`mcp_surface` test covers answer+search on an unconfigured
+host, and **`search` is untouched, still advertised 503**).
+REST `POST /v1/answer` (scope `llm:egress`; foreign refs 404
+`not_found`; OpenAPI schemas `AnswerRequest`/`AnswerResult`/
+`Citation`/`LlmUsageSummary` additive). CLI `nyx answer
+<question> [--snapshot …] [--url] [--dataset] [--json]`
+(pattern fits the platform commands; unconfigured exits
+honestly exit 3). `nyx doctor` gains an `llm:` line
+(configured-or-not with provider/endpoint-host/model; key
+presence yes/no only, value never shown — `describe()` carries
+no key). Operator docs: README "LLM (BYO endpoint, opt-in)"
+section (`[llm]` + `NYX_LLM_*` env, egress-is-operator-choice
+stated plainly). Gen artefacts harvested from CI (run
+52535704974): lock edges only (no new external crates),
+OpenAPI/MCP/SDK diffs additive (2 replaced description lines).
+
+**Run log (append-only; real IDs).** Step 0 push → CI on later
+heads superseded. E1/E2 `a750fa0` → Rust 52528845150 failure
+(the E1 test's `ElementRef` conversion, E0308) → fix
+`6941767`. Items 1+2 push `843d8e2` → Rust 52531013807 failure
+(fmt check + stale `--locked` lock) → fmt harvest `765f593` +
+Item 3 `25a84d6` → Rust 52532838058 failure (chunk
+`rposition` closure E0631 — single root, cascade behind it) →
+Item 4 `f130b5c` → Rust 52534149549 failure (reqwest `json`
+feature not enabled, E0599 at both provider posts) → manual
+JSON bodies `c823b2f` + Item 5 `f5b03d3` → Rust 52534711726
+failure (clippy needless-return; jobs `StoreError` clone
+E0308) → `a8bd1fa` → Rust 52535704974 failure
+(`REFUSAL_TEXT` re-export E0432; gen job green and its
+`generated-api` artefact harvested as `e14b72b`) → REFUSAL fix
+`11d6817` → Rust 52536893534 failure (unused nyx-iface dep
+warning in nyx-llm; 4 answer-test failures: unattributed
+agent-invisible snapshots ×3, stopword "is" defeating the
+refusal floor ×1) → fixes `bee055d` (genuine iface edge via
+`usage_summary`, completed stopwords + ≥⅓ matched-token floor,
+attributed test snapshots) + README `537251b` → Rust
+52538403373 failure (v3/v4 upgrade `[1..9]` asserts ×2, v10
+ALTER on fixture without `usage_daily`, answer-test clippy
+imports/`&PathBuf`) → `09f90d7` (v10 `CREATE TABLE IF NOT
+EXISTS` guard both backends) → Rust 52539570160 **lint+gen
+success**, test failure (one remaining `[1..9]` assert in the
+v4 test) → `6796a61` → Rust **52540777468 success** (lint,
+gen, MSRV 1.94, test). Dispatches at `6796a61`: store-contract
+**52542063846 success** (Postgres v10 fresh + contract incl.
+llm_usage reservation/round-trip); bench-exit **52542072473
+success** (f1-suite leg only: 245/0/0, invented 0,
+determinism true).
+
+**Push counts (reported per discipline).** Pushes to origin:
+1 Step 0; 2 E1/E2; 3 Items 1+2 (+E1 fix); 4 fmt+Item 3; 5
+Item 4; 6 json fix+Item 5; 7 clippy/E0308 fix; 8 REFUSAL fix +
+gen harvest; 9 test-floor/attribution fixes + README; 10
+store guard + asserts; 11 final assert fix; 12 this docs
+entry. **12 pushes total** (11 through `6796a61`); commits in
+`b1c43ef..6796a61` = **16** (17 from `77452bb`), 18 with this
+entry. The >6-push guideline was exceeded with a named root
+cause per push above (compile → clippy → test → harvest
+frontier, each failure a distinct layer; the only repeat
+class was schema-version test asserts, converging — no
+oscillation, no push without reading the failure).
+
+**Residuals carried.** (a) `llm:` is wired on MCP + REST sync
+extract and the jobs helper; the async scrape.batch,
+session-extract action, and CLI extract paths still return
+the sync ladder's honest `configuration_required` for `llm:`
+(threading a principal + provider into those executors is
+follow-up work). (b) No Anthropic Messages provider:
+architecture §5.1 made it conditional on probe+budget; the
+`anthropic` id is an unknown-provider typed error at config
+load (advertised, never hidden) and OpenAI-compatible covers
+the BYO gateways. (c) No live-endpoint smoke was run (no
+credentials in CI by design); the hermetic loopback stub
+exercises the real reqwest path end-to-end instead — a real
+Ollama/gateway smoke remains a manual/dispatch evidence item.
+(d) FR-18 embedding stage and link compaction deferred
+(dispositions above). (e) `answer` `url` refs resolve against
+the caller's existing corpus snapshots, not a live guarded
+fetch (architecture pseudocode allows either reading; the
+corpus reading is what Batch 4 ships — live-fetch url answers
+would need snapshot ingestion + attribution design).
+(f) On the `llm:` repair-call provider-error path the first
+call's usage is released unrecorded (reservation released in
+full; no ledger row) — a bounded accounting gap on a failure
+path, recorded not hidden. (g) Batch 3 residuals carry
+(recipe application on REST/MCP extract still unwired;
+mixed-template halved-confidence fallback still without a
+direct unit test per QA §D; F1-fixtures bound restated at
+Batch 3). (h) R1/R5/R7/R9/R10/R11 unchanged. Security/QA
+delta reviews for Batch 4 are briefed by the chief separately
+(record slots under `docs/phase3/reviews/`); this batch
+pre-writes no verdict and no exit language.
 
 ### Batch 5 status
 
