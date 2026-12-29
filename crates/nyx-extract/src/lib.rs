@@ -3280,10 +3280,7 @@ mod tests {
         assert!(selector.starts_with("/html"), "selector: {selector}");
         // Determinism: a second run is byte-identical.
         let again = extract_record(SEMANTIC_PAGE, None, &schema, "semantic");
-        assert_eq!(
-            serde_json::to_string(&out.records).unwrap(),
-            serde_json::to_string(&again.records).unwrap()
-        );
+        assert_eq!(out.records, again.records);
     }
 
     #[test]

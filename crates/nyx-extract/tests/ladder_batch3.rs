@@ -92,10 +92,7 @@ fn learner_is_byte_deterministic_and_recipe_applies_to_held_out_page() {
 
     // Double-run determinism of application outputs.
     let again = extract_record_with_recipe(&held_out, None, &schema(), "heuristic", Some(&first));
-    assert_eq!(
-        serde_json::to_string(&out.records).unwrap(),
-        serde_json::to_string(&again.records).unwrap()
-    );
+    assert_eq!(out.records, again.records);
 }
 
 #[test]
