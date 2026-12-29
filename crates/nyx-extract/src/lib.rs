@@ -950,7 +950,7 @@ fn field_label_forms(field: &str) -> Vec<String> {
         "location" | "venue" | "place" => &["location", "venue", "place", "where"],
         "organizer" | "organiser" | "host" => &["organizer", "organiser", "host"],
         "rating" | "score" => &["rating", "score", "stars"],
-        "category" | "section" | "topic" => &["category", "section", "topic"],
+        "category" | "section" | "topic" => &["category", "section", "topic", "article section"],
         "version" | "release" => &["version", "release"],
         "preptime" | "preparationtime" => &["prep", "prep time", "preparation time", "preparation"],
         "servings" | "serves" | "yield" => &["servings", "serves", "yield"],
