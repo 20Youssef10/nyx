@@ -215,6 +215,23 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Phase 3 Batch 6 golden determinism replay across exact pinned
+    /// Chromium versions (snapshot hash equality + downstream
+    /// byte equality; screenshot hashes diagnostic-only).
+    GoldenReplay {
+        /// Browser entries `label=/path/to/chrome` (repeatable, ≥2).
+        #[arg(long = "browser")]
+        browsers: Vec<String>,
+        /// F1 suite root (default bench/corpora/f1-suite).
+        #[arg(long = "suite-dir", default_value = "bench/corpora/f1-suite")]
+        suite_dir: PathBuf,
+        /// Fixture-site root (default bench/corpora/fixture-site).
+        #[arg(long = "fixture-site", default_value = "bench/corpora/fixture-site")]
+        fixture_site: PathBuf,
+        /// Run output directory.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// CLI scrape smoke against a running fixture server.
     ScrapeSmoke {
         /// Fixture server base URL (e.g. http://127.0.0.1:PORT).
@@ -281,6 +298,29 @@ async fn main() -> ExitCode {
                 out,
             })
             .await
+        }
+        Cmd::GoldenReplay {
+            browsers,
+            suite_dir,
+            fixture_site,
+            out,
+        } => {
+            let parsed: Result<Vec<_>, String> = browsers
+                .iter()
+                .map(|arg| nyx_bench::golden::parse_browser_arg(arg))
+                .collect();
+            match parsed {
+                Ok(parsed) => {
+                    nyx_bench::golden::run_golden_replay(&nyx_bench::golden::GoldenReplayParams {
+                        browsers: parsed,
+                        suite_dir,
+                        fixture_site,
+                        out,
+                    })
+                    .await
+                }
+                Err(e) => Err(e),
+            }
         }
         Cmd::ScrapeSmoke {
             base,

@@ -30,11 +30,10 @@ use std::time::{Duration, Instant};
 
 use nyx_auth::PrincipalService;
 use nyx_iface::{
-    CloseSessionRequest, CreateSessionRequest, Principal, SessionActRequest, SessionAction,
-    Target,
+    CloseSessionRequest, CreateSessionRequest, Principal, SessionActRequest, SessionAction, Target,
 };
 use nyx_session::{ChromiumDriverFactory, PrincipalAuditSink, SessionConfig, SessionService};
-use nyx_store::{AnyStore, SqliteStore};
+use nyx_store::{AnyStore, SqliteStore, StateStore};
 
 use crate::bench_suites::FixtureServer;
 use crate::unix_now;
@@ -160,14 +159,20 @@ impl SegmentState {
                     .map_err(|e| format!("create {}: {e}", parent.display()))?;
             }
         }
-        let text = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("encode segment state: {e}"))?;
+        let text =
+            serde_json::to_string_pretty(self).map_err(|e| format!("encode segment state: {e}"))?;
         std::fs::write(path, format!("{text}\n"))
             .map_err(|e| format!("write {}: {e}", path.display()))
     }
 
     /// Merge one segment’s delta into the cumulative state.
-    pub fn add_delta(&mut self, segment_index: u32, delta: &SegmentDelta, workload_secs: f64, samples: u64) {
+    pub fn add_delta(
+        &mut self,
+        segment_index: u32,
+        delta: &SegmentDelta,
+        workload_secs: f64,
+        samples: u64,
+    ) {
         if !self.segments_completed.contains(&segment_index) {
             self.segments_completed.push(segment_index);
             self.segments_completed.sort_unstable();
@@ -276,9 +281,7 @@ pub fn evaluate_segment_verdict(
 
     let descendant_final = samples.last().map(|s| s.descendant_count);
     let descendant_rss_growth = match (baseline_descendant_rss_mib, samples.last()) {
-        (Some(base), Some(last)) => last
-            .descendant_rss_mib
-            .map(|final_rss| final_rss - base),
+        (Some(base), Some(last)) => last.descendant_rss_mib.map(|final_rss| final_rss - base),
         _ => None,
     };
 
@@ -548,7 +551,9 @@ async fn act_counted(
     {
         let mut c = counters.lock().await;
         for action in &actions {
-            *c.actions_by_kind.entry(action.kind().to_string()).or_insert(0) += 1;
+            *c.actions_by_kind
+                .entry(action.kind().to_string())
+                .or_insert(0) += 1;
         }
     }
     let results = service
@@ -773,10 +778,7 @@ fn temp_db_dir(tag: &str) -> Result<PathBuf, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "nyx-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("nyx-{tag}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     Ok(dir)
 }
@@ -833,10 +835,11 @@ pub async fn run_session_soak(p: &SessionSoakParams) -> Result<i32, String> {
         .map_err(|e| format!("session-soak owner bootstrap: {e}"))?;
     let audit = Arc::new(PrincipalAuditSink::new(Arc::clone(&auth)));
 
-    let executable = p
-        .chromium
-        .clone()
-        .or_else(|| std::env::var_os("NYX_CHROMIUM_PATH").filter(|v| !v.is_empty()).map(PathBuf::from));
+    let executable = p.chromium.clone().or_else(|| {
+        std::env::var_os("NYX_CHROMIUM_PATH")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
     let no_sandbox = std::env::var("NYX_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1");
     let mut factory = ChromiumDriverFactory::new(executable, no_sandbox);
     for scheme in ["http", "https"] {
@@ -938,7 +941,12 @@ pub async fn run_session_soak(p: &SessionSoakParams) -> Result<i32, String> {
 
     let delta = counters.lock().await.clone();
     let workload_secs = suite_started.elapsed().as_secs_f64();
-    let verdict = evaluate_segment_verdict(&samples, baseline_descendants, baseline_descendant_rss, &delta);
+    let verdict = evaluate_segment_verdict(
+        &samples,
+        baseline_descendants,
+        baseline_descendant_rss,
+        &delta,
+    );
 
     cumulative.add_delta(p.segment_index, &delta, workload_secs, samples.len() as u64);
     cumulative.save(&p.state_out)?;
@@ -973,7 +981,10 @@ pub async fn run_session_soak(p: &SessionSoakParams) -> Result<i32, String> {
     let counters_path = p.out.join("counters.json");
     std::fs::write(
         &counters_path,
-        format!("{}\n", serde_json::to_string_pretty(&counters_json).unwrap_or_default()),
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&counters_json).unwrap_or_default()
+        ),
     )
     .map_err(|e| format!("write {}: {e}", counters_path.display()))?;
 
@@ -1097,14 +1108,18 @@ mod tests {
     }
 
     fn flat_samples() -> Vec<SoakSampleRow> {
-        (0..20).map(|i| row(i as f64 * 10.0, 100.0, 50, 1)).collect()
+        (0..20)
+            .map(|i| row(i as f64 * 10.0, 100.0, 50, 1))
+            .collect()
     }
 
     #[test]
     fn slope_flat_and_rising() {
         let flat: Vec<(f64, f64)> = (0..10).map(|i| (i as f64, 100.0)).collect();
         assert!(least_squares_slope(&flat).unwrap().abs() < 1e-9);
-        let rising: Vec<(f64, f64)> = (0..10).map(|i| (i as f64, 100.0 + 2.0 * i as f64)).collect();
+        let rising: Vec<(f64, f64)> = (0..10)
+            .map(|i| (i as f64, 100.0 + 2.0 * i as f64))
+            .collect();
         assert!((least_squares_slope(&rising).unwrap() - 2.0).abs() < 1e-9);
         assert!(least_squares_slope(&[(1.0, 2.0)]).is_none());
         assert!(least_squares_slope(&[(1.0, 2.0), (1.0, 3.0)]).is_none());
@@ -1157,13 +1172,21 @@ mod tests {
         let samples: Vec<SoakSampleRow> = (0..20)
             .map(|i| {
                 let t = i as f64 * 10.0;
-                let rss = if t < 60.0 { 100.0 } else { 100.0 + (t - 60.0) / 60.0 * 3.0 };
+                let rss = if t < 60.0 {
+                    100.0
+                } else {
+                    100.0 + (t - 60.0) / 60.0 * 3.0
+                };
                 row(t, rss, 50, 1)
             })
             .collect();
         let v = evaluate_segment_verdict(&samples, 1, Some(300.0), &passing_delta());
         assert!(!v.pass);
-        assert!(v.reasons.iter().any(|r| r.contains("slope")), "{:?}", v.reasons);
+        assert!(
+            v.reasons.iter().any(|r| r.contains("slope")),
+            "{:?}",
+            v.reasons
+        );
     }
 
     #[test]
@@ -1178,13 +1201,22 @@ mod tests {
         }
         let v = evaluate_segment_verdict(&samples, 1, Some(300.0), &passing_delta());
         assert!(!v.pass);
-        assert!(v.reasons.iter().any(|r| r.contains("fd growth")), "{:?}", v.reasons);
-        assert!(v.reasons.iter().any(|r| r.contains("descendant")), "{:?}", v.reasons);
+        assert!(
+            v.reasons.iter().any(|r| r.contains("fd growth")),
+            "{:?}",
+            v.reasons
+        );
+        assert!(
+            v.reasons.iter().any(|r| r.contains("descendant")),
+            "{:?}",
+            v.reasons
+        );
     }
 
     #[test]
     fn verdict_fails_on_short_segment_and_low_workload() {
-        let short: Vec<SoakSampleRow> = (0..3).map(|i| row(i as f64 * 10.0, 100.0, 50, 1)).collect();
+        let short: Vec<SoakSampleRow> =
+            (0..3).map(|i| row(i as f64 * 10.0, 100.0, 50, 1)).collect();
         let mut delta = passing_delta();
         delta.sessions_created = 10;
         delta.recoveries_ok = 0;
@@ -1192,9 +1224,21 @@ mod tests {
         delta.gap_assertions_ok = 0;
         let v = evaluate_segment_verdict(&short, 1, Some(300.0), &delta);
         assert!(!v.pass);
-        assert!(v.reasons.iter().any(|r| r.contains("insufficient")), "{:?}", v.reasons);
-        assert!(v.reasons.iter().any(|r| r.contains("minimum workload")), "{:?}", v.reasons);
-        assert!(v.reasons.iter().any(|r| r.contains("crash-recoveries")), "{:?}", v.reasons);
+        assert!(
+            v.reasons.iter().any(|r| r.contains("insufficient")),
+            "{:?}",
+            v.reasons
+        );
+        assert!(
+            v.reasons.iter().any(|r| r.contains("minimum workload")),
+            "{:?}",
+            v.reasons
+        );
+        assert!(
+            v.reasons.iter().any(|r| r.contains("crash-recoveries")),
+            "{:?}",
+            v.reasons
+        );
     }
 
     #[test]
@@ -1205,8 +1249,16 @@ mod tests {
         delta.gap_assertions_ok = 4;
         let v = evaluate_segment_verdict(&flat_samples(), 1, Some(300.0), &delta);
         assert!(!v.pass);
-        assert!(v.reasons.iter().any(|r| r.contains("not total")), "{:?}", v.reasons);
-        assert!(v.reasons.iter().any(|r| r.contains("gap assertions")), "{:?}", v.reasons);
+        assert!(
+            v.reasons.iter().any(|r| r.contains("not total")),
+            "{:?}",
+            v.reasons
+        );
+        assert!(
+            v.reasons.iter().any(|r| r.contains("gap assertions")),
+            "{:?}",
+            v.reasons
+        );
     }
 
     #[test]

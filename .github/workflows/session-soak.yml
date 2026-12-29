@@ -98,7 +98,7 @@ jobs:
 
       - name: No prior segment (campaign start)
         shell: bash
-        run: echo "segment 0: fresh cumulative state"
+        run: echo 'segment 0 - fresh cumulative state'
 
       - name: Run session-soak segment 0
         shell: bash
