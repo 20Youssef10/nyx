@@ -147,6 +147,12 @@ ALLOWED: dict[str, set[str]] = {
         "nyx-mcp",
         "nyx-auth",
         "nyx-jobs",
+        # Batch 6: session soak (real SessionService + Chromium
+        # factory in-process) and golden replay (production
+        # ChromiumCdpRuntime launch path) — top-of-tree test
+        # surface only, same justification as the edges above.
+        "nyx-session",
+        "nyx-render",
     },
 }
 

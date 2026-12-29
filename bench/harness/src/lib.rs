@@ -12,6 +12,7 @@ pub mod f1suite;
 pub mod manifest;
 pub mod results;
 pub mod score;
+pub mod session_soak;
 pub mod suites;
 pub mod taxonomy;
 

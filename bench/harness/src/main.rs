@@ -179,6 +179,42 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Phase 3 Batch 6 segmented session soak: real SessionService +
+    /// ChromiumDriverFactory stack, sampled every 10s, cumulative
+    /// counters carried between segment artefacts (fresh process +
+    /// fresh temp DB per segment; never an uninterrupted 24h process).
+    SessionSoak {
+        /// Segment workload duration in seconds.
+        #[arg(long = "duration-secs", default_value_t = 14_400)]
+        duration_secs: u64,
+        /// Segment index (0-based) in the segmented campaign.
+        #[arg(long = "segment-index", default_value_t = 0)]
+        segment_index: u32,
+        /// Concurrent session-recycling workers (default 4).
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        /// Crash+recover once per N completed cycles per worker.
+        #[arg(long = "crash-every-cycles", default_value_t = 100)]
+        crash_every_cycles: u64,
+        /// Screenshot once per N cycles per worker.
+        #[arg(long = "screenshot-every-cycles", default_value_t = 25)]
+        screenshot_every_cycles: u64,
+        /// Path to bench/fixture-server/server.py.
+        #[arg(long = "server-py", default_value = "bench/fixture-server/server.py")]
+        server_py: PathBuf,
+        /// Chromium executable (default $NYX_CHROMIUM_PATH / detection).
+        #[arg(long)]
+        chromium: Option<PathBuf>,
+        /// Prior segment state JSON (cumulative counters).
+        #[arg(long = "prior-state")]
+        prior_state: Option<PathBuf>,
+        /// Write cumulative state JSON here (segment artefact carry).
+        #[arg(long = "state-out")]
+        state_out: PathBuf,
+        /// Run output directory.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// CLI scrape smoke against a running fixture server.
     ScrapeSmoke {
         /// Fixture server base URL (e.g. http://127.0.0.1:PORT).
@@ -219,6 +255,32 @@ async fn main() -> ExitCode {
         Cmd::F1Suite { suite, out } => {
             let suite = suite.unwrap_or_else(nyx_bench::f1suite::default_suite_root);
             nyx_bench::f1suite::run_f1_suite(&suite, &out)
+        }
+        Cmd::SessionSoak {
+            duration_secs,
+            segment_index,
+            workers,
+            crash_every_cycles,
+            screenshot_every_cycles,
+            server_py,
+            chromium,
+            prior_state,
+            state_out,
+            out,
+        } => {
+            nyx_bench::session_soak::run_session_soak(&nyx_bench::session_soak::SessionSoakParams {
+                duration_secs,
+                segment_index,
+                workers,
+                crash_every_cycles,
+                screenshot_every_cycles,
+                server_py,
+                chromium,
+                prior_state,
+                state_out,
+                out,
+            })
+            .await
         }
         Cmd::ScrapeSmoke {
             base,

@@ -1,0 +1,609 @@
+name: Session Soak (Batch 6 segmented campaign)
+
+# Phase 3 Batch 6 session soak (docs/phase3/PHASE3.md Batch 6 entry
+# pre-registration, 29 Dec 2026). GitHub-hosted jobs cap at 360 min,
+# so the >=24h campaign is SEGMENTED: a build job, then 6 sequential
+# segment jobs x 4h workload each (14400s), cumulative counters +
+# samples.jsonl carried by artefact, fresh process + fresh temporary
+# DB per segment. This is a segmented campaign totalling >=24h of
+# workload -- never an "uninterrupted 24h process".
+#
+# Dispatch with defaults for the scored campaign. Dispatch with
+# smoke=true and segment_secs=60 for the short NON-EVIDENCE plumbing
+# smoke (6 x 60s workload = 6 min): artefacts must exist and the
+# segment-to-segment carry must work; budgets are NOT tuned from it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      segment_secs:
+        description: "Workload seconds per segment (scored default 14400 = 4h)"
+        type: string
+        default: "14400"
+      crash_every_cycles:
+        description: "Crash+recover once per N completed cycles per worker (pre-registered 100)"
+        type: string
+        default: "100"
+      smoke:
+        description: "Non-evidence plumbing smoke: tolerate verdict-fail exits, require artefacts (NOT evidence)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: session-soak-batch6
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build nyx-bench (release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build nyx-bench (release, locked)
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo build --release --locked -p nyx-bench
+          else
+            echo "::warning::Cargo.lock not committed yet - resolving fresh."
+            cargo build --release -p nyx-bench
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: session-soak-bench-${{ github.run_id }}
+          path: target/release/nyx-bench
+          retention-days: 7
+          if-no-files-found: error
+
+  segment-0:
+    name: segment 0 (${{ inputs.smoke && 'SMOKE non-evidence' || '4h workload' }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    concurrency:
+      group: session-soak-segment-0
+      cancel-in-progress: false
+    env:
+      SEGMENT_INDEX: "0"
+      SEGMENT_SECS: ${{ inputs.segment_secs || '14400' }}
+      CRASH_EVERY: ${{ inputs.crash_every_cycles || '100' }}
+      SMOKE: ${{ inputs.smoke }}
+      CFT_VERSION: "159.0.8154.59"
+      CFT_SHA256: "90a50ae501264dcba9ebacf3986475a8ca4fc42c455d06e431da85bea4cca423"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download nyx-bench release artefact
+        uses: actions/download-artifact@v4
+        with:
+          name: session-soak-bench-${{ github.run_id }}
+          path: bench-bin
+
+      - name: Download pinned Chrome-for-Testing (sha256 asserted)
+        shell: bash
+        run: |
+          chmod +x bench-bin/nyx-bench
+          url="https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/linux64/chrome-linux64.zip"
+          curl -fsSL -o chrome-linux64.zip "$url"
+          echo "$CFT_SHA256  chrome-linux64.zip" | sha256sum -c -
+          unzip -q chrome-linux64.zip
+          ./chrome-linux64/chrome --version | tee chrome-version.txt
+
+      - name: No prior segment (campaign start)
+        shell: bash
+        run: echo "segment 0: fresh cumulative state"
+
+      - name: Run session-soak segment 0
+        shell: bash
+        run: |
+          PRIOR_ARG=""
+          if [ -f prior/state.json ]; then PRIOR_ARG="--prior-state prior/state.json"; fi
+          set +e
+          NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
+          NYX_CHROMIUM_NO_SANDBOX=1 \
+            ./bench-bin/nyx-bench session-soak \
+              --duration-secs "$SEGMENT_SECS" \
+              --segment-index "$SEGMENT_INDEX" \
+              --workers 4 \
+              --crash-every-cycles "$CRASH_EVERY" \
+              --screenshot-every-cycles 25 \
+              $PRIOR_ARG \
+              --state-out out/state.json \
+              --out out
+          rc=$?
+          set -e
+          echo "SEGMENT_0_EXIT=$rc" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$SMOKE" = "true" ]; then
+            echo "SMOKE (non-evidence): segment 0 plumbing artefacts must exist; verdict exit $rc is recorded in counters.json, budgets were not tuned from this smoke" >> "$GITHUB_STEP_SUMMARY"
+            test -f out/methodology.md && test -f out/state.json && test -f out/samples.jsonl && test -f out/counters.json
+          else
+            cat out/methodology.md >> "$GITHUB_STEP_SUMMARY" || true
+            exit $rc
+          fi
+
+      - name: Upload segment evidence artefact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-soak-segment-0-${{ github.run_id }}
+          path: out/
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Upload cumulative state carry artefact (next segment input)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-soak-state-0-${{ github.run_id }}
+          path: |
+            out/state.json
+            out/samples.jsonl
+          retention-days: 90
+          if-no-files-found: warn
+
+  segment-1:
+    name: segment 1 (${{ inputs.smoke && 'SMOKE non-evidence' || '4h workload' }})
+    needs: segment-0
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    concurrency:
+      group: session-soak-segment-1
+      cancel-in-progress: false
+    env:
+      SEGMENT_INDEX: "1"
+      SEGMENT_SECS: ${{ inputs.segment_secs || '14400' }}
+      CRASH_EVERY: ${{ inputs.crash_every_cycles || '100' }}
+      SMOKE: ${{ inputs.smoke }}
+      CFT_VERSION: "159.0.8154.59"
+      CFT_SHA256: "90a50ae501264dcba9ebacf3986475a8ca4fc42c455d06e431da85bea4cca423"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download nyx-bench release artefact
+        uses: actions/download-artifact@v4
+        with:
+          name: session-soak-bench-${{ github.run_id }}
+          path: bench-bin
+
+      - name: Download pinned Chrome-for-Testing (sha256 asserted)
+        shell: bash
+        run: |
+          chmod +x bench-bin/nyx-bench
+          url="https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/linux64/chrome-linux64.zip"
+          curl -fsSL -o chrome-linux64.zip "$url"
+          echo "$CFT_SHA256  chrome-linux64.zip" | sha256sum -c -
+          unzip -q chrome-linux64.zip
+          ./chrome-linux64/chrome --version | tee chrome-version.txt
+
+      - name: Download prior segment cumulative state
+        if: always()
+        uses: actions/download-artifact@v4
+        with:
+          name: session-soak-state-0-${{ github.run_id }}
+          path: prior
+
+      - name: Run session-soak segment 1
+        shell: bash
+        run: |
+          PRIOR_ARG=""
+          if [ -f prior/state.json ]; then PRIOR_ARG="--prior-state prior/state.json"; fi
+          set +e
+          NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
+          NYX_CHROMIUM_NO_SANDBOX=1 \
+            ./bench-bin/nyx-bench session-soak \
+              --duration-secs "$SEGMENT_SECS" \
+              --segment-index "$SEGMENT_INDEX" \
+              --workers 4 \
+              --crash-every-cycles "$CRASH_EVERY" \
+              --screenshot-every-cycles 25 \
+              $PRIOR_ARG \
+              --state-out out/state.json \
+              --out out
+          rc=$?
+          set -e
+          echo "SEGMENT_1_EXIT=$rc" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$SMOKE" = "true" ]; then
+            echo "SMOKE (non-evidence): segment 1 plumbing artefacts must exist; verdict exit $rc is recorded in counters.json, budgets were not tuned from this smoke" >> "$GITHUB_STEP_SUMMARY"
+            test -f out/methodology.md && test -f out/state.json && test -f out/samples.jsonl && test -f out/counters.json
+          else
+            cat out/methodology.md >> "$GITHUB_STEP_SUMMARY" || true
+            exit $rc
+          fi
+
+      - name: Upload segment evidence artefact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-soak-segment-1-${{ github.run_id }}
+          path: out/
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Upload cumulative state carry artefact (next segment input)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-soak-state-1-${{ github.run_id }}
+          path: |
+            out/state.json
+            out/samples.jsonl
+          retention-days: 90
+          if-no-files-found: warn
+
+  segment-2:
+    name: segment 2 (${{ inputs.smoke && 'SMOKE non-evidence' || '4h workload' }})
+    needs: segment-1
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    concurrency:
+      group: session-soak-segment-2
+      cancel-in-progress: false
+    env:
+      SEGMENT_INDEX: "2"
+      SEGMENT_SECS: ${{ inputs.segment_secs || '14400' }}
+      CRASH_EVERY: ${{ inputs.crash_every_cycles || '100' }}
+      SMOKE: ${{ inputs.smoke }}
+      CFT_VERSION: "159.0.8154.59"
+      CFT_SHA256: "90a50ae501264dcba9ebacf3986475a8ca4fc42c455d06e431da85bea4cca423"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download nyx-bench release artefact
+        uses: actions/download-artifact@v4
+        with:
+          name: session-soak-bench-${{ github.run_id }}
+          path: bench-bin
+
+      - name: Download pinned Chrome-for-Testing (sha256 asserted)
+        shell: bash
+        run: |
+          chmod +x bench-bin/nyx-bench
+          url="https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/linux64/chrome-linux64.zip"
+          curl -fsSL -o chrome-linux64.zip "$url"
+          echo "$CFT_SHA256  chrome-linux64.zip" | sha256sum -c -
+          unzip -q chrome-linux64.zip
+          ./chrome-linux64/chrome --version | tee chrome-version.txt
+
+      - name: Download prior segment cumulative state
+        if: always()
+        uses: actions/download-artifact@v4
+        with:
+          name: session-soak-state-1-${{ github.run_id }}
+          path: prior
+
+      - name: Run session-soak segment 2
+        shell: bash
+        run: |
+          PRIOR_ARG=""
+          if [ -f prior/state.json ]; then PRIOR_ARG="--prior-state prior/state.json"; fi
+          set +e
+          NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
+          NYX_CHROMIUM_NO_SANDBOX=1 \
+            ./bench-bin/nyx-bench session-soak \
+              --duration-secs "$SEGMENT_SECS" \
+              --segment-index "$SEGMENT_INDEX" \
+              --workers 4 \
+              --crash-every-cycles "$CRASH_EVERY" \
+              --screenshot-every-cycles 25 \
+              $PRIOR_ARG \
+              --state-out out/state.json \
+              --out out
+          rc=$?
+          set -e
+          echo "SEGMENT_2_EXIT=$rc" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$SMOKE" = "true" ]; then
+            echo "SMOKE (non-evidence): segment 2 plumbing artefacts must exist; verdict exit $rc is recorded in counters.json, budgets were not tuned from this smoke" >> "$GITHUB_STEP_SUMMARY"
+            test -f out/methodology.md && test -f out/state.json && test -f out/samples.jsonl && test -f out/counters.json
+          else
+            cat out/methodology.md >> "$GITHUB_STEP_SUMMARY" || true
+            exit $rc
+          fi
+
+      - name: Upload segment evidence artefact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-soak-segment-2-${{ github.run_id }}
+          path: out/
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Upload cumulative state carry artefact (next segment input)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-soak-state-2-${{ github.run_id }}
+          path: |
+            out/state.json
+            out/samples.jsonl
+          retention-days: 90
+          if-no-files-found: warn
+
+  segment-3:
+    name: segment 3 (${{ inputs.smoke && 'SMOKE non-evidence' || '4h workload' }})
+    needs: segment-2
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    concurrency:
+      group: session-soak-segment-3
+      cancel-in-progress: false
+    env:
+      SEGMENT_INDEX: "3"
+      SEGMENT_SECS: ${{ inputs.segment_secs || '14400' }}
+      CRASH_EVERY: ${{ inputs.crash_every_cycles || '100' }}
+      SMOKE: ${{ inputs.smoke }}
+      CFT_VERSION: "159.0.8154.59"
+      CFT_SHA256: "90a50ae501264dcba9ebacf3986475a8ca4fc42c455d06e431da85bea4cca423"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download nyx-bench release artefact
+        uses: actions/download-artifact@v4
+        with:
+          name: session-soak-bench-${{ github.run_id }}
+          path: bench-bin
+
+      - name: Download pinned Chrome-for-Testing (sha256 asserted)
+        shell: bash
+        run: |
+          chmod +x bench-bin/nyx-bench
+          url="https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/linux64/chrome-linux64.zip"
+          curl -fsSL -o chrome-linux64.zip "$url"
+          echo "$CFT_SHA256  chrome-linux64.zip" | sha256sum -c -
+          unzip -q chrome-linux64.zip
+          ./chrome-linux64/chrome --version | tee chrome-version.txt
+
+      - name: Download prior segment cumulative state
+        if: always()
+        uses: actions/download-artifact@v4
+        with:
+          name: session-soak-state-2-${{ github.run_id }}
+          path: prior
+
+      - name: Run session-soak segment 3
+        shell: bash
+        run: |
+          PRIOR_ARG=""
+          if [ -f prior/state.json ]; then PRIOR_ARG="--prior-state prior/state.json"; fi
+          set +e
+          NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
+          NYX_CHROMIUM_NO_SANDBOX=1 \
+            ./bench-bin/nyx-bench session-soak \
+              --duration-secs "$SEGMENT_SECS" \
+              --segment-index "$SEGMENT_INDEX" \
+              --workers 4 \
+              --crash-every-cycles "$CRASH_EVERY" \
+              --screenshot-every-cycles 25 \
+              $PRIOR_ARG \
+              --state-out out/state.json \
+              --out out
+          rc=$?
+          set -e
+          echo "SEGMENT_3_EXIT=$rc" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$SMOKE" = "true" ]; then
+            echo "SMOKE (non-evidence): segment 3 plumbing artefacts must exist; verdict exit $rc is recorded in counters.json, budgets were not tuned from this smoke" >> "$GITHUB_STEP_SUMMARY"
+            test -f out/methodology.md && test -f out/state.json && test -f out/samples.jsonl && test -f out/counters.json
+          else
+            cat out/methodology.md >> "$GITHUB_STEP_SUMMARY" || true
+            exit $rc
+          fi
+
+      - name: Upload segment evidence artefact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-soak-segment-3-${{ github.run_id }}
+          path: out/
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Upload cumulative state carry artefact (next segment input)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-soak-state-3-${{ github.run_id }}
+          path: |
+            out/state.json
+            out/samples.jsonl
+          retention-days: 90
+          if-no-files-found: warn
+
+  segment-4:
+    name: segment 4 (${{ inputs.smoke && 'SMOKE non-evidence' || '4h workload' }})
+    needs: segment-3
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    concurrency:
+      group: session-soak-segment-4
+      cancel-in-progress: false
+    env:
+      SEGMENT_INDEX: "4"
+      SEGMENT_SECS: ${{ inputs.segment_secs || '14400' }}
+      CRASH_EVERY: ${{ inputs.crash_every_cycles || '100' }}
+      SMOKE: ${{ inputs.smoke }}
+      CFT_VERSION: "159.0.8154.59"
+      CFT_SHA256: "90a50ae501264dcba9ebacf3986475a8ca4fc42c455d06e431da85bea4cca423"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download nyx-bench release artefact
+        uses: actions/download-artifact@v4
+        with:
+          name: session-soak-bench-${{ github.run_id }}
+          path: bench-bin
+
+      - name: Download pinned Chrome-for-Testing (sha256 asserted)
+        shell: bash
+        run: |
+          chmod +x bench-bin/nyx-bench
+          url="https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/linux64/chrome-linux64.zip"
+          curl -fsSL -o chrome-linux64.zip "$url"
+          echo "$CFT_SHA256  chrome-linux64.zip" | sha256sum -c -
+          unzip -q chrome-linux64.zip
+          ./chrome-linux64/chrome --version | tee chrome-version.txt
+
+      - name: Download prior segment cumulative state
+        if: always()
+        uses: actions/download-artifact@v4
+        with:
+          name: session-soak-state-3-${{ github.run_id }}
+          path: prior
+
+      - name: Run session-soak segment 4
+        shell: bash
+        run: |
+          PRIOR_ARG=""
+          if [ -f prior/state.json ]; then PRIOR_ARG="--prior-state prior/state.json"; fi
+          set +e
+          NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
+          NYX_CHROMIUM_NO_SANDBOX=1 \
+            ./bench-bin/nyx-bench session-soak \
+              --duration-secs "$SEGMENT_SECS" \
+              --segment-index "$SEGMENT_INDEX" \
+              --workers 4 \
+              --crash-every-cycles "$CRASH_EVERY" \
+              --screenshot-every-cycles 25 \
+              $PRIOR_ARG \
+              --state-out out/state.json \
+              --out out
+          rc=$?
+          set -e
+          echo "SEGMENT_4_EXIT=$rc" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$SMOKE" = "true" ]; then
+            echo "SMOKE (non-evidence): segment 4 plumbing artefacts must exist; verdict exit $rc is recorded in counters.json, budgets were not tuned from this smoke" >> "$GITHUB_STEP_SUMMARY"
+            test -f out/methodology.md && test -f out/state.json && test -f out/samples.jsonl && test -f out/counters.json
+          else
+            cat out/methodology.md >> "$GITHUB_STEP_SUMMARY" || true
+            exit $rc
+          fi
+
+      - name: Upload segment evidence artefact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-soak-segment-4-${{ github.run_id }}
+          path: out/
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Upload cumulative state carry artefact (next segment input)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-soak-state-4-${{ github.run_id }}
+          path: |
+            out/state.json
+            out/samples.jsonl
+          retention-days: 90
+          if-no-files-found: warn
+
+  segment-5:
+    name: segment 5 (${{ inputs.smoke && 'SMOKE non-evidence' || '4h workload' }})
+    needs: segment-4
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    concurrency:
+      group: session-soak-segment-5
+      cancel-in-progress: false
+    env:
+      SEGMENT_INDEX: "5"
+      SEGMENT_SECS: ${{ inputs.segment_secs || '14400' }}
+      CRASH_EVERY: ${{ inputs.crash_every_cycles || '100' }}
+      SMOKE: ${{ inputs.smoke }}
+      CFT_VERSION: "159.0.8154.59"
+      CFT_SHA256: "90a50ae501264dcba9ebacf3986475a8ca4fc42c455d06e431da85bea4cca423"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download nyx-bench release artefact
+        uses: actions/download-artifact@v4
+        with:
+          name: session-soak-bench-${{ github.run_id }}
+          path: bench-bin
+
+      - name: Download pinned Chrome-for-Testing (sha256 asserted)
+        shell: bash
+        run: |
+          chmod +x bench-bin/nyx-bench
+          url="https://storage.googleapis.com/chrome-for-testing-public/${CFT_VERSION}/linux64/chrome-linux64.zip"
+          curl -fsSL -o chrome-linux64.zip "$url"
+          echo "$CFT_SHA256  chrome-linux64.zip" | sha256sum -c -
+          unzip -q chrome-linux64.zip
+          ./chrome-linux64/chrome --version | tee chrome-version.txt
+
+      - name: Download prior segment cumulative state
+        if: always()
+        uses: actions/download-artifact@v4
+        with:
+          name: session-soak-state-4-${{ github.run_id }}
+          path: prior
+
+      - name: Run session-soak segment 5
+        shell: bash
+        run: |
+          PRIOR_ARG=""
+          if [ -f prior/state.json ]; then PRIOR_ARG="--prior-state prior/state.json"; fi
+          set +e
+          NYX_CHROMIUM_PATH="$PWD/chrome-linux64/chrome" \
+          NYX_CHROMIUM_NO_SANDBOX=1 \
+            ./bench-bin/nyx-bench session-soak \
+              --duration-secs "$SEGMENT_SECS" \
+              --segment-index "$SEGMENT_INDEX" \
+              --workers 4 \
+              --crash-every-cycles "$CRASH_EVERY" \
+              --screenshot-every-cycles 25 \
+              $PRIOR_ARG \
+              --state-out out/state.json \
+              --out out
+          rc=$?
+          set -e
+          echo "SEGMENT_5_EXIT=$rc" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$SMOKE" = "true" ]; then
+            echo "SMOKE (non-evidence): segment 5 plumbing artefacts must exist; verdict exit $rc is recorded in counters.json, budgets were not tuned from this smoke" >> "$GITHUB_STEP_SUMMARY"
+            test -f out/methodology.md && test -f out/state.json && test -f out/samples.jsonl && test -f out/counters.json
+          else
+            cat out/methodology.md >> "$GITHUB_STEP_SUMMARY" || true
+            exit $rc
+          fi
+
+      - name: Upload segment evidence artefact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-soak-segment-5-${{ github.run_id }}
+          path: out/
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Upload cumulative state carry artefact (next segment input)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-soak-state-5-${{ github.run_id }}
+          path: |
+            out/state.json
+            out/samples.jsonl
+          retention-days: 90
+          if-no-files-found: warn

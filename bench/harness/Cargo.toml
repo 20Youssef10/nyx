@@ -26,6 +26,11 @@ nyx-fetch = { path = "../../crates/nyx-fetch" }
 nyx-crawl = { path = "../../crates/nyx-crawl" }
 nyx-store = { path = "../../crates/nyx-store" }
 nyx-mcp = { path = "../../crates/nyx-mcp" }
+# Batch 6: session soak drives the real SessionService stack
+# in-process (crash_session/recover_session are service APIs);
+# golden replay drives ChromiumCdpRuntime directly.
+nyx-session = { path = "../../crates/nyx-session" }
+nyx-render = { path = "../../crates/nyx-render" }
 nyx-iface = { path = "../../crates/nyx-iface" }
 nyx-jobs = { path = "../../crates/nyx-jobs" }
 nyx-auth = { path = "../../crates/nyx-auth" }

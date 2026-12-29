@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Session Soak Fixture</title></head>
+<body>
+<header><nav>Nyx Fixture Navigation</nav></header>
+<main>
+<h1>Session Soak Fixture</h1>
+<p>Harmless interactive page for the Phase 3 session soak workload:
+button, text input and select exist only so click/fill actions have
+real targets. Nothing leaves loopback.</p>
+<button id="action-btn" type="button">count</button>
+<span id="counter">0</span>
+<label for="name-input">Name</label>
+<input id="name-input" type="text" />
+<select id="choice"><option value="a">Alpha</option><option value="b">Beta</option></select>
+<script>
+document.getElementById('action-btn').addEventListener('click', function () {
+  var el = document.getElementById('counter');
+  el.textContent = String(Number(el.textContent) + 1);
+});
+</script>
+<p>See also the <a href="/docs/getting-started.html">getting started page</a>.</p>
+</main>
+<footer>(c) Nyx Fixture Co. All rights reserved.</footer>
+</body>
+</html>
