@@ -3390,8 +3390,9 @@ mod tests {
         // Direct unit pin on the single value-harvesting helper.
         let doc = Html::parse_document(page);
         for el in doc.select(&Selector::parse("input").expect("selector")) {
-            let tag = tag_of(el).unwrap_or_default();
-            let text = candidate_value_text(el, &tag);
+            let node: NodeRef<Node> = *el;
+            let tag = tag_of(node).unwrap_or_default();
+            let text = candidate_value_text(node, &tag);
             assert_ne!(text, "hunter2");
             assert_ne!(text, "tok-secret");
         }
