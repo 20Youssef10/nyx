@@ -561,14 +561,14 @@ name + run ID + job + commit SHA, linked from the batch status entry.
   (local-wheel demo green; published install gated on R11 — never worded
   as shipped).
 
-## Phase 3 exit-evidence table (skeleton — evidence columns empty until Batch 6)
+## Phase 3 exit-evidence table (Batch 6: rows 1/3/4 complete; row 2 in progress)
 
 | # | Roadmap criterion (verbatim core) | Evidence required | CI run(s) / artefact | Verdict |
 |---|---|---|---|---|
-| 1 | Deterministic extraction F1 ≥ 0.95 on the 60-target suite with zero invented fields | `bench-exit.yml` scored run over the frozen 60-target corpus (manifest hashed before scoring, R6); F1 + invented-field count + held-out split reported |  |  |
-| 2 | Session soak: 24h with context recycling, leak budgets held, crash-replay verified | 24h soak dispatch artefact against pre-registered leak budgets; recycling + crash-replay checks inside the soak; RSS/slope numbers stated |  |  |
-| 3 | Golden determinism holds for render-path artefacts given identical snapshot bytes, across pinned Chromium versions | Replay diff report over the pinned version set recorded at Batch 6 entry; identical-input hashes, empty diffs |  |  |
-| 4 | 30-second demo ships: `pip install nyx` → Claude Code + Nyx stdio MCP → cited answer about a docs site; recorded, reproducible on a clean machine | Demo script + transcript; clean-machine reproduction; local-wheel install leg per R11 (publish leg recorded gated, not shipped) |  |  |
+| 1 | Deterministic extraction F1 ≥ 0.95 on the 60-target suite with zero invented fields | `bench-exit.yml` scored run over the frozen 60-target corpus (manifest hashed before scoring, R6); F1 + invented-field count + held-out split reported | `bench-exit.yml` dispatch `only=f1-suite` run [52651830076](https://github.com/20Youssef10/nyx/actions/runs/52651830076) @ `fa0449a` (job `f1-suite` 162938705332), artefact `nyxbench-f1-suite-52651830076`: 60 targets, micro precision/recall/F1 **1.000000 / 1.000000 / 1.000000**, macro F1 1.000000, **invented fields 0**, tp/fp/fn = 245/0/0, determinism double-run identical: yes. Suite untouched (no re-score favouring). | **Met** on the numbers (chief arbitrates exit) |
+| 2 | Session soak: 24h with context recycling, leak budgets held, crash-replay verified | 24h soak dispatch artefact against pre-registered leak budgets; recycling + crash-replay checks inside the soak; RSS/slope numbers stated | **Segmented campaign in progress:** `session-soak.yml` scored run [52652834231](https://github.com/20Youssef10/nyx/actions/runs/52652834231) @ `fa0449a`, dispatched 2026-12-30T01:14:46Z (build job 162942024768; segment jobs chain sequentially thereafter). Preceding plumbing smoke (non-evidence): run 52584412585, 6×60 s segments, carry proven. See Batch 6 outcomes below. | **IN PROGRESS** — no verdict before data exists |
+| 3 | Golden determinism holds for render-path artefacts given identical snapshot bytes, across pinned Chromium versions | Replay diff report over the pinned version set recorded at Batch 6 entry; identical-input hashes, empty diffs | `golden-determinism.yml` run [52584498774](https://github.com/20Youssef10/nyx/actions/runs/52584498774) @ `27635d6` (golden-affecting code unchanged at `fa0449a`), artefact `golden-replay-52584498774` (`diff-report.json`): exact versions `159.0.8154.59` + `159.0.8154.33` (sha256 asserted in CI; `--version` recorded per binary), 12/12 pages snapshot-hash equal **and** downstream byte-equal. Screenshot hashes diagnostic-only. | **Met** (chief arbitrates exit) |
+| 4 | 30-second demo ships: `pip install nyx` → Claude Code + Nyx stdio MCP → cited answer about a docs site; recorded, reproducible on a clean machine | Demo script + transcript; clean-machine reproduction; local-wheel install leg per R11 (publish leg recorded gated, not shipped) | Hermetic leg: `demo.yml` run [52651825150](https://github.com/20Youssef10/nyx/actions/runs/52651825150) @ `fa0449a`, artefact `demo-transcript-52651825150`: MCP-launch→answer **0.039 s** (≤30 s), citation [1] = scrape snapshot `sha256:21de0cd2…581f4`, `llm_usage` reported (133+9=142, stub). Assets + clean-machine steps: `docs/phase3/demo/`. Claude Code leg: **outstanding** (binary absent in this environment; see Batch 6 outcomes). Publish leg: **R11-gated, not shipped**. | **Met with residuals** (hermetic leg complete; Claude Code real-client leg outstanding; publish leg gated on R11) |
 
 Carried residuals to be restated verbatim in the arbitration pack
 (not criteria): R1 (if failed) with its non-claim text; R5 (owner U11,
@@ -2157,6 +2157,196 @@ verdict and no exit language.
   temporary DB, and uploading updated cumulative state. This is
   labelled exactly that — a segmented campaign totalling ≥24 h of
   workload — **never “uninterrupted 24h process”**.
+
+#### Batch 6 outcomes — interim (30 December 2026; soak campaign running)
+
+> **No Phase 3 exit is declared here.** This batch assembles evidence;
+> the chief arbitrates after the Batch 6 security/QA delta reviews
+> (not pre-written here). Row 2 of the exit-evidence table is
+> **IN PROGRESS** — no soak verdict is stated before its data exists.
+
+- **Step 0 (done):** Batch 5 security + QA delta sign-offs committed
+  as `3e93cac` (“Batch 5 security sign-off; Batch 6 entry clears” /
+  technical gate clears). Batch 5 QA smallest fixes (failing-sink
+  ticket-issue test; second-socket holder test; pixel-change Studio
+  assertion) and carried Batch 4 QA fixes were **not** folded in —
+  none was trivially adjacent to Batch 6 files — and remain carried
+  residuals (see residuals below).
+- **Scored code head:** `fa0449adb536e2cc1008f760f2984ba23f7c08a4`
+  (pre-registration base `3e93cac…`; GitHub dispatch accepts branch
+  refs only, so scored runs were fired while `main` equalled this SHA
+  and each run’s `headSha` is recorded with it). Rust at this head:
+  run [52651815474](https://github.com/20Youssef10/nyx/actions/runs/52651815474)
+  success (lint incl. fmt/clippy/dep-direction, MSRV 1.94, test, gen).
+  Golden evidence (run 52584498774) fired at predecessor `27635d6`;
+  the only intervening change is the demo fix `fa0449a`
+  (`docs/phase3/demo/` only, no Rust), so golden-affecting code is
+  identical at both heads.
+- **Per-item commits / pushes** (6 pushes to date in Batch 6; this
+  docs push is the 7th): pre-registration `6edcdd6` (1 push);
+  Item 1 `b05577c` + fmt/YAML fix `3d6b941` + clippy fix `7091379`;
+  Item 2 `c31d060` (+ `7091379`); Item 3 `27635d6` + demo fix
+  `fa0449a`; Step 0 `3e93cac`. Push heads in order: `3e93cac`,
+  `6edcdd6`, `b05577c`, `c31d060` (carrying `3d6b941`), `27635d6`
+  (carrying `7091379`), `fa0449a`. Item 1 convergence: 2 substantive
+  fixes (fmt/`StateStore`-import/YAML scalar; clippy) then green at
+  52583234606. Item 3 convergence: 1 root-caused fix then green.
+- **Item 1 — session soak.** Harness `nyx-bench session-soak`
+  (`bench/harness/src/session_soak.rs`) drives the real in-process
+  `SessionService` + `ChromiumDriverFactory` stack (crash/recover are
+  service APIs) over the loopback fixture server: create → navigate
+  (controls page) → list → click → fill (harmless literal) → crash +
+  recover at cadence with gap/no-fill assertions → navigate rotating
+  docs/product/article → wait → deterministic extract → occasional
+  screenshot → close; 4-worker recycling pool; 10 s samples (self
+  RSS/FDs, `/proc` descendant count+RSS, cumulative counters);
+  `--segment-index/--duration-secs/--prior-state/--state-out` carry
+  across segment artefacts with a fresh process + fresh temp DB per
+  segment. **Non-evidence smoke** run
+  [52584412585](https://github.com/20Youssef10/nyx/actions/runs/52584412585)
+  @ `27635d6` (6×60 s, `smoke=true`, crash every 5): all jobs green as
+  plumbing, segment→segment carry proven; cumulative 471 sessions /
+  471 cycles completed / 0 failed, 3,297 actions, 85 crashes = 85
+  recoveries = 85 gap-assertions-ok, 397.3 s measured workload.
+  Segment verdicts fail by design on the pre-registered minima
+  (60 s segments) — labelled non-evidence; **budgets were not tuned
+  from it**. **Scored campaign** run
+  [52652834231](https://github.com/20Youssef10/nyx/actions/runs/52652834231)
+  @ `fa0449a`, dispatched 2026-12-30T01:14:46Z with pre-registered
+  defaults (6×14,400 s workload, crash every 100 cycles/worker,
+  screenshot every 25): build job 162942024768, segment jobs chain
+  sequentially (ids materialise in-run); expected completion
+  2026-12-31 ~01:30–04:00Z. **Status: IN PROGRESS.** A failed segment
+  will be recorded as failed (no rerun-until-green was applied to
+  dispatch; budgets unchanged since `6edcdd6`).
+- **Item 2 — golden determinism.** Run
+  [52584498774](https://github.com/20Youssef10/nyx/actions/runs/52584498774)
+  @ `27635d6`, artefact `golden-replay-52584498774`: **PASS** — 12/12
+  pages snapshot-hash equal across `159.0.8154.59` and
+  `159.0.8154.33` (exact versions as pre-registered; linux64 zip
+  sha256 `90a50ae5…a423` / `892ea184…09e` asserted in CI;
+  `--version` outputs recorded in `diff-report.json`), and downstream
+  artefacts (canonical record JSON, markdown, links) byte-equal on
+  every page. No diffs, no dropped pages, no post-hoc canonicalisation.
+  Screenshot hashes diagnostic-only (in artefact). Suite is the
+  `nyx-bench golden-replay` command + `golden-determinism.yml`
+  (dispatch-only) per bench-harness precedent.
+- **Item 3 — demo.** Hermetic leg green after one root-caused fix:
+  first run [52584509532](https://github.com/20Youssef10/nyx/actions/runs/52584509532)
+  @ `27635d6` failed at `answer` with “no snapshot for url … in the
+  caller's corpus” — sync-scrape snapshots carry no pages-row URL
+  linkage in v1, so url-based source resolution misses them. Fix
+  `fa0449a` (demo client only): resolve `answer` by the snapshot id
+  scrape returned (`sha256:21de0cd2…581f4`) and assert citation [1]
+  binds to that exact snapshot. Green run
+  [52651825150](https://github.com/20Youssef10/nyx/actions/runs/52651825150)
+  @ `fa0449a`, artefact `demo-transcript-52651825150`: elapsed
+  MCP-launch→answer **0.039 s** (≤30 s, asserted in-client, not
+  weakened), answer contains the fixture fact (“needs no build
+  step”), citation [1] snapshot `sha256:21de0cd2748a4827c49bfabf4a2f56582120a357b040552739441341587fb1f4`
+  (`chunk-0@0-340`), `llm_usage` reported=true (prompt 133 +
+  completion 9 = total 142; provider `openai-compat`, model
+  `nyx-stub` — the labelled stub server in `docs/phase3/demo/`).
+  Wheel leg: local `nyx-py` wheel built and installed from file into
+  a fresh venv in the same run (Python/pip versions in run summary);
+  `import nyx` verified. **Claude Code real-client leg — outstanding,
+  not fabricated:** bounded check 30 Dec 2026 in this environment:
+  `command -v claude` → absent; no binary at `~/.local/bin/claude`
+  or the nvm node bin dir; not in npm global list;
+  `ANTHROPIC_API_KEY` unset; a `~/.claude/.credentials.json` file
+  exists but was not read and no client was installed or run.
+  No substitute client was passed off as Claude Code.
+- **Item 4 — F1 restatement.** Run
+  [52651830076](https://github.com/20Youssef10/nyx/actions/runs/52651830076)
+  @ `fa0449a` (`bench-exit.yml`, `only=f1-suite`; all other jobs
+  skipped), artefact `nyxbench-f1-suite-52651830076`: 60 targets,
+  micro precision/recall/F1 1.000000/1.000000/1.000000, macro F1
+  1.000000, invented fields **0**, tp/fp/fn 245/0/0 (per-class
+  48/48/48/48/53 tp, 0 fp/fn each), determinism double-run identical.
+  Restated verbatim (245/0/0 as in Batch 3/4); suite untouched. (An
+  identical restatement at `27635d6`, run 52584521109, preceded it;
+  the `fa0449a` run is the scored-head record.)
+
+##### Arbitration checklist (Phase 2 declaration form; chief arbitrates)
+
+1. **Deterministic extraction F1 ≥ 0.95, zero invented (criterion 1):
+   evidence complete — suggested wording: Met.** Run 52651830076 @
+   `fa0449a`: F1 1.000000, invented 0, 245/0/0 over the frozen
+   60-target suite. No residual on this criterion.
+2. **Session soak (criterion 2): IN PROGRESS — no suggested verdict
+   wording yet.** Segmented campaign run 52652834231 @ `fa0449a`
+   (6×4 h workload, pre-registered budgets from `6edcdd6`, dispatched
+   2026-12-30T01:14:46Z, expected completion 2026-12-31
+   ~01:30–04:00Z). Suggested residual wording only after segment
+   artefacts land: either “Met” (all segments pass budgets) or
+   “Unmet/met-with-residual with the numbers” per segment verdicts —
+   recorded, never re-scored.
+3. **Golden determinism (criterion 3): evidence complete — suggested
+   wording: Met.** Run 52584498774: 12/12 pages equal at snapshot and
+   downstream layers across `159.0.8154.59` + `159.0.8154.33`;
+   screenshot hashes diagnostic-only by pre-registration.
+4. **30-second demo (criterion 4): evidence complete for the hermetic
+   leg — suggested wording: Met with residuals.** Run 52651825150:
+   0.039 s MCP-launch→answer, citation resolves, `llm_usage` recorded,
+   local-wheel install leg green. Residuals: (i) Claude Code
+   real-client leg outstanding (no binary in the checking
+   environment — recorded precisely, not substituted); (ii) publish
+   leg gated on R11 (below) — “pip install nyx” as a published claim
+   remains unshipped; the demo installs the local `nyx-py` wheel file.
+
+##### Carried residuals (restated; not criteria)
+
+- **R1 — ENVIRONMENT-INCAPABLE stands.** Netns UDP-containment spike
+  could not be measured in the GH container (Batch 0 runs
+  49781647768 / 50024302727; `network_isolated` stays false;
+  TCP-only non-claim in `SECURITY.md`/`README.md`; record
+  `spike-r1-netns.md`). Sessions claim no UDP containment.
+- **R5 — owner U11 real-user run outstanding** (decision D4;
+  pre-launch owner blocker). Scripted Studio smoke remains supporting
+  evidence only; never worded as met.
+- **R7 — carried measured:** median 192.82 pps over 3 runs @
+  `42da35a`, store 91–94% of phased worker-ms (Batch 0 outcome).
+- **R8 — WSL2 boundary untouched/untriggered.** The Batch 6 demo leg
+  ran on ubuntu-latest CI (native filesystem); no WSL2 claim was made
+  or re-verified. Boundary stays as recorded (native-fs clone path
+  192 s met; 9p source-build path unmet).
+- **R9 — boundaries carried:** sync-scrape snapshots owner-visible
+  only (no job attribution) — encountered live in the demo (answer
+  resolves by snapshot id under the owner); dataset entity metadata
+  store-wide readable. Session-created snapshots carry
+  session/principal attribution (Batch 1 constraint held).
+- **R10 — accepted tradeoffs untouched**, including Batch 5 residuals
+  (a)–(l) (Batch 5 status block) and the Batch 5 security delta’s
+  accepted list, plus carried Batch 4 QA fixes (redirect-deny wire
+  test, transport egress-denial tests, refusal-floor boundary,
+  settle-upward assert) and Batch 5 QA smallest fixes (failing-sink
+  ticket-issue test; second-socket holder test; pixel-change Studio
+  assertion) — none folded into Batch 6 (not trivially adjacent).
+- **R11 — publication gate:** trademark clearance still outstanding
+  (owner gate). Names decided (`nyx-py` / import `nyx`, `@nyx-js/sdk`,
+  `nyx-*`, Docker `shinzero/nyx`; bare `nyx` taken). Local-wheel demo
+  green ≠ published; nothing in Batch 6 was published.
+- **R4 — audit rotation race:** documented residual unchanged (Batch 0
+  fix landed visibility + stdio authn; rotation race assessed, no
+  cheap correct fix).
+- **R12 — partial pass stands, wording verbatim:** “52
+  ack-flow-controlled frames/65.2 s on pinned Chromium 159.0.8154.59
+  under proxy-pointed launch; 0.80 fps stimulus-bound (max sustainable
+  fps unmeasured/unclaimed); JPEG 8,452–38,396 bytes mean 28,825 at
+  1280×800 q80; ack mean 0 ms/max 2 ms; resumed after 3 s
+  slow-consumer pause; probe ≥60 bar failed in-log
+  (R12_VERDICT_FAIL) and partial-pass is disclosed mapping, not
+  probe-bar pass.” Demo materials never present screenshot-poll as
+  live view for credentialed profiles (demo profiles are
+  uncredentialed loopback fixtures).
+- **CHANGELOG:** no `CHANGELOG.md` exists in the tree (checked
+  30 Dec 2026); none created by this batch. **Schema/API changes in
+  Batch 6: none** — bench-harness suites, demo assets and workflows
+  only; `just gen` clean at `fa0449a` (rust.yml gen job success), so
+  no migration notes arise.
+- **Gates still owed:** Batch 6 security delta review + QA closeout
+  records under `docs/phase3/reviews/` (chief-briefed separately;
+  not pre-written here). No sign-off, no arbitration pack.
 
 ### Phase 3 exit declaration
 
