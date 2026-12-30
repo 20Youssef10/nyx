@@ -9,7 +9,12 @@ a per-line length cap).
 
 Flow: initialize -> notifications/initialized -> tools/list ->
 `scrape` the docs fixture guide -> `answer` a question whose fact is
-in the guide. Assertions (any failure exits 1):
+in the guide, resolved by the snapshot id `scrape` returned
+(sync-scrape snapshots are stored without a pages-row URL linkage in
+v1, so `answer`'s url-based source resolution cannot find them;
+snapshot-id resolution is the corpus path for exactly this shape —
+observed in CI run 52584509532, fixed here). Assertions (any failure
+exits 1):
   * scrape markdown contains the expected fixture marker,
   * answer text contains the expected fixture fact,
   * citations are present and citation [1] resolves (snapshot id +
@@ -251,12 +256,17 @@ def main() -> int:
             f"scrape markdown missing marker {args.expect_marker!r}: {markdown[:200]!r}"
         )
 
+        scrape_snapshot_id = scrape.get("snapshot_id")
+        assert scrape_snapshot_id, f"scrape result has no snapshot_id: {scrape}"
         answer_resp = transport.call(
             4,
             "tools/call",
             {
                 "name": "answer",
-                "arguments": {"question": args.question, "url": guide_url},
+                "arguments": {
+                    "question": args.question,
+                    "snapshot_ids": [scrape_snapshot_id],
+                },
             },
         )
         elapsed = time.monotonic() - started
@@ -274,13 +284,20 @@ def main() -> int:
         first = citations[0]
         assert first.get("n") == 1, f"first citation has n != 1: {first}"
         assert first.get("snapshot_id"), "citation [1] missing snapshot_id"
-        assert guide_url in (first.get("url") or ""), (
-            f"citation [1] url does not resolve to guide: {first}"
+        # Citation [1] must resolve to the exact snapshot scrape
+        # returned (its sha256 content id) — required unconditionally.
+        # Its `url` field is the snapshot id itself for sync-scrape
+        # snapshots (no pages-row URL linkage in v1), so accept either
+        # form but never a different snapshot.
+        assert first["snapshot_id"] == scrape_snapshot_id, (
+            f"citation [1] snapshot {first['snapshot_id']} != scrape snapshot {scrape_snapshot_id}"
         )
-        if scrape.get("snapshot_id"):
-            assert first["snapshot_id"] == scrape["snapshot_id"], (
-                f"citation [1] snapshot {first['snapshot_id']} != scrape snapshot {scrape['snapshot_id']}"
-            )
+        assert (first.get("url") or "") in (
+            scrape_snapshot_id,
+            guide_url,
+        ) or guide_url in (first.get("url") or ""), (
+            f"citation [1] url neither snapshot id nor guide url: {first}"
+        )
         usage = answer.get("llm_usage") or {}
         total = usage.get("total_tokens") or usage.get("totalTokens") or 0
         assert answer.get("llm_used") is True, (

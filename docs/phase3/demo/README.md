@@ -104,7 +104,12 @@ The client defaults to `nyx mcp --as-owner` under a PTY it allocates
 itself (`--as-owner` is TTY-gated by design). This is the local-owner
 persona: sync-scrape snapshots are owner-visible (carried R9
 boundary), which is what makes the scrape→answer round trip readable
-in one principal. For a provisioned agent whose corpus already
+in one principal. The `answer` call resolves its source by the
+snapshot id (`sha256:…`) that `scrape` returned: sync-scrape
+snapshots are stored without a pages-row URL linkage in v1, so
+url-based source resolution cannot find them (observed in CI run
+52584509532; the client now asserts citation [1] binds to that exact
+snapshot id). For a provisioned agent whose corpus already
 contains the fixture snapshot, pass `--agent NAME` (plain pipes, no
 PTY). The CI leg uses the default owner-PTY mode.
 
