@@ -1,0 +1,58 @@
+{
+  "binary": "/tmp/opencode/nyx-demo/nyx-arm64",
+  "fixture_base": "http://127.0.0.1:44715",
+  "principal_mode": "agent:demo-agent",
+  "question": "What does the getting-started guide say about building?",
+  "steps": [
+    {
+      "step": "initialize",
+      "server": {
+        "name": "rmcp",
+        "version": "3.13.0"
+      }
+    },
+    {
+      "step": "tools/list",
+      "tools": [
+        "answer",
+        "crawl_start",
+        "dataset_export",
+        "dataset_items",
+        "dataset_list",
+        "dataset_reprocess",
+        "extract",
+        "job_cancel",
+        "job_get",
+        "job_list",
+        "map",
+        "monitor_create",
+        "monitor_diffs",
+        "monitor_list",
+        "principal_create",
+        "principal_list",
+        "principal_revoke",
+        "recall",
+        "schedule_create",
+        "schedule_delete",
+        "schedule_list",
+        "scrape",
+        "search",
+        "session_act",
+        "session_close",
+        "session_create",
+        "webhook_list",
+        "webhook_register",
+        "webhook_revoke"
+      ]
+    },
+    {
+      "step": "scrape",
+      "url": "http://127.0.0.1:44715/guide.html",
+      "snapshot_id": "sha256:21de0cd2748a4827c49bfabf4a2f56582120a357b040552739441341587fb1f4",
+      "markdown_excerpt": "# Getting Started Guide\n\nThe fixture is served over loopback only and needs no build step: you fetch a page locally and read its extracted text.\n\n## Steps\n\n1. Start the loopback fixture server.\n2. Scrape this guide through Nyx.\n3. Ask a question and check the citation.\n\nNext, read the [API reference"
+    }
+  ],
+  "assertions": {},
+  "elapsed_mcp_launch_to_answer_secs": 1.029,
+  "error": "AssertionError: tool returned isError: {\"content\": [{\"type\": \"text\", \"text\": \"{\\\"error\\\":{\\\"code\\\":\\\"invalid_request\\\",\\\"message\\\":\\\"snapshot 'sha256:21de0cd2748a4827c49bfabf4a2f56582120a357b040552739441341587fb1f4' not found\\\",\\\"op\\\":\\\"answer\\\",\\\"retryable\\\":false,\\\"status\\\":400}}\"}], \"isError\": true}"
+}

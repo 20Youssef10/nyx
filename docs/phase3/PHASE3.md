@@ -568,7 +568,7 @@ name + run ID + job + commit SHA, linked from the batch status entry.
 | 1 | Deterministic extraction F1 ≥ 0.95 on the 60-target suite with zero invented fields | `bench-exit.yml` scored run over the frozen 60-target corpus (manifest hashed before scoring, R6); F1 + invented-field count + held-out split reported | `bench-exit.yml` dispatch `only=f1-suite` run [52651830076](https://github.com/20Youssef10/nyx/actions/runs/52651830076) @ `fa0449a` (job `f1-suite` 162938705332), artefact `nyxbench-f1-suite-52651830076`: 60 targets, micro precision/recall/F1 **1.000000 / 1.000000 / 1.000000**, macro F1 1.000000, **invented fields 0**, tp/fp/fn = 245/0/0, determinism double-run identical: yes. Suite untouched (no re-score favouring). | **Met** on the numbers (chief arbitrates exit) |
 | 2 | Session soak: 24h with context recycling, leak budgets held, crash-replay verified | 24h soak dispatch artefact against pre-registered leak budgets; recycling + crash-replay checks inside the soak; RSS/slope numbers stated | `session-soak.yml` scored run [52652834231](https://github.com/20Youssef10/nyx/actions/runs/52652834231) @ `fa0449a`, dispatched 2026-12-30T01:14:46Z: build job 162942024768 success; segment jobs 162945373859, 163051794377, 163164523194, 163294656813, 163440845066, 163580889397 all `success`; artefacts `session-soak-segment-{0..5}-52652834231` + `session-soak-state-{0..5}-52652834231`: **138,474 sessions created / cycles completed, 0 failed; 974,846 actions** (navigate 276,948; click/extract/fill/list/wait_for 138,474 each; screenshot 5,528); **1,372 crashes injected = 1,372 recoveries ok = 1,372 gap assertions ok**; every harness segment verdict PASS (`verdict.reasons` empty). Segmented campaign (fresh process + fresh temporary DB per segment, cumulative counters + `samples.jsonl` carried by artefact): measured workload **86,440.561 s (24.011 h)** over 6×14,400 s segments, wall-clock 2026-12-30T01:21:59Z→2026-12-31T01:24:43Z with 35 s total inter-segment gaps. Per-segment budgets and the descendant-RSS wording residual: see Batch 6 final outcome (31 Dec 2026) below. Preceding plumbing smoke (non-evidence): run 52584412585, 6×60 s segments, carry proven. | **Met with residual** (chief arbitrates exit; residual = descendant-RSS last-5-mean wording vs drained-final-sample measurement — see final outcome) |
 | 3 | Golden determinism holds for render-path artefacts given identical snapshot bytes, across pinned Chromium versions | Replay diff report over the pinned version set recorded at Batch 6 entry; identical-input hashes, empty diffs | `golden-determinism.yml` run [52584498774](https://github.com/20Youssef10/nyx/actions/runs/52584498774) @ `27635d6` (golden-affecting code unchanged at `fa0449a`), artefact `golden-replay-52584498774` (`diff-report.json`): exact versions `159.0.8154.59` + `159.0.8154.33` (sha256 asserted in CI; `--version` recorded per binary), 12/12 pages snapshot-hash equal **and** downstream byte-equal. Screenshot hashes diagnostic-only. | **Met** (chief arbitrates exit) |
-| 4 | 30-second demo ships: `pip install nyx` → Claude Code + Nyx stdio MCP → cited answer about a docs site; recorded, reproducible on a clean machine | Demo script + transcript; clean-machine reproduction; local-wheel install leg per R11 (publish leg recorded gated, not shipped) | Hermetic leg: `demo.yml` run [52651825150](https://github.com/20Youssef10/nyx/actions/runs/52651825150) @ `fa0449a`, artefact `demo-transcript-52651825150`: MCP-launch→answer **0.039 s** (≤30 s), citation [1] = scrape snapshot `sha256:21de0cd2…581f4`, `llm_usage` reported (133+9=142, stub). Assets + clean-machine steps: `docs/phase3/demo/`. Claude Code leg: **outstanding** (binary absent in this environment; see Batch 6 outcomes). Publish leg: **R11-gated, not shipped**. | **Met with residuals** (hermetic leg complete; Claude Code real-client leg outstanding; publish leg gated on R11) |
+| 4 | 30-second demo ships: `pip install nyx` → Claude Code + Nyx stdio MCP → cited answer about a docs site; recorded, reproducible on a clean machine | Demo script + transcript; clean-machine reproduction; local-wheel install leg per R11 (publish leg recorded gated, not shipped) | Hermetic leg: `demo.yml` run [52651825150](https://github.com/20Youssef10/nyx/actions/runs/52651825150) @ `fa0449a`, artefact `demo-transcript-52651825150`: MCP-launch→answer **0.039 s** (≤30 s), citation [1] = scrape snapshot `sha256:21de0cd2…581f4`, `llm_usage` reported (133+9=142, stub). Assets + clean-machine steps: `docs/phase3/demo/`. Claude Code leg: **outstanding** (binary absent in this environment; see Batch 6 outcomes). Publish leg: **R11-gated, not shipped**. | **Met with residuals** (hermetic leg complete; Claude Code real-client leg outstanding; publish leg gated on R11) (see addendum) |
 
 Carried residuals to be restated verbatim in the arbitration pack
 (not criteria): R1 (if failed) with its non-claim text; R5 (owner U11,
@@ -2579,6 +2579,102 @@ current visibility (repo already public per owner); publication
 `shinzero/nyx`) remains gated on professional trademark clearance;
 v1.0 = Phase 3 exit per `product-spec.md` §8 with that gate
 outstanding. F-1 stands: no public recipe import surface (v2).
+
+### Criterion 4 addendum — real-client leg (31 December 2026)
+
+Appended evidence only: the signed declaration above and criterion
+1–3 text are unchanged, and this addendum does not rewrite the
+criterion 4 verdict recorded there (the evidence-table row 4 gains
+only a “(see addendum)” pointer).
+
+- **Owner waiver and interpretation.** The owner waived the
+  Claude-Code-specific requirement for this leg: “no need for claude
+  code, you can use mcp inspector or even opencode” (owner note,
+  recorded verbatim). The criterion’s intent is a **real MCP client**
+  driving Nyx over stdio end to end; a real client is not synonymous
+  with a specific vendor, so OpenCode (an LLM-agent MCP client) was
+  used as the primary real client and MCP Inspector as a
+  transport-level cross-check. Claude Code remains absent in this
+  environment and no Claude Code run is claimed.
+- **Binary provenance (CI-built; no local build).** No usable
+  artefact existed at/near `61db3a0`: the last `release-smoke`
+  artefact had expired (7-day retention), `demo.yml` uploads only a
+  transcript, and `rust.yml` uploads no binary. Run
+  [52882118354](https://github.com/20Youssef10/nyx/actions/runs/52882118354)
+  at `61db3a0` produced `nyx-ubuntu` (x86-64, sha256
+  `afa5418118422a715722992fc3fa7401486b793a5d0c652e481c7138f890decd`),
+  which cannot execute on this aarch64 machine (missing
+  `ld-linux-x86-64.so.2`). A minimal workflow change (`7e0e6ee`: one
+  `linux-arm64`/`ubuntu-24.04-arm` matrix entry in
+  `release-smoke.yml`; code unchanged from `61db3a0`) was therefore
+  dispatched as run
+  [52883860045](https://github.com/20Youssef10/nyx/actions/runs/52883860045)
+  @ `7e0e6ee`, job `build-release (linux-arm64)` 163718935241,
+  artefact `nyx-linux-arm64`: sha256
+  `4cce4a8300e311485e7adf4ba5eec82eb8bfde73c1cc01d1e9540e1683c592d2`,
+  `file` = ELF ARM aarch64, `nyx --version` → `nyx 0.1.0`. The
+  binary was downloaded to a temp directory outside the repo; no
+  `cargo` build/test/compilation ran on this machine.
+- **Principal mode (disclosed).** Both real-client legs ran in the
+  hermetic demo’s established owner-PTY mode via a transparent PTY
+  relay kept in the temp directory (`nyx mcp --as-owner` is
+  TTY-gated and MCP clients spawn pipes; the relay allocates a real
+  PTY and forwards bytes unchanged — binary, gate and wire protocol
+  unchanged, as in `demo_client.py`). The alternative was tested
+  first and fails for a recorded reason: a provisioned
+  `demo-agent` principal in pipe mode scrapes successfully but
+  `answer` returns `snapshot 'sha256:21de…' not found`, because
+  sync-scrape snapshots carry no job/dataset/session linkage and so
+  are invisible to non-owner principals (carried R9(i) residual;
+  diagnostic transcript in `docs/phase3/demo/transcripts/`). This
+  limitation of the agent round trip in v1 is stated here rather
+  than dressed over.
+- **OpenCode leg — SUCCEEDED.** Temp config only (user’s global
+  config untouched): `OPENCODE_CONFIG` pointed at a temp
+  `opencode.json` declaring `mcp.servers.nyx` (stdio, relay command,
+  `NYX_DB` throwaway DB, `NYX_LLM_*` at the committed stub LLM);
+  `opencode mcp list` reported `✓ nyx connected` (excerpt in
+  `docs/phase3/demo/transcripts/`). Exact run shape:
+  `opencode run --agent build --model openrouter/openrouter/free
+  --auto --format json` from the temp working directory (the
+  `opencode/*-free` gateway returned 429 `provider.free-limit` and
+  the aihubmix free tier its quota-exhausted notice during model
+  selection probes; the OpenRouter free router probe returned
+  `probe-ok` at cost 0 and was used). Transcript:
+  `docs/phase3/demo/transcripts/opencode-real-client-2026-12-31.jsonl`.
+  The session log shows actual Nyx MCP tool calls — a `nyx`
+  `scrape` call (url `http://127.0.0.1:<port>/guide.html`, render
+  `never`) returning snapshot
+  `sha256:21de0cd2748a4827c49bfabf4a2f56582120a357b040552739441341587fb1f4`,
+  then a `nyx` `answer` call (question “What does the
+  getting-started guide say about building?”, `snapshot_ids`
+  containing that snapshot id) — followed by final text “The guide
+  says the fixture needs no build step[1]” with citation [1]
+  (`snapshot_id` = the scrape snapshot, `chunk-0@0-340`). Timing:
+  total runner wall-clock **30.906 s** (process start, model latency
+  and tool round trips); first-event→answer-result **20.459 s**,
+  an upper bound on the MCP-launch→answer portion and within the
+  ≤30 s budget (the hermetic CI leg measured the same span at
+  0.039 s). Assertions: fixture fact present ✓; citation [1]
+  resolves to the scrape snapshot ✓; stub `llm_usage` reported
+  (133+9=142) ✓.
+- **MCP Inspector leg — SUCCEEDED (transport-level).** Pinned
+  `@modelcontextprotocol/inspector@2.21.0` (`--version` →
+  `2.21.0`), CLI mode against the same binary/fixture/stub (temp
+  `HOME`/catalog): `tools/list` returned **29 tools** including
+  real `answer` (`inspector-tools-list-2026-12-31.json`);
+  `tools/call` `scrape` returned the same snapshot id and markdown
+  marker, and `tools/call` `answer` returned “The guide says the
+  fixture needs no build step[1].” with citation [1] bound to that
+  snapshot (`inspector-calls-2026-12-31.json`). Labelled as
+  transport-level real-client evidence: Inspector is not an LLM
+  agent client.
+- **Updated criterion-4 disposition (addendum wording).** **Met
+  (hermetic + real-client OpenCode legs; Inspector cross-check);
+  publish leg still R11-gated.** R11 wording is unchanged
+  throughout: trademark clearance is still outstanding, the demo
+  installs/uses only local/CI-built artefacts, and nothing here is
+  a published `pip install nyx` claim.
 
 ## Appendix — Chief arbitration (16 December 2026)
 

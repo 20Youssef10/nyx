@@ -1,0 +1,25 @@
+{
+  "client": "@modelcontextprotocol/inspector 2.21.0 (--cli, transport-level; not an LLM agent client)",
+  "scrape": {
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"url\":\"http://127.0.0.1:44715/guide.html\",\"final_url\":\"http://127.0.0.1:44715/guide.html\",\"snapshot_id\":\"sha256:21de0cd2748a4827c49bfabf4a2f56582120a357b040552739441341587fb1f4\",\"status\":200,\"markdown\":\"# Getting Started Guide\\n\\nThe fixture is served over loopback only and needs no build step: you fetch a page locally and read its extracted text.\\n\\n## Steps\\n\\n1. Start the loopback fixture server.\\n2. Scrape this guide through Nyx.\\n3. Ask a question and check the citation.\\n\\nNext, read the [API reference](http://127.0.0.1:44715/api.html) or go [home](http://127.0.0.1:44715/index.html).\\n\",\"metadata\":{\"title\":\"Getting Started Guide\",\"og\":{},\"lang\":\"en\",\"content_type\":\"text/html; charset=utf-8\"},\"source_trust\":\"untrusted_web_content\",\"usage\":{\"render\":false,\"requests\":2,\"retries\":0,\"bytes_in\":557,\"duration_ms\":396,\"markdown_chars\":384,\"token_estimate\":96}}"
+        }
+      ],
+      "isError": false
+    }
+  },
+  "answer": {
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"answer\":\"The guide says the fixture needs no build step[1].\",\"citations\":[{\"n\":1,\"snapshot_id\":\"sha256:21de0cd2748a4827c49bfabf4a2f56582120a357b040552739441341587fb1f4\",\"url\":\"sha256:21de0cd2748a4827c49bfabf4a2f56582120a357b040552739441341587fb1f4\",\"chunk_anchor\":\"chunk-0@0-340\"}],\"refused\":false,\"source_trust\":\"untrusted_web_content\",\"llm_used\":true,\"llm_usage\":{\"provider\":\"openai-compat\",\"model\":\"nyx-stub\",\"prompt_tokens\":133,\"completion_tokens\":9,\"total_tokens\":142,\"reported\":true,\"estimated_tokens\":1280}}"
+        }
+      ],
+      "isError": false
+    }
+  }
+}
