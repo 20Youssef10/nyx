@@ -51,7 +51,7 @@ async fn v3_database_upgrades_preserving_rows() {
             .fetch_all(store.pool())
             .await
             .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
     let job = store
         .get_job("job-old")
@@ -317,7 +317,7 @@ async fn v4_database_upgrades_to_v5() {
             .fetch_all(store.pool())
             .await
             .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
     let mon = store.get_monitor("mon-v4").await.unwrap().expect("monitor");
     assert_eq!(mon.check_interval_secs, 3600);
@@ -414,7 +414,7 @@ async fn v8_database_upgrades_to_v9_recipes() {
             .fetch_all(store.pool())
             .await
             .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     let legacy = store
         .get_recipe("rec-legacy")
         .await
@@ -467,7 +467,7 @@ async fn v9_database_upgrades_to_v10_llm_usage() {
             .fetch_all(store.pool())
             .await
             .unwrap();
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     let usage = nyx_store::AuthStore::get_usage(&store, "prn-legacy", "2026-12-29")
         .await
         .unwrap();
@@ -480,5 +480,63 @@ async fn v9_database_upgrades_to_v10_llm_usage() {
         .await
         .unwrap()
         .is_empty());
+    cleanup(&db);
+}
+
+/// v11 upgrade (Phase 4 Batch 0, P4R-1): a database at schema v10
+/// (migration row 11 absent, `snapshot_origins` absent) upgrades
+/// cleanly on re-init; origin writes then work and a second init
+/// is a no-op.
+#[tokio::test]
+async fn v10_database_upgrades_to_v11_snapshot_origins() {
+    let db = temp_db("v10up11");
+    {
+        let store = Store::connect(&db).await.unwrap();
+        store.init_schema().await.unwrap();
+        let pool = store.pool().clone();
+        sqlx::query("DELETE FROM schema_migrations WHERE version = 11")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE snapshot_origins")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let store = Store::connect(&db).await.unwrap();
+    store.init_schema().await.unwrap();
+    store.init_schema().await.unwrap(); // idempotent
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    let sid = store
+        .put_snapshot_with_origin(
+            b"origin-body",
+            Some("text/plain"),
+            Some("prn-creator"),
+            Some("https://example.com/x"),
+            T0,
+        )
+        .await
+        .unwrap();
+    assert!(store
+        .snapshot_visible_to(Some("prn-creator"), &sid)
+        .await
+        .unwrap());
+    assert!(!store
+        .snapshot_visible_to(Some("prn-other"), &sid)
+        .await
+        .unwrap());
+    assert_eq!(
+        store
+            .snapshot_url_scoped(Some("prn-creator"), &sid)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("https://example.com/x")
+    );
     cleanup(&db);
 }

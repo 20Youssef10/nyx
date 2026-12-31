@@ -9,8 +9,10 @@
 //! scoped to the caller — `caller` None means owner/operator
 //! (everything); Some(principal_id) restricts to dataset items and
 //! snapshots produced by jobs that principal submitted
-//! (`jobs.submitted_by`). Sync-scrape snapshots carry no job
-//! attribution and are therefore owner-visible only.
+//! (`jobs.submitted_by`), snapshots attributed directly to the
+//! principal, and sync-scrape snapshots whose schema-v11 origin
+//! row (P4R-1) names the principal. Unattributed legacy
+//! sync-scrape snapshots remain owner-visible only.
 
 use nyx_iface::{Principal, PrincipalKind, RecallHit, RecallRequest, RecallResult};
 use nyx_store::StateStore;
@@ -156,7 +158,7 @@ pub async fn recall_text<S: StateStore>(
             })
             .unwrap_or_default();
         let url = store
-            .page_url_by_snapshot(&snap.snapshot_id)
+            .snapshot_url_scoped(caller, &snap.snapshot_id)
             .await?
             .unwrap_or_else(|| snap.snapshot_id.clone());
         let haystack = format!("{url} {blob_text}").to_lowercase();

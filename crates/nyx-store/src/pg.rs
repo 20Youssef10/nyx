@@ -469,6 +469,19 @@ const PG_SCHEMA_V10: [&str; 5] = [
     "ALTER TABLE usage_daily ADD COLUMN IF NOT EXISTS llm_tokens BIGINT NOT NULL DEFAULT 0",
 ];
 
+/// v11 (Phase 4 Batch 0, P4R-1): sync-scrape origins (see lib.rs).
+const PG_SCHEMA_V11: [&str; 3] = [
+    "CREATE TABLE IF NOT EXISTS snapshot_origins (
+        snapshot_id TEXT NOT NULL,
+        principal_id TEXT NOT NULL,
+        url TEXT NOT NULL,
+        created_at BIGINT NOT NULL,
+        PRIMARY KEY (principal_id, snapshot_id, url)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_snapshot_origins_snapshot ON snapshot_origins(snapshot_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_snapshot_origins_principal ON snapshot_origins(principal_id, created_at)",
+];
+
 const PG_V7_ALTERS: [&str; 2] = [
     "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS session_id TEXT",
     "ALTER TABLE snapshots ADD COLUMN IF NOT EXISTS principal_id TEXT",
@@ -779,6 +792,13 @@ impl PgStore {
                 sqlx::query(stmt).execute(pool).await?;
             }
             mark(10).await?;
+        }
+        if !applied.contains(&11) {
+            // v11 (Phase 4 Batch 0, P4R-1): sync-scrape origins.
+            for stmt in PG_SCHEMA_V11 {
+                sqlx::query(stmt).execute(pool).await?;
+            }
+            mark(11).await?;
         }
         Ok(())
     }
@@ -1804,6 +1824,40 @@ impl StateStore for PgStore {
         Ok(row)
     }
 
+    async fn snapshot_url_scoped(
+        &self,
+        caller: Option<&str>,
+        snapshot_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        if let Some(pid) = caller {
+            let row = sqlx::query_scalar(
+                "SELECT url FROM snapshot_origins WHERE snapshot_id = $1 AND principal_id = $2 \
+                 ORDER BY created_at DESC, url DESC LIMIT 1",
+            )
+            .bind(snapshot_id)
+            .bind(pid)
+            .fetch_optional(&self.pool)
+            .await?;
+            if row.is_some() {
+                return Ok(row);
+            }
+        }
+        if let Some(url) = self.page_url_by_snapshot(snapshot_id).await? {
+            return Ok(Some(url));
+        }
+        if caller.is_none() {
+            let row = sqlx::query_scalar(
+                "SELECT url FROM snapshot_origins WHERE snapshot_id = $1 \
+                 ORDER BY created_at DESC, url DESC LIMIT 1",
+            )
+            .bind(snapshot_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            return Ok(row);
+        }
+        Ok(None)
+    }
+
     async fn list_recent_snapshots(&self, limit: usize) -> Result<Vec<SnapshotRecord>, StoreError> {
         let rows = sqlx::query(
             "SELECT snapshot_id, content_type, size_bytes, blob_relpath, created_at, \
@@ -1830,6 +1884,8 @@ impl StateStore for PgStore {
                            WHERE p.snapshot_id = s.snapshot_id AND j.submitted_by = $1) \
                 OR EXISTS (SELECT 1 FROM dataset_items i JOIN jobs j ON j.id = i.job_id \
                            WHERE i.snapshot_id = s.snapshot_id AND j.submitted_by = $1) \
+                OR EXISTS (SELECT 1 FROM snapshot_origins o \
+                           WHERE o.snapshot_id = s.snapshot_id AND o.principal_id = $1) \
                 OR s.principal_id = $1 \
              ORDER BY s.created_at DESC, s.snapshot_id DESC LIMIT $2",
         )
@@ -1858,6 +1914,8 @@ impl StateStore for PgStore {
                                      WHERE p.snapshot_id = $1 AND j.submitted_by = $2) \
                      OR EXISTS (SELECT 1 FROM dataset_items i JOIN jobs j ON j.id = i.job_id \
                                 WHERE i.snapshot_id = $1 AND j.submitted_by = $2) \
+                     OR EXISTS (SELECT 1 FROM snapshot_origins o \
+                                WHERE o.snapshot_id = $1 AND o.principal_id = $2) \
                      OR EXISTS (SELECT 1 FROM snapshots s \
                                 WHERE s.snapshot_id = $1 AND s.principal_id = $2)) AS v",
                 )
@@ -1908,6 +1966,31 @@ impl StateStore for PgStore {
         .bind(now)
         .execute(&self.pool)
         .await?;
+        Ok(snapshot_id)
+    }
+
+    async fn put_snapshot_with_origin(
+        &self,
+        bytes: &[u8],
+        content_type: Option<&str>,
+        principal_id: Option<&str>,
+        url: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        let snapshot_id = self.put_snapshot(bytes, content_type, now).await?;
+        if let (Some(pid), Some(url)) = (principal_id, url) {
+            sqlx::query(
+                "INSERT INTO snapshot_origins(snapshot_id, principal_id, url, created_at) \
+                 VALUES($1, $2, $3, $4) \
+                 ON CONFLICT(principal_id, snapshot_id, url) DO NOTHING",
+            )
+            .bind(&snapshot_id)
+            .bind(pid)
+            .bind(url)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        }
         Ok(snapshot_id)
     }
 

@@ -1325,6 +1325,26 @@ const SCHEMA_V10: [&str; 5] = [
     "ALTER TABLE usage_daily ADD COLUMN llm_tokens INTEGER NOT NULL DEFAULT 0",
 ];
 
+/// v11 (Phase 4 Batch 0, P4R-1): sync-scrape snapshot origins. A
+/// sync scrape has no job and no pages row, so the creating
+/// principal + requested URL are recorded here at write time
+/// (one row per (principal, snapshot, url); content-addressed
+/// snapshots may accumulate several principals/URLs honestly).
+/// Corpus visibility (`list_recent_snapshots_scoped`,
+/// `snapshot_visible_to`) honours origins exactly like job/dataset
+/// reachability and direct `snapshots.principal_id` attribution.
+const SCHEMA_V11: [&str; 3] = [
+    "CREATE TABLE IF NOT EXISTS snapshot_origins (
+        snapshot_id TEXT NOT NULL,
+        principal_id TEXT NOT NULL,
+        url TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (principal_id, snapshot_id, url)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_snapshot_origins_snapshot ON snapshot_origins(snapshot_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_snapshot_origins_principal ON snapshot_origins(principal_id, created_at)",
+];
+
 /// Snapshot-row parameters for [`Store::complete_page`]: the blob
 /// file must already exist (written by [`Store::put_blob`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1843,6 +1863,18 @@ impl SqliteStore {
                 }
                 sqlx::query(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(10, ?1)",
+                )
+                .bind(now_unix())
+                .execute(&pool)
+                .await?;
+            }
+            if !applied.contains(&11) {
+                // v11 (Phase 4 Batch 0, P4R-1): sync-scrape origins.
+                for stmt in SCHEMA_V11 {
+                    sqlx::query(stmt).execute(&pool).await?;
+                }
+                sqlx::query(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(11, ?1)",
                 )
                 .bind(now_unix())
                 .execute(&pool)
@@ -4629,8 +4661,11 @@ impl SqliteStore {
     /// Corpus-scoped recent snapshots: None caller = unscoped;
     /// Some(pid) keeps snapshots reachable from that principal's
     /// jobs via pages or dataset items, plus snapshots attributed
-    /// directly to the principal (schema v7 session attribution, R9);
-    /// sync-scrape snapshots with no attribution are owner-visible only.
+    /// directly to the principal (schema v7 session attribution, R9),
+    /// plus sync-scrape snapshots whose origin row (schema v11,
+    /// P4R-1) names this principal. Unattributed sync-scrape
+    /// snapshots (written before v11 or without a creator) remain
+    /// owner-visible only.
     pub async fn list_recent_snapshots_scoped(
         &self,
         caller: Option<&str>,
@@ -4646,6 +4681,8 @@ impl SqliteStore {
                            WHERE p.snapshot_id = s.snapshot_id AND j.submitted_by = ?1) \
                 OR EXISTS (SELECT 1 FROM dataset_items i JOIN jobs j ON j.id = i.job_id \
                            WHERE i.snapshot_id = s.snapshot_id AND j.submitted_by = ?1) \
+                OR EXISTS (SELECT 1 FROM snapshot_origins o \
+                           WHERE o.snapshot_id = s.snapshot_id AND o.principal_id = ?1) \
                 OR s.principal_id = ?1 \
              ORDER BY s.created_at DESC, s.snapshot_id DESC LIMIT ?2",
         )
@@ -4688,6 +4725,8 @@ impl SqliteStore {
                                      WHERE p.snapshot_id = ?1 AND j.submitted_by = ?2) \
                      OR EXISTS (SELECT 1 FROM dataset_items i JOIN jobs j ON j.id = i.job_id \
                                 WHERE i.snapshot_id = ?1 AND j.submitted_by = ?2) \
+                     OR EXISTS (SELECT 1 FROM snapshot_origins o \
+                                WHERE o.snapshot_id = ?1 AND o.principal_id = ?2) \
                      OR EXISTS (SELECT 1 FROM snapshots s \
                                 WHERE s.snapshot_id = ?1 AND s.principal_id = ?2)) AS v",
                 )
@@ -4764,6 +4803,49 @@ impl SqliteStore {
             Ok::<(), sqlx::Error>(())
         })
         .await?;
+        Ok(snapshot_id)
+    }
+
+    /// Store `bytes` as a snapshot and, when both `principal_id`
+    /// and `url` are supplied, record a sync-scrape origin row
+    /// (schema v11, P4R-1) naming the creating principal and the
+    /// requested URL. This is the write path for synchronous
+    /// scrapes (REST/MCP `scrape`): the creating principal can
+    /// later resolve the snapshot by URL and by id in the
+    /// answer/recall corpus paths, while every other principal
+    /// keeps indistinguishable not-found semantics. Content
+    /// dedup is unchanged: identical bodies share one snapshot
+    /// row, and a second principal scraping the same bytes gets
+    /// their own origin row. `None` on either argument degrades
+    /// to plain [`Store::put_snapshot`] (owner-visible only).
+    pub async fn put_snapshot_with_origin(
+        &self,
+        bytes: &[u8],
+        content_type: Option<&str>,
+        principal_id: Option<&str>,
+        url: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        let snapshot_id = self.put_snapshot(bytes, content_type, now).await?;
+        if let (Some(pid), Some(url)) = (principal_id, url) {
+            let _guard = self.write_lock.lock().await;
+            let pool = self.pool.clone();
+            let (sid, pid, url) = (snapshot_id.clone(), pid.to_string(), url.to_string());
+            self.retry_busy(|| async {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO snapshot_origins(snapshot_id, principal_id, url, created_at) \
+                     VALUES(?1, ?2, ?3, ?4)",
+                )
+                .bind(&sid)
+                .bind(&pid)
+                .bind(&url)
+                .bind(now)
+                .execute(&pool)
+                .await?;
+                Ok::<(), sqlx::Error>(())
+            })
+            .await?;
+        }
         Ok(snapshot_id)
     }
 
@@ -5094,6 +5176,46 @@ impl SqliteStore {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.iter().map(action_log_row).collect())
+    }
+
+    /// Caller-scoped URL resolution for a snapshot (P4R-1):
+    /// pages-row URL first (job-corpus snapshots), else the
+    /// caller's own sync-scrape origin URL (most recent wins);
+    /// an unscoped (owner/operator) caller falls back to the most
+    /// recent origin URL by any principal. A scoped caller never
+    /// receives another principal's origin URL.
+    pub async fn snapshot_url_scoped(
+        &self,
+        caller: Option<&str>,
+        snapshot_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        if let Some(pid) = caller {
+            let row = sqlx::query_scalar(
+                "SELECT url FROM snapshot_origins WHERE snapshot_id = ?1 AND principal_id = ?2 \
+                 ORDER BY created_at DESC, url DESC LIMIT 1",
+            )
+            .bind(snapshot_id)
+            .bind(pid)
+            .fetch_optional(&self.pool)
+            .await?;
+            if row.is_some() {
+                return Ok(row);
+            }
+        }
+        if let Some(url) = self.page_url_by_snapshot(snapshot_id).await? {
+            return Ok(Some(url));
+        }
+        if caller.is_none() {
+            let row = sqlx::query_scalar(
+                "SELECT url FROM snapshot_origins WHERE snapshot_id = ?1 \
+                 ORDER BY created_at DESC, url DESC LIMIT 1",
+            )
+            .bind(snapshot_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            return Ok(row);
+        }
+        Ok(None)
     }
 
     /// Latest page URL recorded for a snapshot (recall corpus join).
@@ -5488,6 +5610,13 @@ pub trait StateStore: Send + Sync {
     /// Recent snapshots newest-first (MCP resources).
     /// Latest page URL for a snapshot.
     async fn page_url_by_snapshot(&self, snapshot_id: &str) -> Result<Option<String>, StoreError>;
+    /// Caller-scoped URL resolution (pages rows, then the
+    /// caller's sync-scrape origins; schema v11, P4R-1).
+    async fn snapshot_url_scoped(
+        &self,
+        caller: Option<&str>,
+        snapshot_id: &str,
+    ) -> Result<Option<String>, StoreError>;
     async fn list_recent_snapshots(&self, limit: usize) -> Result<Vec<SnapshotRecord>, StoreError>;
     /// Corpus-scoped recent snapshots + visibility (§6; see SQLite
     /// inherent docs for the exact rules).
@@ -5518,6 +5647,17 @@ pub trait StateStore: Send + Sync {
         &self,
         bytes: &[u8],
         content_type: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError>;
+    /// Store blob bytes + snapshot row, recording a sync-scrape
+    /// origin (creating principal + requested URL, schema v11)
+    /// when both are supplied (P4R-1).
+    async fn put_snapshot_with_origin(
+        &self,
+        bytes: &[u8],
+        content_type: Option<&str>,
+        principal_id: Option<&str>,
+        url: Option<&str>,
         now: i64,
     ) -> Result<String, StoreError>;
     /// Blob bytes by snapshot id (`None` when absent).
@@ -6134,6 +6274,13 @@ impl StateStore for SqliteStore {
     async fn page_url_by_snapshot(&self, snapshot_id: &str) -> Result<Option<String>, StoreError> {
         SqliteStore::page_url_by_snapshot(self, snapshot_id).await
     }
+    async fn snapshot_url_scoped(
+        &self,
+        caller: Option<&str>,
+        snapshot_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        SqliteStore::snapshot_url_scoped(self, caller, snapshot_id).await
+    }
     async fn list_recent_snapshots(&self, limit: usize) -> Result<Vec<SnapshotRecord>, StoreError> {
         SqliteStore::list_recent_snapshots(self, limit).await
     }
@@ -6170,6 +6317,17 @@ impl StateStore for SqliteStore {
         now: i64,
     ) -> Result<String, StoreError> {
         SqliteStore::put_snapshot(self, bytes, content_type, now).await
+    }
+    async fn put_snapshot_with_origin(
+        &self,
+        bytes: &[u8],
+        content_type: Option<&str>,
+        principal_id: Option<&str>,
+        url: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        SqliteStore::put_snapshot_with_origin(self, bytes, content_type, principal_id, url, now)
+            .await
     }
     async fn get_snapshot_body(&self, snapshot_id: &str) -> Result<Option<Vec<u8>>, StoreError> {
         SqliteStore::get_snapshot_body(self, snapshot_id).await
@@ -7399,6 +7557,16 @@ impl StateStore for AnyStore {
             AnyStore::Postgres(p) => StateStore::page_url_by_snapshot(p, snapshot_id).await,
         }
     }
+    async fn snapshot_url_scoped(
+        &self,
+        caller: Option<&str>,
+        snapshot_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => StateStore::snapshot_url_scoped(s, caller, snapshot_id).await,
+            AnyStore::Postgres(p) => StateStore::snapshot_url_scoped(p, caller, snapshot_id).await,
+        }
+    }
     async fn list_recent_snapshots(&self, limit: usize) -> Result<Vec<SnapshotRecord>, StoreError> {
         match self {
             AnyStore::Sqlite(s) => StateStore::list_recent_snapshots(s, limit).await,
@@ -7457,6 +7625,25 @@ impl StateStore for AnyStore {
         match self {
             AnyStore::Sqlite(s) => StateStore::put_snapshot(s, bytes, content_type, now).await,
             AnyStore::Postgres(p) => StateStore::put_snapshot(p, bytes, content_type, now).await,
+        }
+    }
+    async fn put_snapshot_with_origin(
+        &self,
+        bytes: &[u8],
+        content_type: Option<&str>,
+        principal_id: Option<&str>,
+        url: Option<&str>,
+        now: i64,
+    ) -> Result<String, StoreError> {
+        match self {
+            AnyStore::Sqlite(s) => {
+                StateStore::put_snapshot_with_origin(s, bytes, content_type, principal_id, url, now)
+                    .await
+            }
+            AnyStore::Postgres(p) => {
+                StateStore::put_snapshot_with_origin(p, bytes, content_type, principal_id, url, now)
+                    .await
+            }
         }
     }
     async fn get_snapshot_body(&self, snapshot_id: &str) -> Result<Option<Vec<u8>>, StoreError> {

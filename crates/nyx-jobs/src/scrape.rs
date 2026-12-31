@@ -200,6 +200,13 @@ pub struct ScrapeExecutionOptions {
     /// Render-path honesty note for `usage.render_reason`, when the
     /// caller drove a render decision (CLI auto/always paths).
     pub render_reason: Option<String>,
+    /// Creating principal for the persisted snapshot (P4R-1):
+    /// surfaces pass the authenticated principal id so the
+    /// sync-scrape snapshot is recorded with a schema-v11 origin
+    /// (principal + requested URL) and stays resolvable by its
+    /// creator in answer/recall. `None` keeps the historical
+    /// unattributed (owner-visible-only) write.
+    pub creator_principal_id: Option<String>,
 }
 
 impl Default for ScrapeExecutionOptions {
@@ -209,6 +216,7 @@ impl Default for ScrapeExecutionOptions {
             only_main_content: true,
             extract: None,
             render_reason: None,
+            creator_principal_id: None,
         }
     }
 }
@@ -278,7 +286,13 @@ async fn execute_scrape_inner<S: StateStore>(
     let snapshot_id = match store {
         Some(store) => {
             store
-                .put_snapshot(&outcome.body, content_type.as_deref(), now_unix())
+                .put_snapshot_with_origin(
+                    &outcome.body,
+                    content_type.as_deref(),
+                    opts.creator_principal_id.as_deref(),
+                    Some(url),
+                    now_unix(),
+                )
                 .await?
         }
         None => outcome.snapshot_id.clone(),

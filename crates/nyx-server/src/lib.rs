@@ -2035,6 +2035,7 @@ async fn scrape_sync(
         },
         render_reason: (req.render == nyx_iface::RenderMode::Auto)
             .then(|| "auto: http path via REST (render uplift is CLI-only in Batch 2)".to_string()),
+        creator_principal_id: Some(principal.id.clone()),
     };
     let mut result = match nyx_jobs::execute_scrape(&*state.store, &req.url, &exec_opts).await {
         Ok(result) => result,

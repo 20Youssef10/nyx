@@ -1252,6 +1252,7 @@ impl NyxMcp {
             },
             render_reason: (req.render == nyx_iface::RenderMode::Auto)
                 .then(|| "auto: http path via MCP (render uplift is CLI-only)".to_string()),
+            creator_principal_id: Some(principal.id.clone()),
         };
         match nyx_jobs::execute_scrape(&*self.services.store, &req.url, &exec_opts).await {
             Ok(mut result) => {

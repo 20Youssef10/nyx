@@ -482,7 +482,7 @@ where
                 for snap in recent {
                     let snap_url = self
                         .store
-                        .page_url_by_snapshot(&snap.snapshot_id)
+                        .snapshot_url_scoped(caller.as_deref(), &snap.snapshot_id)
                         .await?
                         .unwrap_or_else(|| snap.snapshot_id.clone());
                     if snap_url == *url {
@@ -514,7 +514,7 @@ where
             let body = self.store.get_snapshot_body(&id).await?.unwrap_or_default();
             let url = self
                 .store
-                .page_url_by_snapshot(&id)
+                .snapshot_url_scoped(caller.as_deref(), &id)
                 .await?
                 .unwrap_or_else(|| id.clone());
             out.push((id, url, snapshot_text(&body)));

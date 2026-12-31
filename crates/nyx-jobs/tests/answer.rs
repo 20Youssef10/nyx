@@ -670,3 +670,257 @@ async fn llm_extract_scope_missing_denied_before_network() {
     assert_eq!(fake.calls(), 0);
     cleanup(&db);
 }
+
+/// Hermetic loopback HTTP fixture (one page; robots allows all).
+fn serve_boots_fixture() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let body = if path == "/robots.txt" {
+                    "User-agent: *\nAllow: /\n".to_string()
+                } else {
+                    BOOTS_PAGE.to_string()
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+/// P4R-1 (Phase 4 Batch 0): the exact demo diagnostic scenario —
+/// a provisioned agent sync-scrapes a page, then answers about it
+/// by URL and by snapshot id. The creating principal resolves the
+/// snapshot in both paths (and in recall); a foreign principal
+/// gets indistinguishable not-found by URL and by id, an empty
+/// recall, and spends no provider calls on the foreign attempts;
+/// the owner (unscoped) still resolves by URL.
+#[tokio::test]
+async fn sync_scrape_visible_to_creator_by_url_and_id_foreign_not_found() {
+    let (store, auth, jobs, fake, owner, db) = setup(
+        "syncvis",
+        FakeMode::Text(
+            "Yes — the trail boots are waterproof [1].".to_string(),
+            reported_usage(),
+        ),
+    )
+    .await;
+    let creator = agent_with(
+        &auth,
+        &owner,
+        "sync-creator",
+        &["llm:egress"],
+        Budget::default(),
+    )
+    .await;
+    let foreign = agent_with(
+        &auth,
+        &owner,
+        "sync-foreign",
+        &["llm:egress"],
+        Budget::default(),
+    )
+    .await;
+    let base = serve_boots_fixture();
+    let url = format!("{base}/boots");
+    let result = nyx_jobs::execute_scrape(
+        &*store,
+        &url,
+        &nyx_jobs::ScrapeExecutionOptions {
+            fetch: nyx_fetch::FetchOptions {
+                private_grants: vec![nyx_fetch::PrivateHostGrant {
+                    hosts: vec!["127.0.0.1".to_string()],
+                    reason: "hermetic loopback fixture".to_string(),
+                }],
+                ..nyx_fetch::FetchOptions::default()
+            },
+            creator_principal_id: Some(creator.id.clone()),
+            ..nyx_jobs::ScrapeExecutionOptions::default()
+        },
+    )
+    .await
+    .expect("sync scrape succeeds");
+    let snapshot_id = result.snapshot_id.clone();
+
+    // Creator by URL.
+    let by_url = jobs
+        .answer(
+            &creator,
+            &AnswerRequest {
+                question: "Are the trail boots waterproof?".to_string(),
+                url: Some(url.clone()),
+                ..AnswerRequest::default()
+            },
+            T0,
+        )
+        .await
+        .expect("creator resolves sync scrape by URL");
+    assert!(!by_url.refused);
+    assert_eq!(by_url.citations.len(), 1);
+    assert_eq!(by_url.citations[0].snapshot_id, snapshot_id);
+    assert_eq!(by_url.citations[0].url, url);
+    // Creator by snapshot id.
+    let by_id = jobs
+        .answer(
+            &creator,
+            &AnswerRequest {
+                question: "Are the trail boots waterproof?".to_string(),
+                snapshot_ids: vec![snapshot_id.clone()],
+                ..AnswerRequest::default()
+            },
+            T0,
+        )
+        .await
+        .expect("creator resolves sync scrape by id");
+    assert!(!by_id.refused);
+    assert_eq!(fake.calls(), 2);
+    // Foreign principal: indistinguishable not-found, by URL and
+    // by id, with zero provider spend on either attempt.
+    let foreign_url = jobs
+        .answer(
+            &foreign,
+            &AnswerRequest {
+                question: "Are the trail boots waterproof?".to_string(),
+                url: Some(url.clone()),
+                ..AnswerRequest::default()
+            },
+            T0,
+        )
+        .await
+        .expect_err("foreign answer by URL must be not-found");
+    assert!(
+        matches!(foreign_url, AnswerError::NotFound(_)),
+        "{foreign_url:?}"
+    );
+    let foreign_id = jobs
+        .answer(
+            &foreign,
+            &AnswerRequest {
+                question: "Are the trail boots waterproof?".to_string(),
+                snapshot_ids: vec![snapshot_id.clone()],
+                ..AnswerRequest::default()
+            },
+            T0,
+        )
+        .await
+        .expect_err("foreign answer by id must be not-found");
+    assert!(
+        matches!(foreign_id, AnswerError::NotFound(_)),
+        "{foreign_id:?}"
+    );
+    assert_eq!(fake.calls(), 2, "foreign attempts spend no provider calls");
+    // Recall: creator finds it (with the origin URL), foreign does not.
+    let recall_req = nyx_iface::RecallRequest {
+        query: "waterproof trail boots".to_string(),
+        limit: 20,
+        cursor: None,
+    };
+    let creator_recall = nyx_jobs::recall_text(
+        &*store,
+        &recall_req,
+        None,
+        nyx_jobs::recall_scope(&creator).as_deref(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        creator_recall
+            .hits
+            .iter()
+            .any(|h| h.snapshot_id == snapshot_id && h.url == url),
+        "{creator_recall:?}"
+    );
+    let foreign_recall = nyx_jobs::recall_text(
+        &*store,
+        &recall_req,
+        None,
+        nyx_jobs::recall_scope(&foreign).as_deref(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !foreign_recall
+            .hits
+            .iter()
+            .any(|h| h.snapshot_id == snapshot_id),
+        "{foreign_recall:?}"
+    );
+    // Owner (None scope) regression: resolves by URL as before.
+    let owner_by_url = jobs
+        .answer(
+            &owner,
+            &AnswerRequest {
+                question: "Are the trail boots waterproof?".to_string(),
+                url: Some(url.clone()),
+                ..AnswerRequest::default()
+            },
+            T0,
+        )
+        .await
+        .expect("owner resolves sync scrape by URL");
+    assert!(!owner_by_url.refused);
+    cleanup(&db);
+}
+
+/// P4R-1 regression: a sync scrape persisted WITHOUT a creator
+/// (the pre-v11/operator shape) stays owner-visible only — an
+/// agent principal gets not-found by id and an empty recall.
+#[tokio::test]
+async fn sync_scrape_without_creator_stays_owner_only() {
+    let (store, auth, jobs, fake, owner, db) = setup(
+        "syncowner",
+        FakeMode::Text("Waterproof [1].".to_string(), reported_usage()),
+    )
+    .await;
+    let agent = agent_with(
+        &auth,
+        &owner,
+        "sync-agent",
+        &["llm:egress"],
+        Budget::default(),
+    )
+    .await;
+    let snapshot_id = boots_snapshot(&store).await;
+    let err_foreign = jobs
+        .answer(
+            &agent,
+            &AnswerRequest {
+                question: "Are the trail boots waterproof?".to_string(),
+                snapshot_ids: vec![snapshot_id.clone()],
+                ..AnswerRequest::default()
+            },
+            T0,
+        )
+        .await
+        .expect_err("unattributed snapshot must be not-found for an agent");
+    assert!(matches!(err_foreign, AnswerError::NotFound(_)));
+    assert_eq!(fake.calls(), 0);
+    let owner_ok = jobs
+        .answer(
+            &owner,
+            &AnswerRequest {
+                question: "Are the trail boots waterproof?".to_string(),
+                snapshot_ids: vec![snapshot_id],
+                ..AnswerRequest::default()
+            },
+            T0,
+        )
+        .await
+        .expect("owner still resolves unattributed snapshot");
+    assert!(!owner_ok.refused);
+    cleanup(&db);
+}

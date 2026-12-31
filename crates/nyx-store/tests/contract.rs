@@ -699,8 +699,8 @@ async fn fresh_schema_version_is_current() {
                     .unwrap();
             assert_eq!(
                 versions,
-                vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-                "fresh SQLite DB must apply v1..=v10 in order"
+                vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+                "fresh SQLite DB must apply v1..=v11 in order"
             );
             for table in [
                 "vault_meta",
@@ -709,6 +709,7 @@ async fn fresh_schema_version_is_current() {
                 "profile_principals",
                 "recipe_versions",
                 "llm_usage",
+                "snapshot_origins",
             ] {
                 let name: Option<String> = sqlx::query_scalar(
                     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -727,13 +728,13 @@ async fn fresh_schema_version_is_current() {
                     .await
                     .unwrap();
             assert!(
-                versions.contains(&10),
-                "fresh Postgres DB must have applied v10: {versions:?}"
+                versions.contains(&11),
+                "fresh Postgres DB must have applied v11: {versions:?}"
             );
             assert_eq!(
                 versions.iter().max(),
-                Some(&10),
-                "v10 must be the current schema version: {versions:?}"
+                Some(&11),
+                "v11 must be the current schema version: {versions:?}"
             );
         }
     }
@@ -909,4 +910,121 @@ async fn sqlite_db_file_is_0600() {
     use std::os::unix::fs::PermissionsExt as _;
     let mode = std::fs::metadata(&db).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "state DB must be owner-only 0600");
+}
+
+/// v11 (Phase 4 Batch 0, P4R-1): sync-scrape origins. The creating
+/// principal sees the snapshot scoped (list + visibility + URL);
+/// a foreign principal does not (indistinguishable not-found
+/// inputs); the owner/unscoped caller sees everything. Identical
+/// bytes scraped by a second principal at a different URL keep
+/// both origins (content-addressed row shared, origins per
+/// principal).
+#[tokio::test]
+async fn snapshot_origins_scoped_visibility_and_url() {
+    let h = harness("origins").await;
+    let alice = uid("alice");
+    let bob = uid("bob");
+    let body = format!("<html><body>{}</body></html>", uid("page"));
+    let url_a = format!("https://{}/a", uid("host-a"));
+    let sid = h
+        .store
+        .put_snapshot_with_origin(
+            body.as_bytes(),
+            Some("text/html"),
+            Some(&alice),
+            Some(&url_a),
+            T0,
+        )
+        .await
+        .unwrap();
+    // Creator: visible by id, listed scoped, URL resolves.
+    assert!(h
+        .store
+        .snapshot_visible_to(Some(&alice), &sid)
+        .await
+        .unwrap());
+    let listed = h
+        .store
+        .list_recent_snapshots_scoped(Some(&alice), 10)
+        .await
+        .unwrap();
+    assert!(listed.iter().any(|r| r.snapshot_id == sid), "{listed:?}");
+    assert_eq!(
+        h.store
+            .snapshot_url_scoped(Some(&alice), &sid)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(url_a.as_str())
+    );
+    // Foreign principal: not visible, not listed, no URL.
+    assert!(!h.store.snapshot_visible_to(Some(&bob), &sid).await.unwrap());
+    let listed_bob = h
+        .store
+        .list_recent_snapshots_scoped(Some(&bob), 10)
+        .await
+        .unwrap();
+    assert!(!listed_bob.iter().any(|r| r.snapshot_id == sid));
+    assert_eq!(
+        h.store.snapshot_url_scoped(Some(&bob), &sid).await.unwrap(),
+        None
+    );
+    // Unscoped (owner) caller: visible + latest origin URL.
+    assert!(h.store.snapshot_visible_to(None, &sid).await.unwrap());
+    assert_eq!(
+        h.store
+            .snapshot_url_scoped(None, &sid)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(url_a.as_str())
+    );
+    // Same bytes, second principal, different URL: both origins live.
+    let url_b = format!("https://{}/b", uid("host-b"));
+    let sid_b = h
+        .store
+        .put_snapshot_with_origin(
+            body.as_bytes(),
+            Some("text/html"),
+            Some(&bob),
+            Some(&url_b),
+            T0 + 1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sid_b, sid, "content-addressed snapshot id shared");
+    assert!(h.store.snapshot_visible_to(Some(&bob), &sid).await.unwrap());
+    assert_eq!(
+        h.store
+            .snapshot_url_scoped(Some(&bob), &sid)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(url_b.as_str())
+    );
+    assert_eq!(
+        h.store
+            .snapshot_url_scoped(Some(&alice), &sid)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(url_a.as_str()),
+        "creator URL resolution is per-principal, never another principal's origin"
+    );
+    // Unattributed write stays owner-visible only.
+    let plain = h
+        .store
+        .put_snapshot_with_origin(b"plain-body", Some("text/plain"), None, None, T0 + 2)
+        .await
+        .unwrap();
+    assert!(!h
+        .store
+        .snapshot_visible_to(Some(&alice), &plain)
+        .await
+        .unwrap());
+    assert!(h.store.snapshot_visible_to(None, &plain).await.unwrap());
+    assert_eq!(
+        h.store.snapshot_url_scoped(None, &plain).await.unwrap(),
+        None
+    );
 }
