@@ -2498,8 +2498,87 @@ verdict and no exit language.
 
 ### Phase 3 exit declaration
 
-_Not declared. Arbitration follows Batch 6 evidence assembly._
+_Declared on 31 December 2026 — see §Phase 3 exit declaration —
+31 December 2026 immediately below._
 
+## Phase 3 exit declaration — 31 December 2026
+
+Phase 3 is declared exited on 31 December 2026 (= v1.0 per roadmap,
+subject to the publication gate below), criterion-by-criterion:
+
+1. **Deterministic extraction F1: MET on the frozen suite as
+   defined** — `f1-definition-v1`, 60 targets frozen at `11834fb`
+   before scoring; micro F1 1.0 (245 TP / 0 FP / 0 FN), invented
+   fields 0, double-run determinism true; restated verbatim at
+   Batch 6 head (run 52651830076@`fa0449a`). Honest bound carried
+   verbatim: hand-authored label-explicit fixtures, not wild-web
+   pages; this evidences criterion 1 on the frozen suite as defined.
+2. **Session soak: MET WITH RESIDUAL** — segmented campaign run
+   52652834231@`fa0449a`: 6×4h segments all PASS (`verdict.reasons`
+   empty), measured workload 86,440.561s (24.011h), 138,474
+   sessions/cycles completed, 0 failed, 974,846 actions, 1,372
+   crashes injected = 1,372 recoveries ok = 1,372 gap assertions ok;
+   RSS slope ≤0.008955 MiB/min (<1.0 budget), growth ≤3.503 MiB
+   (<256), FD growth ≤+5.8 (<+64/segment), descendants returned to
+   baseline count. Residual: pre-registered descendant-RSS wording
+   "final (last-5 mean) ≤ baseline+512MiB" vs harness
+   drained-final-sample measurement (0.570–0.852 MiB growth;
+   5-drained-sample mean not recoverable — drain poll breaks on
+   first drained iteration; literal last-5 rows are
+   workload-contaminated 2,413–3,868 MiB with 13–49 live
+   descendants) — recorded both ways, wording discrepancy only, no
+   budget moved post-hoc. Segmented phrasing mandatory: fresh
+   process+temp DB per segment with cumulative carry — never
+   "uninterrupted 24h process".
+3. **Golden determinism: MET** — run 52584498774: 12/12 pages
+   snapshot-hash equal AND downstream byte-equal across exact pinned
+   pair 159.0.8154.59 + 159.0.8154.33 (sha256-asserted in CI);
+   screenshot hashes diagnostic-only per pre-registration.
+4. **30-second demo: MET WITH RESIDUALS** — hermetic leg run
+   52651825150@`fa0449a`: local `nyx-py` wheel into fresh venv +
+   CI-built `nyx` binary via `NYX_BINARY` + stdio MCP + labelled
+   stub LLM; MCP-launch→answer 0.039s (≤30s), citation [1] binds to
+   scrape snapshot sha256:21de0cd2…581f4, `llm_usage` reported
+   (133+9=142). Residuals: (a) Claude Code real-client leg
+   OUTSTANDING (binary absent, no API key in checking environment;
+   nothing fabricated or substituted); (b) published-install leg
+   R11-GATED (trademark clearance outstanding, owner gate) —
+   local-wheel green is NOT a shipped `pip install nyx` claim;
+   decided name is `nyx-py` (import `nyx`).
+
+Security sign-off: **YES** for the Batch 6 evidence pack excluding
+the soak verdict at review time (`security-batch6-delta.md` FINAL),
+the soak verdict subsequently collected per its §8 checklist and
+incorporated above; Batch 5 YES (`security-batch5-delta.md`) and
+Batch 1 Gate B PASS incorporated by reference.
+
+QA sign-offs: `qa-batch6-delta.md` (interim accurate, soak pending
+at review) + `qa-batch5-delta.md` (technical gate clears)
+incorporated by reference; soak artefacts independently recomputed
+during collection (segment deltas sum to cumulative; carry state
+matches; RSS/FD recomputed from `samples.jsonl` match harness
+verdicts).
+
+Carried residuals incorporated by reference: R1 WebRTC-UDP
+containment environment-incapable, `network_isolated=false` +
+TCP-only non-claim stands; R4 audit rotation race documented; R5
+real-user U11 outstanding (owner, pre-launch blocker — Phase 2
+criterion 1 UNMET carried); R7 store bottleneck carried measured
+(192.82pps median at `42da35a`, 91–94% top-level store share); R8
+WSL2 boundary untouched/untriggered; R9 corpus boundaries incl.
+answer-by-URL sync-scrape gap (fail-closed, snapshot-id path is
+v1); R10 accepted tradeoffs incl. carried QA smallest-fixes still
+open (redirect wire test, transport egress tests, refusal boundary,
+settle-upward assert, ticket failing-sink/second-socket/pixel
+tests); R11 publication gate; R12 screencast partial-pass verbatim
+(≥60 bar failed in-log, envelope-only claim, max fps unmeasured).
+
+This declaration does **NOT** flip anything public-facing beyond
+current visibility (repo already public per owner); publication
+(PyPI `nyx-py` / npm `@nyx-js/sdk` / crates `nyx-*` / Docker
+`shinzero/nyx`) remains gated on professional trademark clearance;
+v1.0 = Phase 3 exit per `product-spec.md` §8 with that gate
+outstanding. F-1 stands: no public recipe import surface (v2).
 
 ## Appendix — Chief arbitration (16 December 2026)
 
