@@ -561,12 +561,12 @@ name + run ID + job + commit SHA, linked from the batch status entry.
   (local-wheel demo green; published install gated on R11 — never worded
   as shipped).
 
-## Phase 3 exit-evidence table (Batch 6: rows 1/3/4 complete; row 2 in progress)
+## Phase 3 exit-evidence table (Batch 6 evidence complete; chief arbitrates)
 
 | # | Roadmap criterion (verbatim core) | Evidence required | CI run(s) / artefact | Verdict |
 |---|---|---|---|---|
 | 1 | Deterministic extraction F1 ≥ 0.95 on the 60-target suite with zero invented fields | `bench-exit.yml` scored run over the frozen 60-target corpus (manifest hashed before scoring, R6); F1 + invented-field count + held-out split reported | `bench-exit.yml` dispatch `only=f1-suite` run [52651830076](https://github.com/20Youssef10/nyx/actions/runs/52651830076) @ `fa0449a` (job `f1-suite` 162938705332), artefact `nyxbench-f1-suite-52651830076`: 60 targets, micro precision/recall/F1 **1.000000 / 1.000000 / 1.000000**, macro F1 1.000000, **invented fields 0**, tp/fp/fn = 245/0/0, determinism double-run identical: yes. Suite untouched (no re-score favouring). | **Met** on the numbers (chief arbitrates exit) |
-| 2 | Session soak: 24h with context recycling, leak budgets held, crash-replay verified | 24h soak dispatch artefact against pre-registered leak budgets; recycling + crash-replay checks inside the soak; RSS/slope numbers stated | **Segmented campaign in progress:** `session-soak.yml` scored run [52652834231](https://github.com/20Youssef10/nyx/actions/runs/52652834231) @ `fa0449a`, dispatched 2026-12-30T01:14:46Z (build job 162942024768; segment jobs chain sequentially thereafter). Preceding plumbing smoke (non-evidence): run 52584412585, 6×60 s segments, carry proven. See Batch 6 outcomes below. | **IN PROGRESS** — no verdict before data exists |
+| 2 | Session soak: 24h with context recycling, leak budgets held, crash-replay verified | 24h soak dispatch artefact against pre-registered leak budgets; recycling + crash-replay checks inside the soak; RSS/slope numbers stated | `session-soak.yml` scored run [52652834231](https://github.com/20Youssef10/nyx/actions/runs/52652834231) @ `fa0449a`, dispatched 2026-12-30T01:14:46Z: build job 162942024768 success; segment jobs 162945373859, 163051794377, 163164523194, 163294656813, 163440845066, 163580889397 all `success`; artefacts `session-soak-segment-{0..5}-52652834231` + `session-soak-state-{0..5}-52652834231`: **138,474 sessions created / cycles completed, 0 failed; 974,846 actions** (navigate 276,948; click/extract/fill/list/wait_for 138,474 each; screenshot 5,528); **1,372 crashes injected = 1,372 recoveries ok = 1,372 gap assertions ok**; every harness segment verdict PASS (`verdict.reasons` empty). Segmented campaign (fresh process + fresh temporary DB per segment, cumulative counters + `samples.jsonl` carried by artefact): measured workload **86,440.561 s (24.011 h)** over 6×14,400 s segments, wall-clock 2026-12-30T01:21:59Z→2026-12-31T01:24:43Z with 35 s total inter-segment gaps. Per-segment budgets and the descendant-RSS wording residual: see Batch 6 final outcome (31 Dec 2026) below. Preceding plumbing smoke (non-evidence): run 52584412585, 6×60 s segments, carry proven. | **Met with residual** (chief arbitrates exit; residual = descendant-RSS last-5-mean wording vs drained-final-sample measurement — see final outcome) |
 | 3 | Golden determinism holds for render-path artefacts given identical snapshot bytes, across pinned Chromium versions | Replay diff report over the pinned version set recorded at Batch 6 entry; identical-input hashes, empty diffs | `golden-determinism.yml` run [52584498774](https://github.com/20Youssef10/nyx/actions/runs/52584498774) @ `27635d6` (golden-affecting code unchanged at `fa0449a`), artefact `golden-replay-52584498774` (`diff-report.json`): exact versions `159.0.8154.59` + `159.0.8154.33` (sha256 asserted in CI; `--version` recorded per binary), 12/12 pages snapshot-hash equal **and** downstream byte-equal. Screenshot hashes diagnostic-only. | **Met** (chief arbitrates exit) |
 | 4 | 30-second demo ships: `pip install nyx` → Claude Code + Nyx stdio MCP → cited answer about a docs site; recorded, reproducible on a clean machine | Demo script + transcript; clean-machine reproduction; local-wheel install leg per R11 (publish leg recorded gated, not shipped) | Hermetic leg: `demo.yml` run [52651825150](https://github.com/20Youssef10/nyx/actions/runs/52651825150) @ `fa0449a`, artefact `demo-transcript-52651825150`: MCP-launch→answer **0.039 s** (≤30 s), citation [1] = scrape snapshot `sha256:21de0cd2…581f4`, `llm_usage` reported (133+9=142, stub). Assets + clean-machine steps: `docs/phase3/demo/`. Claude Code leg: **outstanding** (binary absent in this environment; see Batch 6 outcomes). Publish leg: **R11-gated, not shipped**. | **Met with residuals** (hermetic leg complete; Claude Code real-client leg outstanding; publish leg gated on R11) |
 
@@ -2158,7 +2158,7 @@ verdict and no exit language.
   labelled exactly that — a segmented campaign totalling ≥24 h of
   workload — **never “uninterrupted 24h process”**.
 
-#### Batch 6 outcomes — interim (30 December 2026; soak campaign running)
+#### Batch 6 outcomes — interim (30 December 2026; soak campaign running — interim snapshot, superseded by the Batch 6 final outcome of 31 December 2026 below)
 
 > **No Phase 3 exit is declared here.** This batch assembles evidence;
 > the chief arbitrates after the Batch 6 security/QA delta reviews
@@ -2273,14 +2273,21 @@ verdict and no exit language.
    evidence complete — suggested wording: Met.** Run 52651830076 @
    `fa0449a`: F1 1.000000, invented 0, 245/0/0 over the frozen
    60-target suite. No residual on this criterion.
-2. **Session soak (criterion 2): IN PROGRESS — no suggested verdict
-   wording yet.** Segmented campaign run 52652834231 @ `fa0449a`
-   (6×4 h workload, pre-registered budgets from `6edcdd6`, dispatched
-   2026-12-30T01:14:46Z, expected completion 2026-12-31
-   ~01:30–04:00Z). Suggested residual wording only after segment
-   artefacts land: either “Met” (all segments pass budgets) or
-   “Unmet/met-with-residual with the numbers” per segment verdicts —
-   recorded, never re-scored.
+2. **Session soak (criterion 2): evidence complete — suggested
+   wording: Met with residual.** Segmented campaign run
+   52652834231 @ `fa0449a` completed 2026-12-31T01:24:43Z: all six
+   segment jobs `success`, every harness segment verdict PASS
+   (`verdict.reasons` empty); cumulative 138,474 sessions / 138,474
+   completed cycles / 0 failed, 974,846 actions, 1,372 crashes =
+   1,372 recoveries = 1,372 gap-ok (whole-campaign minima exceeded;
+   per-segment table and minima check in the Batch 6 final outcome
+   below). Residual: the pre-registered descendant-RSS wording
+   (“final (last-5 mean)”) vs the harness’s drained-final-sample
+   measurement — both sets of numbers, and the single-drained-sample
+   limitation, are stated plainly in the final outcome for the
+   chief’s arbitration. Segmented campaign only (fresh process +
+   fresh temporary DB per segment, cumulative counters/samples
+   carried by artefact) — never an uninterrupted 24 h process.
 3. **Golden determinism (criterion 3): evidence complete — suggested
    wording: Met.** Run 52584498774: 12/12 pages equal at snapshot and
    downstream layers across `159.0.8154.59` + `159.0.8154.33`;
@@ -2344,9 +2351,150 @@ verdict and no exit language.
   Batch 6: none** — bench-harness suites, demo assets and workflows
   only; `just gen` clean at `fa0449a` (rust.yml gen job success), so
   no migration notes arise.
-- **Gates still owed:** Batch 6 security delta review + QA closeout
-  records under `docs/phase3/reviews/` (chief-briefed separately;
-  not pre-written here). No sign-off, no arbitration pack.
+- **Gates (updated 31 Dec 2026):** Batch 6 security delta review
+  (`security-batch6-delta.md`, FINAL YES excluding the then-pending
+  soak verdict) and QA delta (`qa-batch6-delta.md`, interim
+  accurate, soak verdict pending data) are committed at `195dc26`.
+  The soak verdict they deferred is collected in the final outcome
+  below. **CHANGELOG:** still absent (rechecked 31 Dec 2026); none
+  created.
+
+#### Batch 6 final outcome — soak verdict (31 December 2026)
+
+> **No Phase 3 exit is declared here. Pack complete for chief
+> arbitration.** This subsection collects the scored soak data
+> deferred by the interim outcomes above and by the Batch 6
+> security/QA gates. Pre-registered budgets, version set and
+> wording (`6edcdd6`) are unchanged; nothing below re-scores or
+> re-runs any segment.
+
+- **Campaign.** Scored run
+  [52652834231](https://github.com/20Youssef10/nyx/actions/runs/52652834231)
+  @ `fa0449a` (`workflow_dispatch` 2026-12-30T01:14:46Z) completed
+  `success` 2026-12-31T01:24:43Z: build job 162942024768, then six
+  sequential segment jobs, all `success`. Artefacts:
+  `session-soak-segment-{0..5}-52652834231` (each `counters.json` +
+  `samples.jsonl` + `state.json` + `methodology.md`) and carry
+  artefacts `session-soak-state-{0..5}-52652834231`. This was a
+  **segmented campaign**: fresh process + fresh temporary DB per
+  segment, with cumulative counters and `samples.jsonl` carried by
+  artefact between segments — never an uninterrupted 24 h process.
+  Wall-clock segment 0 start (2026-12-30T01:21:59Z) to segment 5 end
+  (2026-12-31T01:24:43Z) is 86,564 s; inter-segment gaps total 35 s
+  (6 s, 6 s, 8 s, 8 s, 7 s). Measured workload summed from the
+  artefacts is **86,440.561 s (24.011 h)** over the 6×14,400 s
+  requested segments. Independently recomputed from the downloaded
+  artefacts: per-segment deltas sum to the cumulative state at
+  every segment, each carry artefact’s `state.json` matches its
+  segment artefact, and post-warmup RSS slope/growth and FD growth
+  recomputed from `samples.jsonl` match the harness `verdict`
+  fields.
+- **Per-segment results** (harness verdict verbatim:
+  `pass=true`, `reasons=[]` on all six; budgets in each
+  `counters.json` are the pre-registered constants):
+
+  | Seg | Job | Job wall-clock (UTC) / duration | Sessions / cycles completed (attempted/failed) | Actions | Crashes = recoveries = gap-ok | RSS slope MiB/min (<1.0) | RSS growth MiB (<256) | FD growth (<+64) | Descendants final (baseline) | Descendant RSS growth, drained final sample MiB (≤512) | Verdict |
+  |---|---|---|---|---|---|---|---|---|---|---|---|
+  | 0 | 162945373859 | 01:21:59Z→05:22:27Z / 14,428 s | 29,927 (29,927/0) | 210,684 | 296 | 0.005558 | 2.816 | −25.8 | 1 (1) | 0.824 | PASS |
+  | 1 | 163051794377 | 05:22:33Z→09:22:52Z / 14,419 s | 22,192 (22,192/0) | 156,229 | 220 | 0.004089 | 3.475 | −27.2 | 1 (1) | 0.570 | PASS |
+  | 2 | 163164523194 | 09:22:58Z→13:23:15Z / 14,417 s | 24,049 (24,049/0) | 169,304 | 240 | 0.006073 | 2.780 | −4.0 | 1 (1) | 0.816 | PASS |
+  | 3 | 163294656813 | 13:23:23Z→17:23:43Z / 14,420 s | 19,553 (19,553/0) | 137,651 | 192 | 0.008955 | 3.503 | −0.2 | 1 (1) | 0.816 | PASS |
+  | 4 | 163440845066 | 17:23:51Z→21:24:16Z / 14,425 s | 19,699 (19,699/0) | 138,679 | 196 | 0.006150 | 3.214 | −33.8 | 1 (1) | 0.816 | PASS |
+  | 5 | 163580889397 | 21:24:23Z→2026-12-31T01:24:43Z / 14,420 s | 23,054 (23,054/0) | 162,299 | 228 | 0.007726 | 3.285 | +5.8 | 1 (1) | 0.852 | PASS |
+
+  Dates are 30 December 2026 for segments 0–4 and segment 5 start;
+  segment 5 ends 31 December 2026. Descendant baseline count is 1
+  on every segment; baseline descendant RSS is 20.40–20.55 MiB.
+- **Whole-campaign minima check** (pre-registered threshold vs
+  observed in the final cumulative `state.json`; minima were
+  chief-collection items, not machine-enforced by segment
+  verdicts):
+
+  | Metric | Pre-registered threshold | Observed | Result |
+  |---|---|---|---|
+  | Sessions created | ≥5,000 | 138,474 | Pass |
+  | Cycles completed | ≥5,000 | 138,474 (attempted 138,474) | Pass |
+  | Actions (summed by kind) | ≥30,000 | 974,846 (navigate 276,948; click, extract, fill, list, wait_for 138,474 each; screenshot 5,528) | Pass |
+  | Crash injections each followed by successful recovery | ≥24 | 1,372 injected, 1,372 recoveries ok | Pass |
+  | Per-segment sessions | ≥500 | minimum segment 19,553 | Pass |
+  | Per-segment crash-recoveries | ≥4 | minimum segment 192 | Pass |
+  | Cycle failure rate | ≤1% of attempted | 0 / 138,474 = 0% (every segment 0) | Pass |
+  | Total workload | ≥24 h across 6×4 h segments | 86,440.561 s measured (24.011 h) | Pass (segmented) |
+
+- **Crash-replay verification at soak scale.** Every injected
+  crash recovered: per segment and cumulatively
+  `crashes_injected` = `recoveries_ok` = `gap_assertions_ok`
+  (296/220/240/192/196/228 per segment; 1,372 total), with
+  `cycles_failed` 0 throughout. In the harness each recovery goes
+  through the real `crash_session`/`recover_session` service APIs
+  and asserts `fill` is present in `report.gaps` and absent from
+  `report.replayed_kinds`; a failed assertion errors the cycle and
+  would count as a cycle failure. The uploaded artefacts record
+  **counts only** (`segment_delta`/`cumulative_state` fields above
+  and cumulative sample counters) — no per-recovery journal or
+  `replayed_kinds` rows are in the artefacts, so safe-action replay
+  is evidenced by 1,372 successful `recover_session` returns plus
+  the gap/count equality, not by per-action replay rows. The soak
+  workload exercises `fill` (harmless literal) as the replay-gap
+  kind; it sends no `evaluate` action, so `evaluate`/credential-row
+  gap behaviour rests on the Batch 1 service contract evidence,
+  not on soak actions.
+- **Wording-vs-implementation discrepancies (stated plainly, both
+  ways).** (i) *Descendant RSS:* the pre-registration words the
+  budget as “final (last-5 mean) ≤ baseline + 512 MiB”; the harness
+  judges the **last sample**, which is the single drained sample
+  recorded after the ≤60 s drain poll (the poll breaks on the
+  first drained iteration, so exactly one drained sample per
+  segment exists in the artefacts and a five-drained-sample mean
+  is not recoverable from them). Drained-final growth is
+  0.570–0.852 MiB per segment (table above). Taken literally as
+  the mean of the last five `samples.jsonl` rows, growth would be
+  2,803.20 / 2,791.59 / 2,413.31 / 3,867.70 / 2,817.87 /
+  3,710.70 MiB for segments 0–5 — because those rows include
+  pre-stop workload samples with 13–49 live browser descendants,
+  not drained-state samples. The descendant-**count** budget
+  (“final drained sample ≤ baseline + 2”) is met on both readings’
+  intended terms: final drained count 1 = baseline on every
+  segment. This is security residual (ii); it is the residual on
+  the criterion-2 recommendation below. (ii) *Action counting* is
+  attempt-side (counted before the `act()` call) and *crash
+  cadence* keys on attempted cycles where the pre-registration
+  says completed cycles; with 0 failed cycles attempted =
+  completed = 138,474, both have zero numeric effect on these
+  totals (any non-`ok` action result would have failed its cycle).
+- **Criterion 2 — recommended wording: Met with residual.**
+  All six segments completed with harness PASS verdicts,
+  per-segment budgets held (max RSS slope 0.008955 MiB/min < 1.0;
+  max growth 3.503 MiB < 256; max FD growth +5.8 < +64;
+  descendants returned to baseline count and +0.852 MiB maximum
+  drained RSS growth), whole-campaign minima exceeded by an order
+  of magnitude or more, and crash-replay verified at count level
+  over 1,372 recoveries. The residual is discrepancy (i) above
+  (descendant-RSS last-5-mean wording vs drained-final-sample
+  measurement, with only one drained sample recorded per segment),
+  read with security residual (ii). Rows 1/3/4 are unchanged and
+  remain as recorded in the interim outcomes (F1 245/0/0 invented
+  0, run 52651830076; golden 12/12, run 52584498774; demo
+  met-with-residuals, run 52651825150, Claude Code leg outstanding,
+  publish leg R11-gated).
+- **Residuals restated by reference** (accuracy over completeness;
+  full text in the interim residuals block above): R1
+  env-incapable/non-claim stands; R4 rotation race unchanged; R5
+  owner U11 pre-launch blocker outstanding; R7 carried measured;
+  R8 WSL2 boundary untriggered; R9 boundaries incl. the
+  answer-by-URL sync-scrape gap (security residual i — fail-closed
+  product gap, not closed by the demo fix); R10 accepted tradeoffs
+  incl. the still-open Batch 4/5 QA smallest fixes (redirect wire
+  test, transport egress tests, refusal boundary, settle-upward
+  assert, ticket failing-sink/second-socket/pixel tests — none
+  claimed fixed); R11 publication gate (trademark clearance
+  outstanding; nothing published); R12 partial-pass wording
+  verbatim in the interim block above; security residual (iii)
+  demo legs outstanding by record (Claude Code real-client and
+  published-install). QA Batch 6 smallest items: segment verdicts
+  are recorded verbatim above (done here; no segment was re-run);
+  the optional `--no-index` wheel-leg note remains open. Schema/API
+  changes in Batch 6: none (no code changes in this close-out).
 
 ### Phase 3 exit declaration
 
