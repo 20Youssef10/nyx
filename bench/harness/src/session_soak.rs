@@ -56,8 +56,19 @@ pub const SESSION_SOAK_SAMPLE_INTERVAL_SECS: u64 = 10;
 pub const SESSION_SOAK_MAX_FD_GROWTH: f64 = 64.0;
 /// Browser descendant count must return to ≤ baseline + this tolerance.
 pub const SESSION_SOAK_DESCENDANT_TOLERANCE: u64 = 2;
-/// Summed descendant RSS growth bound vs baseline (MiB).
+/// Summed descendant RSS growth bound vs baseline (MiB), judged on
+/// the mean descendant RSS over drained samples only (P4R-2,
+/// Phase 4 Batch 0: five drained samples collected by the drain
+/// poll at segment end; workload samples with live descendants
+/// never enter the statistic).
 pub const SESSION_SOAK_MAX_DESCENDANT_RSS_GROWTH_MIB: f64 = 512.0;
+/// Drained samples the drain poll retains before the segment ends
+/// (consecutive polls at/below baseline + tolerance). Fewer than
+/// five is honestly recorded (`descendant_rss_n`) when the drain
+/// deadline fires first.
+pub const SESSION_SOAK_DRAINED_SAMPLES_REQUIRED: usize = 5;
+/// Drain-poll cadence (seconds).
+pub const SESSION_SOAK_DRAIN_POLL_INTERVAL_SECS: u64 = 5;
 /// Minimum sessions created per (scored) segment.
 pub const SESSION_SOAK_MIN_SESSIONS_PER_SEGMENT: u64 = 500;
 /// Minimum successful crash-recoveries per (scored) segment.
@@ -201,6 +212,9 @@ pub struct SoakSampleRow {
     pub fd_count: Option<u64>,
     pub descendant_count: u64,
     pub descendant_rss_mib: Option<f64>,
+    /// Drain-poll sample taken at/below baseline + tolerance
+    /// (segment end only; workload samples are never `drained`).
+    pub drained: bool,
     pub sessions_created_cumulative: u64,
     pub cycles_completed_cumulative: u64,
     pub crashes_cumulative: u64,
@@ -222,6 +236,13 @@ pub struct SegmentVerdict {
     pub descendant_final: Option<u64>,
     pub descendant_rss_baseline_mib: Option<f64>,
     pub descendant_rss_growth_mib: Option<f64>,
+    /// Drain-poll samples at/below baseline + tolerance.
+    pub drained_samples: usize,
+    /// Mean descendant RSS (MiB) over drained samples only.
+    pub descendant_rss_drained_mean_mib: Option<f64>,
+    /// Drained samples that carried an RSS value (the `n` behind
+    /// `descendant_rss_drained_mean_mib`; five on a completed drain).
+    pub descendant_rss_n: usize,
 }
 
 /// Least-squares slope over `(x, y)` points; `None` with <2 points or a
@@ -280,8 +301,25 @@ pub fn evaluate_segment_verdict(
     let fd_growth = head_tail_growth(&fd_vals);
 
     let descendant_final = samples.last().map(|s| s.descendant_count);
-    let descendant_rss_growth = match (baseline_descendant_rss_mib, samples.last()) {
-        (Some(base), Some(last)) => last.descendant_rss_mib.map(|final_rss| final_rss - base),
+    // P4R-2: descendant RSS is judged on the mean over drained
+    // samples only (drain-poll rows flagged `drained`), never on
+    // the final row or on workload-contaminated literal last-5
+    // rows. The number of drained samples is recorded honestly;
+    // a drain that timed out before five yields n < 5 here.
+    let drained_rss: Vec<f64> = samples
+        .iter()
+        .filter(|s| s.drained)
+        .filter_map(|s| s.descendant_rss_mib)
+        .collect();
+    let drained_samples = samples.iter().filter(|s| s.drained).count();
+    let descendant_rss_drained_mean_mib = if drained_rss.is_empty() {
+        None
+    } else {
+        Some(drained_rss.iter().sum::<f64>() / drained_rss.len() as f64)
+    };
+    let descendant_rss_growth = match (baseline_descendant_rss_mib, descendant_rss_drained_mean_mib)
+    {
+        (Some(base), Some(mean)) => Some(mean - base),
         _ => None,
     };
 
@@ -332,6 +370,12 @@ pub fn evaluate_segment_verdict(
             SESSION_SOAK_DESCENDANT_TOLERANCE
         )),
         None => reasons.push("no samples recorded (descendant return unverifiable)".to_string()),
+    }
+    if baseline_descendant_rss_mib.is_some() && drained_samples == 0 {
+        reasons.push(
+            "no drained samples recorded (descendant RSS unverifiable; drain poll never reached baseline + tolerance)"
+                .to_string(),
+        );
     }
     match descendant_rss_growth {
         Some(g) if g < SESSION_SOAK_MAX_DESCENDANT_RSS_GROWTH_MIB => {}
@@ -387,6 +431,9 @@ pub fn evaluate_segment_verdict(
         descendant_final,
         descendant_rss_baseline_mib: baseline_descendant_rss_mib,
         descendant_rss_growth_mib: descendant_rss_growth,
+        drained_samples,
+        descendant_rss_drained_mean_mib,
+        descendant_rss_n: drained_rss.len(),
     }
 }
 
@@ -898,6 +945,7 @@ pub async fn run_session_soak(p: &SessionSoakParams) -> Result<i32, String> {
                 fd_count: self_fd_count(),
                 descendant_count: desc_count,
                 descendant_rss_mib: desc_rss,
+                drained: false,
                 sessions_created_cumulative: cumulative.sessions_created + snap.sessions_created,
                 cycles_completed_cumulative: cumulative.cycles_completed + snap.cycles_completed,
                 crashes_cumulative: cumulative.crashes_injected + snap.crashes_injected,
@@ -913,8 +961,13 @@ pub async fn run_session_soak(p: &SessionSoakParams) -> Result<i32, String> {
         let _ = handle.await;
     }
 
-    // Drain poll (≤60 s): descendant count must return to baseline + tol.
+    // Drain poll (≤60 s, every 5 s): retain SESSION_SOAK_DRAINED_SAMPLES_REQUIRED
+    // consecutive drained samples (descendant count at/below baseline + tol)
+    // before ending the segment (P4R-2). If the deadline fires first,
+    // whatever drained samples exist are recorded honestly (verdict
+    // `drained_samples` / `descendant_rss_n` fields carry the count).
     let drain_deadline = Instant::now() + Duration::from_secs(60);
+    let mut consecutive_drained = 0usize;
     loop {
         let (desc_count, desc_rss) = descendant_stats();
         let snap = counters.lock().await.clone();
@@ -925,18 +978,26 @@ pub async fn run_session_soak(p: &SessionSoakParams) -> Result<i32, String> {
             fd_count: self_fd_count(),
             descendant_count: desc_count,
             descendant_rss_mib: desc_rss,
+            drained: desc_count <= baseline_descendants + SESSION_SOAK_DESCENDANT_TOLERANCE,
             sessions_created_cumulative: cumulative.sessions_created + snap.sessions_created,
             cycles_completed_cumulative: cumulative.cycles_completed + snap.cycles_completed,
             crashes_cumulative: cumulative.crashes_injected + snap.crashes_injected,
             recoveries_cumulative: cumulative.recoveries_ok + snap.recoveries_ok,
         };
-        let drained = desc_count <= baseline_descendants + SESSION_SOAK_DESCENDANT_TOLERANCE;
+        let drained = row.drained;
         append_sample(&samples_path, &row)?;
         samples.push(row);
-        if drained || Instant::now() >= drain_deadline {
+        if drained {
+            consecutive_drained += 1;
+        } else {
+            consecutive_drained = 0;
+        }
+        if consecutive_drained >= SESSION_SOAK_DRAINED_SAMPLES_REQUIRED
+            || Instant::now() >= drain_deadline
+        {
             break;
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(SESSION_SOAK_DRAIN_POLL_INTERVAL_SECS)).await;
     }
 
     let delta = counters.lock().await.clone();
@@ -971,6 +1032,8 @@ pub async fn run_session_soak(p: &SessionSoakParams) -> Result<i32, String> {
             "max_fd_growth_per_segment": SESSION_SOAK_MAX_FD_GROWTH,
             "descendant_tolerance": SESSION_SOAK_DESCENDANT_TOLERANCE,
             "max_descendant_rss_growth_mib": SESSION_SOAK_MAX_DESCENDANT_RSS_GROWTH_MIB,
+            "drained_samples_required": SESSION_SOAK_DRAINED_SAMPLES_REQUIRED,
+            "descendant_rss_statistic": "mean descendant RSS over drained samples only (drain-poll rows at/below baseline + tolerance), minus baseline; n recorded as descendant_rss_n",
             "min_sessions_per_segment": SESSION_SOAK_MIN_SESSIONS_PER_SEGMENT,
             "min_recoveries_per_segment": SESSION_SOAK_MIN_RECOVERIES_PER_SEGMENT,
             "max_failure_rate": SESSION_SOAK_MAX_FAILURE_RATE,
@@ -1006,14 +1069,14 @@ pub async fn run_session_soak(p: &SessionSoakParams) -> Result<i32, String> {
          cumulative counters.\n\n\
          Budgets (pre-registered 29 Dec 2026, docs/phase3/PHASE3.md Batch 6 entry): slope < {slope} \
          MiB/min, growth < {growth} MiB (60s warmup exclusion), FD growth < {fd} per segment, \
-         descendants return to baseline +{tol}, descendant RSS growth < {drrss} MiB, ≥{minsess} \
+         descendants return to baseline +{tol}, descendant RSS growth < {drrss} MiB judged on the mean over drained samples only (five consecutive drain-poll samples at/below baseline +{tol} retained at segment end; workload samples with live descendants never enter the statistic; the drained count n is recorded in the verdict), ≥{minsess} \
          sessions and ≥{minrec} recoveries per segment, failure rate ≤ {maxfail}.\n\n\
          ## Verdict: {verdict_word}\n\n\
          - rss slope (MiB/min): {slope_obs:?}\n\
          - rss growth (MiB): {growth_obs:?}\n\
          - fd growth: {fd_obs:?}\n\
          - descendants: baseline {dbase}, final {dfinal:?}\n\
-         - descendant rss growth (MiB): {drss_obs:?}\n\
+         - descendant rss growth (MiB, drained-mean − baseline): {drss_obs:?} (drained mean {drss_mean:?} MiB over n={drss_n} drained samples; {drained} drained samples recorded)\n\
          - sessions created (segment): {sess}\n\
          - cycles attempted/completed/failed (segment): {att}/{comp}/{fail}\n\
          - crashes injected / recoveries ok / gap assertions ok (segment): {crash}/{rec}/{gap}\n\
@@ -1041,6 +1104,9 @@ pub async fn run_session_soak(p: &SessionSoakParams) -> Result<i32, String> {
         dbase = verdict.descendant_baseline,
         dfinal = verdict.descendant_final,
         drss_obs = verdict.descendant_rss_growth_mib,
+        drss_mean = verdict.descendant_rss_drained_mean_mib,
+        drss_n = verdict.descendant_rss_n,
+        drained = verdict.drained_samples,
         sess = delta.sessions_created,
         att = delta.cycles_attempted,
         comp = delta.cycles_completed,
@@ -1087,6 +1153,8 @@ mod tests {
             fd_count: Some(fd),
             descendant_count: descendants,
             descendant_rss_mib: Some(300.0),
+            // Tests use baseline 1 + tolerance 2: rows at/below 3 count drained.
+            drained: descendants <= 3,
             sessions_created_cumulative: 0,
             cycles_completed_cumulative: 0,
             crashes_cumulative: 0,
@@ -1208,6 +1276,60 @@ mod tests {
         );
         assert!(
             v.reasons.iter().any(|r| r.contains("descendant")),
+            "{:?}",
+            v.reasons
+        );
+    }
+
+    #[test]
+    fn descendant_rss_judged_on_drained_mean_only() {
+        // P4R-2: literal last rows are workload-contaminated
+        // (live descendants, huge RSS) and must not enter the
+        // statistic; only drained rows count, by mean.
+        let mut samples = flat_samples();
+        // Trailing workload rows: not drained, enormous RSS.
+        for i in 0..5 {
+            let mut r = row(200.0 + i as f64 * 10.0, 100.0, 50, 40);
+            r.descendant_rss_mib = Some(3000.0);
+            r.drained = false;
+            samples.push(r);
+        }
+        // Five drained rows at the segment end, RSS 310..350.
+        for i in 0..5 {
+            let mut r = row(260.0 + i as f64 * 10.0, 100.0, 50, 1);
+            r.descendant_rss_mib = Some(310.0 + i as f64 * 10.0);
+            r.drained = true;
+            samples.push(r);
+        }
+        let v = evaluate_segment_verdict(&samples, 1, Some(300.0), &passing_delta());
+        assert!(v.pass, "reasons: {:?}", v.reasons);
+        assert_eq!(
+            v.descendant_rss_n, 25,
+            "20 flat drained rows + 5 drain rows"
+        );
+        let mean = v.descendant_rss_drained_mean_mib.unwrap();
+        let expected = (20.0 * 300.0 + (310.0 + 320.0 + 330.0 + 340.0 + 350.0)) / 25.0;
+        assert!((mean - expected).abs() < 1e-9, "{mean} vs {expected}");
+        assert!((v.descendant_rss_growth_mib.unwrap() - (expected - 300.0)).abs() < 1e-9);
+        assert!(v.drained_samples >= 5);
+    }
+
+    #[test]
+    fn descendant_rss_timeout_records_fewer_drained_and_growth_unverifiable() {
+        // Drain never reached baseline + tolerance: no drained
+        // rows, RSS growth recorded as unverifiable (a reason),
+        // not silently passed on a contaminated final row.
+        let mut samples = flat_samples();
+        for s in samples.iter_mut() {
+            s.drained = false;
+        }
+        let v = evaluate_segment_verdict(&samples, 1, Some(300.0), &passing_delta());
+        assert!(!v.pass);
+        assert_eq!(v.drained_samples, 0);
+        assert_eq!(v.descendant_rss_n, 0);
+        assert_eq!(v.descendant_rss_growth_mib, None);
+        assert!(
+            v.reasons.iter().any(|r| r.contains("no drained samples")),
             "{:?}",
             v.reasons
         );
