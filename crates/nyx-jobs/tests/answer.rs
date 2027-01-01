@@ -1037,7 +1037,7 @@ async fn refusal_floor_exactly_one_third_answers() {
 /// a calls-capped principal is exhausted afterwards.
 #[tokio::test]
 async fn llm_extract_repair_failure_settles_call1_reported_usage() {
-    let (store, auth, jobs, _fake, owner, db) = setup(
+    let (_store, auth, jobs, _fake, owner, db) = setup(
         "repairfail",
         FakeMode::Text("unused".to_string(), reported_usage()),
     )
@@ -1117,7 +1117,7 @@ async fn llm_extract_repair_failure_unreported_keeps_reservation_floor() {
         total_tokens: None,
         reported: false,
     };
-    let (store, auth, jobs, _fake, owner, db) = setup(
+    let (_store, auth, jobs, _fake, owner, db) = setup(
         "repairfailunrep",
         FakeMode::Text("unused".to_string(), reported_usage()),
     )

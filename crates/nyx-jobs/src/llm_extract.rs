@@ -99,12 +99,46 @@ where
         }
         let done = nyx_extract::extract_record_llm(html, schema, provider.as_ref()).await;
         if let Some(provider_err) = &done.provider_error {
-            self.auth
-                .release_llm_budget(&principal.id, estimated_tokens as i64, now)
-                .await?;
+            // P4R-3.9 (Phase 4 Batch 0): when call 1 completed
+            // (the repair round is what failed), its usage is
+            // settled/recorded exactly — reported totals settle
+            // against the reservation, unreported usage keeps
+            // the reservation as the floor — and the errored
+            // repair call contributes nothing. Only a call-1
+            // provider failure (no completed call, `usage: None`)
+            // releases the reservation.
+            let mut settled_call1 = false;
+            if let Some(call1) = &done.usage {
+                let reported_total = call1.total_observed().map(|v| v as i64);
+                self.auth
+                    .settle_llm_budget(&principal.id, estimated_tokens as i64, reported_total, now)
+                    .await?;
+                self.auth
+                    .record_llm_usage(&LlmUsageRecordRow {
+                        id: 0,
+                        principal_id: principal.id.clone(),
+                        op: "llm-extract".to_string(),
+                        provider: provider.id().to_string(),
+                        model: done.model.clone(),
+                        prompt_tokens: call1.prompt_tokens.map(|v| v as i64),
+                        completion_tokens: call1.completion_tokens.map(|v| v as i64),
+                        total_tokens: reported_total,
+                        reported: call1.reported,
+                        estimated_tokens: estimated_tokens as i64,
+                        created_at: now,
+                    })
+                    .await?;
+                settled_call1 = true;
+            } else {
+                self.auth
+                    .release_llm_budget(&principal.id, estimated_tokens as i64, now)
+                    .await?;
+            }
             let detail = serde_json::json!({
                 "reason": "provider_error", "kind": provider_err.kind(),
                 "llm_used": false,
+                "settled_call1_usage": settled_call1,
+                "calls": done.calls,
             })
             .to_string();
             self.auth
