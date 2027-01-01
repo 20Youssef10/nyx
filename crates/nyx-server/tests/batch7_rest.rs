@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use nyx_server::{router_with_state, state_for, AppState};
-use nyx_store::StateStore as _;
+use nyx_store::{AuthStore as _, StateStore as _};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 

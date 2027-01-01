@@ -113,6 +113,11 @@ Rules that keep this safe by construction:
 - Endpoints must be `https`, except loopback `http` for a local
   Ollama (`http://127.0.0.1:11434`). This is checked at startup.
   Redirects to a different host are refused.
+- `answer` and `recall` search only the caller's own corpus. A
+  page you scraped (synchronously or by crawl) resolves by URL
+  or by snapshot id for you; another principal's pages are
+  indistinguishable from nonexistent — never a readable
+  cross-principal hit.
 - Page content sent to your endpoint is the operator's explicit
   choice: configuring an endpoint means your pages go there.
   Callers additionally need the `llm:egress` grant scope, and
