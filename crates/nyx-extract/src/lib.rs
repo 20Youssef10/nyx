@@ -3809,6 +3809,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn llm_rung_repair_provider_error_preserves_call1_usage() {
+        // P4R-3.9 (Phase 4 Batch 0): call 1 completes (garbage
+        // reply, reported usage 15), the repair call errors.
+        // The outcome must carry call 1's usage (never silently
+        // dropped) with the typed provider error, so the jobs
+        // settle path can settle/record call 1 exactly.
+        let fake = FakeLlm::new(vec![Ok("garbage".to_string()), Err("provider".to_string())]);
+        let out = extract_record_llm(SEMANTIC_PAGE, &llm_schema(), &fake).await;
+        assert!(out.outcome.records.is_empty(), "{:?}", out.outcome);
+        assert!(
+            out.outcome.validation.contains("(provider_error)"),
+            "{}",
+            out.outcome.validation
+        );
+        assert_eq!(out.calls, 2, "call 1 + one repair attempt");
+        assert_eq!(
+            out.provider_error,
+            Some(nyx_llm::LlmError::ProviderError { status: 503 })
+        );
+        let usage = out.usage.expect("call-1 usage must be preserved");
+        assert!(usage.reported);
+        assert_eq!(
+            usage.total_observed(),
+            Some(15),
+            "call 1 only, no repair contribution"
+        );
+    }
+
+    #[tokio::test]
     async fn llm_rung_provider_error_is_typed_never_garbage() {
         let fake = FakeLlm::new(vec![Err("timeout".to_string())]);
         let out = extract_record_llm(SEMANTIC_PAGE, &llm_schema(), &fake).await;

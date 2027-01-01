@@ -73,6 +73,49 @@ impl LlmProvider for FakeProvider {
     }
 }
 
+/// Scripted provider: pops one queued result per call (item 9
+/// repair-failure legs need call 1 ok + repair call error).
+struct SequenceProvider {
+    calls: AtomicUsize,
+    queue: Mutex<std::collections::VecDeque<Result<Completion, LlmError>>>,
+}
+
+impl SequenceProvider {
+    fn new(results: Vec<Result<Completion, LlmError>>) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            queue: Mutex::new(results.into_iter().collect()),
+        }
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for SequenceProvider {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    async fn complete(&self, _req: &CompletionRequest) -> Result<Completion, LlmError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("sequence provider queue exhausted")
+    }
+}
+
+fn completion(text: &str, usage: Usage) -> Completion {
+    Completion {
+        text: text.to_string(),
+        model: "fake-model".to_string(),
+        finish_reason: Some("stop".to_string()),
+        usage,
+    }
+}
+
 fn reported_usage() -> Usage {
     Usage {
         prompt_tokens: Some(40),
@@ -981,6 +1024,143 @@ async fn refusal_floor_exactly_one_third_answers() {
         fake.calls(),
         1,
         "below-floor refusal spends no provider call"
+    );
+    cleanup(&db);
+}
+
+/// P4R-3.9 (Phase 4 Batch 0): on the `llm:` repair round, a
+/// provider error on the REPAIR call must not silently release
+/// call 1's completed usage. Call 1's reported usage is settled
+/// (counters + ledger row, exactly), the errored repair call
+/// contributes none, and nothing is double-counted: the single
+/// reservation's one call is consumed by the settled call 1, so
+/// a calls-capped principal is exhausted afterwards.
+#[tokio::test]
+async fn llm_extract_repair_failure_settles_call1_reported_usage() {
+    let (store, auth, jobs, _fake, owner, db) = setup(
+        "repairfail",
+        FakeMode::Text("unused".to_string(), reported_usage()),
+    )
+    .await;
+    let seq = Arc::new(SequenceProvider::new(vec![
+        // Call 1 completes with reported usage but an invalid reply.
+        Ok(completion("not json at all", reported_usage())),
+        // Repair call errors at the provider.
+        Err(LlmError::ProviderError { status: 503 }),
+    ]));
+    let mut jobs = jobs;
+    jobs.set_llm_provider(Some(seq.clone() as Arc<dyn LlmProvider>));
+    let agent = agent_with(
+        &auth,
+        &owner,
+        "repair-agent",
+        &["llm:egress"],
+        Budget {
+            llm_calls_per_day: Some(1),
+            llm_tokens_per_day: Some(1_000_000),
+            ..Budget::default()
+        },
+    )
+    .await;
+    let schema = serde_json::json!({
+        "type": "object",
+        "required": ["title"],
+        "properties": {"title": {"type": "string"}}
+    });
+    let err = jobs
+        .extract_record_llm(&agent, BOOTS_PAGE, &schema, T0)
+        .await
+        .expect_err("repair provider error must surface typed");
+    assert!(matches!(err, AnswerError::Provider(_)), "{err:?}");
+    assert_eq!(seq.calls(), 2, "call 1 + exactly one repair call");
+    // Call 1 settled exactly: reported 50 tokens, one call.
+    let status = auth.check_budget(&agent, 0, 0, T0).await.unwrap();
+    assert_eq!(status.llm_calls_used, 1, "call 1 consumed, not released");
+    assert_eq!(status.llm_tokens_used, 50, "reported total settled");
+    let rows = auth.list_llm_usage(&agent.id, 10).await.unwrap();
+    assert_eq!(rows.len(), 1, "exactly one ledger row (call 1): {rows:?}");
+    assert_eq!(rows[0].op, "llm-extract");
+    assert!(rows[0].reported);
+    assert_eq!(rows[0].prompt_tokens, Some(40));
+    assert_eq!(rows[0].completion_tokens, Some(10));
+    assert_eq!(rows[0].total_tokens, Some(50));
+    // Budget-exhaustion interaction: the settled call exhausts
+    // the 1-call cap; a second attempt is denied before any
+    // further provider call.
+    let err2 = jobs
+        .extract_record_llm(&agent, BOOTS_PAGE, &schema, T0)
+        .await
+        .expect_err("calls cap exhausted by settled call 1");
+    assert!(
+        matches!(
+            err2,
+            AnswerError::Auth(nyx_auth::AuthError::BudgetExceeded {
+                budget: "llm_calls",
+                ..
+            })
+        ),
+        "{err2:?}"
+    );
+    assert_eq!(seq.calls(), 2, "no provider call after exhaustion");
+    cleanup(&db);
+}
+
+/// P4R-3.9 unreported variant: call 1 completes without reported
+/// usage, repair call errors ⇒ the reservation stands as the
+/// floor (never released to zero) and the ledger row records
+/// unreported semantics with the estimate.
+#[tokio::test]
+async fn llm_extract_repair_failure_unreported_keeps_reservation_floor() {
+    let unreported = Usage {
+        prompt_tokens: None,
+        completion_tokens: None,
+        total_tokens: None,
+        reported: false,
+    };
+    let (store, auth, jobs, _fake, owner, db) = setup(
+        "repairfailunrep",
+        FakeMode::Text("unused".to_string(), reported_usage()),
+    )
+    .await;
+    let seq = Arc::new(SequenceProvider::new(vec![
+        Ok(completion("still not json", unreported)),
+        Err(LlmError::Timeout),
+    ]));
+    let mut jobs = jobs;
+    jobs.set_llm_provider(Some(seq.clone() as Arc<dyn LlmProvider>));
+    let agent = agent_with(
+        &auth,
+        &owner,
+        "repair-agent-unrep",
+        &["llm:egress"],
+        Budget {
+            llm_calls_per_day: Some(10),
+            llm_tokens_per_day: Some(1_000_000),
+            ..Budget::default()
+        },
+    )
+    .await;
+    let schema = serde_json::json!({
+        "type": "object",
+        "required": ["title"],
+        "properties": {"title": {"type": "string"}}
+    });
+    let err = jobs
+        .extract_record_llm(&agent, BOOTS_PAGE, &schema, T0)
+        .await
+        .expect_err("repair timeout must surface typed");
+    assert!(matches!(err, AnswerError::Provider(_)), "{err:?}");
+    assert_eq!(seq.calls(), 2);
+    let rows = auth.list_llm_usage(&agent.id, 10).await.unwrap();
+    assert_eq!(rows.len(), 1, "call-1 ledger row recorded: {rows:?}");
+    assert!(!rows[0].reported);
+    assert_eq!(rows[0].total_tokens, None);
+    assert!(rows[0].estimated_tokens > 0);
+    let status = auth.check_budget(&agent, 0, 0, T0).await.unwrap();
+    assert_eq!(status.llm_calls_used, 1, "reservation call stands");
+    assert_eq!(
+        status.llm_tokens_used, rows[0].estimated_tokens,
+        "unreported settle keeps the reservation as floor, never zero"
     );
     cleanup(&db);
 }
