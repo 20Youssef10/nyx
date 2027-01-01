@@ -156,3 +156,52 @@ async fn malformed_provider_json_is_typed() {
         .expect_err("garbage must fail");
     assert_eq!(err.kind(), "malformed_response", "{err}");
 }
+
+/// P4R-3.1 (Phase 4 Batch 0): a cross-host redirect from the
+/// configured endpoint is denied on the wire and never followed:
+/// the redirect-target host receives zero requests. The two
+/// stubs bind different loopback hosts (127.0.0.1 → 127.0.0.2),
+/// so the host comparison in the redirect policy is what fires.
+#[tokio::test]
+async fn llm_http_cross_host_redirect_denied_on_wire() {
+    // Target-host stub (127.0.0.2): any request landing here is a
+    // followed redirect — the failure this test pins.
+    let listener_b = TcpListener::bind("127.0.0.2:0").expect("bind target stub");
+    let port_b = listener_b.local_addr().expect("addr").port();
+    let (tx_b, rx_b) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for stream in listener_b.incoming() {
+            let Ok((mut s, _)) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = tx_b.send(String::from_utf8_lossy(&buf).into_owned());
+            let body = r#"{"model":"test-model","choices":[{"message":{"role":"assistant","content":"redirected"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+            let _ = s.write_all(http_response("200 OK", body).as_bytes());
+            let _ = s.flush();
+        }
+    });
+    // Endpoint stub (127.0.0.1): one 302 to the other host.
+    let location = format!("http://127.0.0.2:{port_b}/v1/chat/completions");
+    let redirect = format!(
+        "HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    );
+    let (base, _rx_a) = stub_server(vec![redirect]);
+    let provider = provider(&base, "openai-compat", None);
+    let err = provider
+        .complete(&CompletionRequest::default())
+        .await
+        .expect_err("cross-host redirect must be denied");
+    // The redirect-policy error surfaces through the typed
+    // taxonomy (no provider body/host text leaks into it).
+    assert_eq!(err, LlmError::Transport, "{err}");
+    assert_eq!(err.kind(), "transport_error");
+    // Zero second requests to the redirect-target host. The
+    // deny happens locally in the redirect policy, so any
+    // followed request would already have completed above; the
+    // brief settle only guards scheduling slack in the stub.
+    std::thread::sleep(Duration::from_millis(200));
+    match rx_b.try_recv() {
+        Err(mpsc::TryRecvError::Empty) => {}
+        other => panic!("redirect target received a request: {other:?}"),
+    }
+}

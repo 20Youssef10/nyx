@@ -924,3 +924,63 @@ async fn sync_scrape_without_creator_stays_owner_only() {
     assert!(!owner_ok.refused);
     cleanup(&db);
 }
+
+/// P4R-3.3 (Phase 4 Batch 0): refusal-floor boundary at exactly
+/// one third. Query content tokens are the deduped, stopword-
+/// filtered tokens of the question; the floor answers when
+/// matched tokens cover ≥ 1/3 of them and refuses just below.
+/// Page fixture matches exactly the token `alpha`.
+#[tokio::test]
+async fn refusal_floor_exactly_one_third_answers() {
+    let page = "<html><body><main><p>alpha bravocharlie page about \
+                waterproof trail boots for hikers.</p></main></body></html>";
+    let (store, _auth, jobs, fake, owner, db) = setup(
+        "floor-exact",
+        FakeMode::Text("Grounded [1].".to_string(), reported_usage()),
+    )
+    .await;
+    let snapshot_id = store
+        .put_snapshot(page.as_bytes(), Some("text/html"), T0)
+        .await
+        .unwrap();
+    // Query tokens {alpha, bravo, charlie}: page matches exactly
+    // one (alpha) — 1*3 == 3, not below the floor ⇒ answers.
+    let result = jobs
+        .answer(
+            &owner,
+            &AnswerRequest {
+                question: "alpha bravo charlie".to_string(),
+                snapshot_ids: vec![snapshot_id.clone()],
+                ..AnswerRequest::default()
+            },
+            T0,
+        )
+        .await
+        .expect("exact one-third must answer");
+    assert!(!result.refused, "exactly 1/3 is at the floor, not below it");
+    assert_eq!(fake.calls(), 1, "provider called at the floor");
+    // Query tokens {alpha, bravo, charlie, delta}: page matches
+    // one of four — 1*3 < 4, just below the floor ⇒ refuses with
+    // REFUSAL_TEXT and zero further provider calls.
+    let refused = jobs
+        .answer(
+            &owner,
+            &AnswerRequest {
+                question: "alpha bravo charlie delta".to_string(),
+                snapshot_ids: vec![snapshot_id],
+                ..AnswerRequest::default()
+            },
+            T0,
+        )
+        .await
+        .expect("below-floor refusal is a data result");
+    assert!(refused.refused);
+    assert_eq!(refused.answer, REFUSAL_TEXT);
+    assert!(!refused.llm_used);
+    assert_eq!(
+        fake.calls(),
+        1,
+        "below-floor refusal spends no provider call"
+    );
+    cleanup(&db);
+}

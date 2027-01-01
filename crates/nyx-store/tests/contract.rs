@@ -894,6 +894,76 @@ async fn llm_usage_reservation_roundtrip_and_contention() {
     assert_eq!(rows[1].estimated_tokens, 100);
 }
 
+/// P4R-3.4 (Phase 4 Batch 0): settle-above-reserve exactness on
+/// both backends. Reserve 100 estimated tokens (1 call), settle
+/// to a reported 170: counters must land exactly at
+/// calls=1/tokens=170, the ledger row must carry reported=170
+/// against estimated=100, and the upward settle must consume
+/// cap headroom (a further 100-token hold against a 250 cap is
+/// denied; an 80-token hold fits exactly).
+#[tokio::test]
+async fn llm_settle_upward_exact_counters_and_ledger() {
+    let h = harness("llmsettleup").await;
+    let pid = uid("prn");
+    let day = "2026-12-29";
+    assert!(
+        h.store
+            .try_reserve_llm_usage(&pid, day, 1, 100, Some(10), Some(250))
+            .await
+            .unwrap(),
+        "initial hold fits"
+    );
+    // Settle upward: reported 170 vs reserved estimate 100.
+    h.store
+        .adjust_llm_usage(&pid, day, 0, 170 - 100)
+        .await
+        .unwrap();
+    let usage = h.store.get_usage(&pid, day).await.unwrap();
+    assert_eq!(usage.llm_calls, 1, "{usage:?}");
+    assert_eq!(usage.llm_tokens, 170, "{usage:?}");
+    // Ledger row for the settled call.
+    h.store
+        .record_llm_usage(&LlmUsageRecordRow {
+            id: 0,
+            principal_id: pid.clone(),
+            op: "answer".to_string(),
+            provider: "openai-compat".to_string(),
+            model: "m1".to_string(),
+            prompt_tokens: Some(120),
+            completion_tokens: Some(50),
+            total_tokens: Some(170),
+            reported: true,
+            estimated_tokens: 100,
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    let rows = h.store.list_llm_usage(&pid, 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].total_tokens, Some(170));
+    assert_eq!(rows[0].estimated_tokens, 100);
+    assert!(rows[0].reported);
+    // Upward settle consumes headroom exactly: 170 + 100 > 250
+    // denied atomically; 170 + 80 == 250 fits.
+    assert!(
+        !h.store
+            .try_reserve_llm_usage(&pid, day, 1, 100, Some(10), Some(250))
+            .await
+            .unwrap(),
+        "hold past the cap after upward settle must deny"
+    );
+    assert!(
+        h.store
+            .try_reserve_llm_usage(&pid, day, 1, 80, Some(10), Some(250))
+            .await
+            .unwrap(),
+        "hold landing exactly on the cap must fit"
+    );
+    let usage = h.store.get_usage(&pid, day).await.unwrap();
+    assert_eq!(usage.llm_calls, 2, "{usage:?}");
+    assert_eq!(usage.llm_tokens, 250, "{usage:?}");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn sqlite_db_file_is_0600() {

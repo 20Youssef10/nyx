@@ -3884,6 +3884,63 @@ mod tests {
     }
 
     #[test]
+    fn mixed_template_learner_halves_confidence_and_picks_most_common() {
+        // P4R-3.8 (Phase 4 Batch 0): no single candidate validates
+        // in every supporting snapshot across mixed templates, so
+        // the most common candidate is used at exactly halved
+        // confidence (support ratio x mean semantic score x 0.5).
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {"name": {"type": "string"}}
+        });
+        let table_page = |name: &str| {
+            format!(
+                "<html><body><main><table><tr><th>Name</th><td>{name}</td></tr></table></main></body></html>"
+            )
+        };
+        let dl_page = |name: &str| {
+            format!("<html><body><main><dl><dt>Name</dt><dd>{name}</dd></dl></main></body></html>")
+        };
+        let input = |html: String| LearnInput {
+            snapshot_id: snapshot_id_for_html(&html),
+            html,
+        };
+        // Template A alone validates at full confidence.
+        let a_only = vec![input(table_page("Alpha")), input(table_page("Beta"))];
+        let recipe_a = learn_recipe(&a_only, &schema).expect("learn A");
+        let field_a = &recipe_a.fields["name"];
+        assert_eq!(field_a.support, "2/2");
+        assert!(
+            (field_a.confidence - 0.95).abs() < 1e-9,
+            "validated confidence unhalved: {}",
+            field_a.confidence
+        );
+        // Mixed templates: A, A (different values), B.
+        let mixed = vec![
+            input(table_page("Alpha")),
+            input(table_page("Beta")),
+            input(dl_page("Gamma")),
+        ];
+        let recipe_m = learn_recipe(&mixed, &schema).expect("learn mixed");
+        let field_m = &recipe_m.fields["name"];
+        assert_eq!(field_m.support, "3/3");
+        assert_eq!(
+            field_m.selector, field_a.selector,
+            "most common candidate (template A positional) must win"
+        );
+        assert!(
+            (field_m.confidence - 0.475).abs() < 1e-9,
+            "mixed-template confidence must be exactly halved (0.95 * 0.5): {}",
+            field_m.confidence
+        );
+        assert!(
+            (field_m.confidence - field_a.confidence * 0.5).abs() < 1e-9,
+            "halved relative to the validated confidence"
+        );
+    }
+
+    #[test]
     fn unsupported_xpath_is_validation_error_not_panic() {
         let schema = serde_json::json!({
             "type": "object",
