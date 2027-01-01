@@ -508,3 +508,85 @@ async fn resources_and_recall_over_fixture_corpus() {
     assert!(arr[0]["url"].as_str().unwrap_or_default().contains("/a"));
     cleanup(&db);
 }
+
+/// Counting fake LLM provider (P4R-3.2 transport leg).
+struct CountingProvider {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl nyx_llm::LlmProvider for CountingProvider {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    async fn complete(
+        &self,
+        _req: &nyx_llm::CompletionRequest,
+    ) -> Result<nyx_llm::Completion, nyx_llm::LlmError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(nyx_llm::Completion {
+            text: "should never be produced".to_string(),
+            model: "fake-model".to_string(),
+            finish_reason: Some("stop".to_string()),
+            usage: nyx_llm::Usage::default(),
+        })
+    }
+}
+
+/// P4R-3.2 (Phase 4 Batch 0): MCP transport leg of the
+/// `llm:egress` denial. An agent without the scope calling the
+/// `answer` tool gets the typed scope denial
+/// (`authz_scope_missing`), the provider counter stays 0, and a
+/// deny audit row attributed to the agent (`llm.answer`) lands.
+#[tokio::test]
+async fn answer_mcp_egress_denied_zero_provider_calls_and_audit_row() {
+    let (services, db) = services("answer-egress").await;
+    let fake = Arc::new(CountingProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut jobs =
+        nyx_jobs::JobService::new(Arc::clone(&services.store), Arc::clone(&services.auth));
+    jobs.set_llm_provider(Some(fake.clone() as Arc<dyn nyx_llm::LlmProvider>));
+    let services = Arc::new(McpServices {
+        sessions: None,
+        store: Arc::clone(&services.store),
+        jobs: Arc::new(jobs),
+        auth: Arc::clone(&services.auth),
+        monitors: Arc::clone(&services.monitors),
+        fetch_options: services.fetch_options.clone(),
+        codec: Arc::clone(&services.codec),
+        consumed_gate_states: Arc::clone(&services.consumed_gate_states),
+    });
+    let agent = make_agent(&services.auth, "no-egress-mcp", &["scrape"]).await;
+    let client = pair(services.clone(), agent.clone(), ElicitBehaviour::Approve).await;
+    let result = call_tool(
+        &client,
+        "answer",
+        json!({
+            "question": "Are the trail boots waterproof?",
+            "snapshot_ids": [format!("sha256:{}", "0".repeat(64))],
+        }),
+    )
+    .await
+    .expect("tool call returns a result");
+    assert_eq!(
+        error_code(&result).as_deref(),
+        Some("authz_scope_missing"),
+        "{}",
+        text_of(&result)
+    );
+    assert_eq!(
+        fake.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "provider must not be called on an egress denial"
+    );
+    let audit = services.store.list_audit(100).await.unwrap();
+    assert!(
+        audit.iter().any(|r| r.principal_id == agent.id
+            && r.action == "llm.answer"
+            && r.decision == "deny"
+            && r.detail_json.contains("llm:egress")),
+        "deny audit row attributed to the agent: {audit:?}"
+    );
+    cleanup(&db);
+}

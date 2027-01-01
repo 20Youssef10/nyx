@@ -3,6 +3,7 @@
 //! over a seeded corpus.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -260,5 +261,98 @@ async fn recall_hit_over_seeded_corpus() {
     let (status, _) = json_call(&state, "GET", "/v1/recall", None, None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "missing query 400s");
 
+    cleanup(&db);
+}
+
+/// Counting fake LLM provider (P4R-3.2 transport leg): the
+/// egress-denied request must never reach it.
+struct CountingProvider {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl nyx_llm::LlmProvider for CountingProvider {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    async fn complete(
+        &self,
+        _req: &nyx_llm::CompletionRequest,
+    ) -> Result<nyx_llm::Completion, nyx_llm::LlmError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(nyx_llm::Completion {
+            text: "should never be produced".to_string(),
+            model: "fake-model".to_string(),
+            finish_reason: Some("stop".to_string()),
+            usage: nyx_llm::Usage::default(),
+        })
+    }
+}
+
+/// P4R-3.2 (Phase 4 Batch 0): REST transport leg of the
+/// `llm:egress` denial. An agent without the scope calling
+/// `POST /v1/answer` gets the typed scope denial (403
+/// `authz_scope_missing`), the provider counter stays 0, and a
+/// deny audit row attributed to the agent principal lands.
+#[tokio::test]
+async fn answer_rest_egress_denied_zero_provider_calls_and_audit_row() {
+    let db = temp_db("answeregress");
+    let mut state = state_for(&db, true).await.unwrap();
+    let fake = Arc::new(CountingProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut jobs = nyx_jobs::JobService::new(Arc::clone(&state.store), Arc::clone(&state.auth));
+    jobs.set_llm_provider(Some(fake.clone() as Arc<dyn nyx_llm::LlmProvider>));
+    state.jobs = Arc::new(jobs);
+
+    let (status, created) = json_call(
+        &state,
+        "POST",
+        "/v1/principals",
+        Some(json!({
+            "name": "no-egress-rest",
+            "kind": "agent",
+            "scopes": ["scrape"],
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create: {created}");
+    let api_key = created["api_key"].as_str().expect("api_key").to_string();
+    let pid = created["principal"]["id"]
+        .as_str()
+        .expect("principal id")
+        .to_string();
+
+    let (status, denied) = json_call(
+        &state,
+        "POST",
+        "/v1/answer",
+        Some(json!({
+            "question": "Are the trail boots waterproof?",
+            "snapshot_ids": [format!("sha256:{}", "0".repeat(64))],
+        })),
+        Some(&api_key),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "denied: {denied}");
+    assert_eq!(
+        denied["error"]["code"],
+        json!("authz_scope_missing"),
+        "{denied}"
+    );
+    assert_eq!(
+        fake.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "provider must not be called on an egress denial"
+    );
+    let audit = state.store.list_audit(100).await.unwrap();
+    assert!(
+        audit.iter().any(|r| r.principal_id == pid
+            && r.decision == "deny"
+            && (r.action == "authz.scope_deny" || r.action == "llm.answer")
+            && r.detail_json.contains("llm:egress")),
+        "deny audit row attributed to the agent: {audit:?}"
+    );
     cleanup(&db);
 }

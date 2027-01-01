@@ -286,10 +286,38 @@ impl CredentialProvider for FakeCredentialProvider {
 // harness
 // ---------------------------------------------------------------------------
 
+/// Audit sink armable to fail its next append (Gate B shape;
+/// P4R-3.5 arms it on the ticket-issue path).
+struct FlakyAudit {
+    real: Arc<PrincipalService<AnyStore>>,
+    fail_next: AtomicBool,
+}
+
+#[async_trait]
+impl AuditSink for FlakyAudit {
+    async fn append(
+        &self,
+        principal_id: &str,
+        action: &str,
+        target: &str,
+        decision: &str,
+        detail_json: &str,
+        now: i64,
+    ) -> Result<i64, nyx_auth::AuthError> {
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(nyx_auth::AuthError::Store(nyx_store::StoreError::Busy));
+        }
+        self.real
+            .audit(principal_id, action, target, decision, detail_json, now)
+            .await
+    }
+}
+
 struct Harness {
     service: Arc<SessionService<AnyStore>>,
     store: Arc<AnyStore>,
     auth: Arc<PrincipalService<AnyStore>>,
+    flaky: Arc<FlakyAudit>,
     drivers: Arc<std::sync::Mutex<Vec<Arc<FakeInner>>>>,
     db_dir: std::path::PathBuf,
 }
@@ -307,7 +335,11 @@ async fn harness(supported: bool, block_navigate: bool) -> Harness {
     ));
     store.init_schema().await.unwrap();
     let auth = Arc::new(PrincipalService::new(Arc::clone(&store)));
-    let audit: Arc<dyn AuditSink> = Arc::new(PrincipalAuditSink::new(Arc::clone(&auth)));
+    let flaky = Arc::new(FlakyAudit {
+        real: Arc::clone(&auth),
+        fail_next: AtomicBool::new(false),
+    });
+    let audit: Arc<dyn AuditSink> = Arc::clone(&flaky) as Arc<dyn AuditSink>;
     let drivers = Arc::new(std::sync::Mutex::new(Vec::new()));
     let factory = Arc::new(FakeFactory {
         drivers: Arc::clone(&drivers),
@@ -325,6 +357,7 @@ async fn harness(supported: bool, block_navigate: bool) -> Harness {
         service,
         store,
         auth,
+        flaky,
         drivers,
         db_dir: dir,
     }
@@ -1003,5 +1036,55 @@ async fn race_agent_batch_vs_human_input_serialized() {
         h.drivers.lock().unwrap()[0].clicks.load(Ordering::SeqCst),
         1
     );
+    let _ = std::fs::remove_dir_all(&h.db_dir);
+}
+
+/// P4R-3.5 (Phase 4 Batch 0): ticket issue against a failing
+/// audit sink fails closed — typed `AuditUnavailable`, no allow
+/// audit row lands, and no usable ticket comes into existence
+/// (the raw ticket is never returned; once the sink recovers, a
+/// fresh issue works and consumes normally, proving the failed
+/// attempt minted nothing a caller could hold).
+#[tokio::test]
+async fn ticket_issue_failing_audit_sink_fails_closed_no_ticket() {
+    let h = harness(true, false).await;
+    let agent = make_agent(&h.auth, "viewer-failsink", &["session"]).await;
+    let info = h
+        .service
+        .create_session(&agent, &CreateSessionRequest::default())
+        .await
+        .unwrap();
+    // Arm the sink: the fail-closed allow-row append on the
+    // issue path must fail before any ticket is minted.
+    h.flaky.fail_next.store(true, Ordering::SeqCst);
+    let res = h.service.issue_view_ticket_at(&agent, &info.id, T0).await;
+    match res {
+        Err(SessionError::AuditUnavailable(_)) => {}
+        other => panic!("expected fail-closed AuditUnavailable, got {other:?}"),
+    }
+    let rows = audit_rows(&h.store).await;
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.action == "session.view.ticket_issue" && r.decision == "allow"),
+        "no allow row may land when the sink fails: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|r| r.action == "session.view.ticket_issue"),
+        "the failed append left no ticket-issue row at all: {rows:?}"
+    );
+    // Sink recovered (one-shot arm consumed): issue works and the
+    // freshly minted ticket consumes exactly once.
+    let issued = h
+        .service
+        .issue_view_ticket_at(&agent, &info.id, T0 + 1)
+        .await
+        .expect("issue succeeds once the sink recovers");
+    let holder = h
+        .service
+        .consume_view_ticket_at(&issued.ticket, &info.id, T0 + 2)
+        .await
+        .expect("recovered-sink ticket consumes");
+    assert_eq!(holder.id, agent.id);
     let _ = std::fs::remove_dir_all(&h.db_dir);
 }

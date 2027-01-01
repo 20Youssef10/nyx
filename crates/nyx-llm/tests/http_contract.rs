@@ -171,7 +171,7 @@ async fn llm_http_cross_host_redirect_denied_on_wire() {
     let (tx_b, rx_b) = mpsc::channel::<String>();
     std::thread::spawn(move || {
         for stream in listener_b.incoming() {
-            let Ok((mut s, _)) = stream else { continue };
+            let Ok(mut s) = stream else { continue };
             let mut buf = [0u8; 4096];
             let _ = s.read(&mut buf);
             let _ = tx_b.send(String::from_utf8_lossy(&buf).into_owned());

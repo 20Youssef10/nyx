@@ -11,11 +11,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
+use nyx_auth::PrincipalService;
 use nyx_iface::{Budget, CreatePrincipalRequest, Principal, PrincipalKind, Target};
 use nyx_session::{
     AuditSink, PrincipalAuditSink, SessionConfig, SessionDriver, SessionDriverFactory,
     SessionError, SessionService,
 };
+use nyx_store::AnyStore;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::HeaderName;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -184,6 +186,7 @@ impl SessionDriver for FakeDriver {
 struct LiveHarness {
     base: String,
     ws_addr: String,
+    auth: Arc<PrincipalService<AnyStore>>,
     drivers: Arc<std::sync::Mutex<Vec<Arc<FakeInner>>>>,
     session_id: String,
     dir: std::path::PathBuf,
@@ -213,6 +216,7 @@ async fn live_harness() -> LiveHarness {
         }),
         SessionConfig::default(),
     ));
+    let auth = Arc::clone(&state.auth);
     let state = state.with_sessions(service);
     // Mint a long-lived agent API key (must NOT open a view by itself).
     let owner = state.auth.bootstrap_owner(T0).await.unwrap();
@@ -253,6 +257,7 @@ async fn live_harness() -> LiveHarness {
     LiveHarness {
         base,
         ws_addr: addr.to_string(),
+        auth,
         drivers,
         session_id,
         dir,
@@ -262,6 +267,56 @@ async fn live_harness() -> LiveHarness {
 }
 
 impl LiveHarness {
+    async fn make_agent_key(&self, name: &str) -> String {
+        let owner = self.auth.bootstrap_owner(T0).await.unwrap();
+        let created = self
+            .auth
+            .create_principal(
+                &CreatePrincipalRequest {
+                    name: name.to_string(),
+                    kind: PrincipalKind::Agent,
+                    scopes: vec!["session".to_string()],
+                    budget: Budget::default(),
+                },
+                &owner,
+                T0,
+            )
+            .await
+            .unwrap();
+        created.api_key
+    }
+
+    async fn create_session_with_key(&self, api_key: &str) -> String {
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1/sessions", self.base))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {api_key}"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201, "agent session create");
+        let info: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        info["id"].as_str().expect("session id").to_string()
+    }
+
+    async fn issue_ticket_for(&self, session_id: &str, api_key: &str) -> String {
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!(
+                "{}/v1/sessions/{session_id}/view-ticket",
+                self.base
+            ))
+            .header("authorization", format!("Bearer {api_key}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201, "ticket issue for agent session");
+        let body: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+        body["ticket"].as_str().expect("ticket").to_string()
+    }
+
     async fn issue_ticket(&self) -> String {
         let client = reqwest::Client::new();
         let resp = client
@@ -505,5 +560,67 @@ async fn ws_rejections_bad_ticket_replay_bearer_and_malformed() {
         code.contains("1008") || code.contains("Policy"),
         "malformed close code {code}"
     );
+    h.close().await;
+}
+
+/// P4R-3.6 (Phase 4 Batch 0): single-holder enforcement at the
+/// transport layer. Principal A holds a live-view socket on A's
+/// session; principal B — with B's own valid ticket — presents
+/// it against A's session simultaneously and is refused with the
+/// generic 4401 (no session detail), while A's socket keeps
+/// streaming as holder. B's ticket is not burned by the binding
+/// mismatch: it still opens B's own session afterwards.
+#[tokio::test]
+async fn ws_second_principal_ticket_cannot_take_holder_while_first_holds() {
+    let h = live_harness().await;
+    let key_a = h.make_agent_key("holder-a").await;
+    let key_b = h.make_agent_key("holder-b").await;
+    let sess_a = h.create_session_with_key(&key_a).await;
+    let sess_b = h.create_session_with_key(&key_b).await;
+    let ticket_a = h.issue_ticket_for(&sess_a, &key_a).await;
+    let ticket_b = h.issue_ticket_for(&sess_b, &key_b).await;
+    let url_a = format!("ws://{}/v1/sessions/{sess_a}/view", h.ws_addr);
+    let url_b = format!("ws://{}/v1/sessions/{sess_b}/view", h.ws_addr);
+
+    // A connects and holds: first frame header arrives.
+    let mut ws_a = connect_subprotocol(&url_a, &ticket_a).await;
+    let header = recv_until_text(&mut ws_a).await;
+    let header: serde_json::Value = serde_json::from_str(&header).expect("frame header");
+    let frame_id = header["frame_id"].as_u64().expect("frame_id");
+
+    // B, simultaneously, presents B's ticket against A's session:
+    // refused generically at the socket layer (4401, no detail).
+    let mut ws_b = connect_subprotocol(&url_a, &ticket_b).await;
+    let (code, reason) = recv_close_code(&mut ws_b).await;
+    assert!(code.contains("4401"), "second-principal close code {code}");
+    assert!(
+        !reason.contains(&sess_a),
+        "no session detail leaked: {reason}"
+    );
+    drop(ws_b);
+
+    // A is still the holder: acking releases the next frame.
+    ws_a.send(WsMessage::Text(
+        serde_json::json!({"type": "ack", "frame_id": frame_id})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let header2 = recv_until_text(&mut ws_a).await;
+    let header2: serde_json::Value = serde_json::from_str(&header2).unwrap();
+    assert!(
+        header2["frame_id"].as_u64().unwrap() > frame_id,
+        "holder socket kept streaming after the refused second socket"
+    );
+
+    // B's ticket survived the binding mismatch and opens B's own
+    // session (single-use against its bound session only).
+    let mut ws_b2 = connect_subprotocol(&url_b, &ticket_b).await;
+    let header_b = recv_until_text(&mut ws_b2).await;
+    let header_b: serde_json::Value = serde_json::from_str(&header_b).unwrap();
+    assert_eq!(header_b["type"], "frame");
+    let _ = ws_a.send(WsMessage::Close(None)).await;
+    let _ = ws_b2.send(WsMessage::Close(None)).await;
     h.close().await;
 }

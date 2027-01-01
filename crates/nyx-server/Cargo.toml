@@ -47,6 +47,7 @@ nyx-store = { path = "../nyx-store" }
 nyx-jobs = { path = "../nyx-jobs" }
 nyx-auth = { path = "../nyx-auth" }
 nyx-fetch = { path = "../nyx-fetch" }
+nyx-llm = { path = "../nyx-llm" }
 serde.workspace = true
 
 [lints]

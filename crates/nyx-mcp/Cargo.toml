@@ -33,6 +33,9 @@ http = "1"
 [dev-dependencies]
 rmcp = { workspace = true, features = ["client", "transport-async-rw"] }
 nyx-render = { path = "../nyx-render" }
+nyx-llm = { path = "../nyx-llm" }
+nyx-jobs = { path = "../nyx-jobs" }
+async-trait.workspace = true
 
 [lints]
 workspace = true
