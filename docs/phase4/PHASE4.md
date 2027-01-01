@@ -128,8 +128,8 @@ claims — none is planned to), restated at exit by reference.
 
 | # | Residual (source) | Decision | Rationale | Batch owner | Closing evidence |
 |---|---|---|---|---|---|
-| P4R-1 | R9(i): answer-by-URL misses sync-scrape snapshots in session/agent mode (snapshot-id path works; the demo workaround by id was never the gap closing — security-batch6-delta §5) | **FIX early in Phase 4, Batch 0.** Corpus visibility for sync-scrape snapshots in the answer/recall paths so the creating principal can resolve them (by URL and by id) with **owner/agent semantics preserved** — visibility is per-principal as today (`snapshot_visible_to` before body fetch), never widened to cross-principal readability | Scraping then asking about it by URL is the natural agent flow; leaving it broken through the scale-out phase would bake a fail-closed-but-useless shape into every cluster worker's corpus. The fix is a visibility/attribution correction in existing paths, not a new surface | Batch 0 | Agent-principal answer-by-URL succeeds on a sync-scrape fixture (contract test) **and** a foreign principal still gets indistinguishable not-found on the same snapshot/URL; recall agreement asserted for the creating principal; security delta review recorded for the visibility change |
-| P4R-2 | Descendant-RSS wording discrepancy (Batch 6 soak residual; security-batch6-delta §2, residual (ii)) | **Fix harness wording/measurement alignment in Batch 0 — cheap docs+harness fix, no re-run of the scored soak.** The harness collects **five drained samples** during the drain poll and judges the mean of drained samples only; pre-registration wording for any future soak is aligned to that measurement (or, if the drain poll cannot reliably retain five drained samples, the wording is reworded honestly to "final drained sample" — one of the two, recorded at Batch 0 entry, not both quietly) | The Phase 3 verdict stands exactly as arbitrated (recorded both ways, no budget moved post-hoc). What must not recur is a future soak pre-registering a statistic the harness cannot compute — literal last-5 rows are workload-contaminated (2,413–3,868 MiB with live descendants) and prove nothing about drained state | Batch 0 | Harness change + wording change in the same batch, with a plumbing smoke (non-evidence, labelled) showing five drained samples (or the reworded criterion) computed from artefacts; statement in Batch 0 status that the scored 2026-12-30 campaign is untouched and not re-run |
+| P4R-1 | R9(i): answer-by-URL misses sync-scrape snapshots in session/agent mode (snapshot-id path works; the demo workaround by id was never the gap closing — security-batch6-delta §5) | **FIX early in Phase 4, Batch 0.** Corpus visibility for sync-scrape snapshots in the answer/recall paths so the creating principal can resolve them (by URL and by id) with **owner/agent semantics preserved** — visibility is per-principal as today (`snapshot_visible_to` before body fetch), never widened to cross-principal readability | Scraping then asking about it by URL is the natural agent flow; leaving it broken through the scale-out phase would bake a fail-closed-but-useless shape into every cluster worker's corpus. The fix is a visibility/attribution correction in existing paths, not a new surface | Batch 0 | Agent-principal answer-by-URL succeeds on a sync-scrape fixture (contract test) **and** a foreign principal still gets indistinguishable not-found on the same snapshot/URL; recall agreement asserted for the creating principal; security delta review recorded for the visibility change; **Batch 0: FIXED `63329dc` (schema v11 origins, both backends) — see Batch 0 completion record** |
+| P4R-2 | Descendant-RSS wording discrepancy (Batch 6 soak residual; security-batch6-delta §2, residual (ii)) | **Fix harness wording/measurement alignment in Batch 0 — cheap docs+harness fix, no re-run of the scored soak.** The harness collects **five drained samples** during the drain poll and judges the mean of drained samples only; pre-registration wording for any future soak is aligned to that measurement (or, if the drain poll cannot reliably retain five drained samples, the wording is reworded honestly to "final drained sample" — one of the two, recorded at Batch 0 entry, not both quietly) | The Phase 3 verdict stands exactly as arbitrated (recorded both ways, no budget moved post-hoc). What must not recur is a future soak pre-registering a statistic the harness cannot compute — literal last-5 rows are workload-contaminated (2,413–3,868 MiB with live descendants) and prove nothing about drained state | Batch 0 | Harness change + wording change in the same batch, with a plumbing smoke (non-evidence, labelled) showing five drained samples (or the reworded criterion) computed from artefacts; statement in Batch 0 status that the scored 2026-12-30 campaign is untouched and not re-run; **Batch 0: FIXED `4850b01` (five-drained mean; smoke 52889274653 non-evidence) — see Batch 0 completion record** |
 | P4R-3 | Carried QA smallest-fixes, still open at Phase 3 exit (Batch 4: redirect wire test, transport egress tests, refusal-floor boundary, settle-upward assert; Batch 5: ticket failing-sink, second-socket holder, Studio pixel-change; Batch 3: mixed-template halved-confidence; Batch 4 residual (f): `llm:` repair-failure usage accounting) | **Dispositioned per item below — folded into the nearest batch touching that surface, swept in Batch 0 where the fix is test-only, or carried with a recorded reason. No silent drops, and no item is claimed fixed without its named test green in CI.** Batch 0 sweep items are test-only pins (plus the one authorised accounting fix, item 9): if any proves to need product change beyond its pin, Batch 0 stops on that item, records a Flag, and the chief re-dispositions before scope grows | These are coverage gaps around behaviours already code-verified at Phase 3 sign-off, not known defects — except item 9, which is a bounded accounting gap on a failure path. Pinning them in Batch 0 (or the nearest touching batch) is cheap insurance taken before cluster scale multiplies the call volume through the same paths | Batch 0 / Batch 5 per item (table below) | Per-item named tests (or, for item 9, the fix + test) green on CI with run IDs linked from the owning batch's status; any item not closed by its owning batch is restated at Phase 4 exit with its reason, verbatim |
 | P4R-4 | R1: WebRTC-UDP containment environment-incapable (`network_isolated=false`, TCP-only non-claim; Phase 3 Batch 0 spike runs 49781647768/50024302727) | **Stays a non-claim; NO Phase 4 work** unless a netns-capable environment appears. Recorded re-entry trigger: a runner/environment that can actually launch Chrome-in-netns and run the counting-UDP leg, at which point the pre-registered spike protocol from Phase 3 is re-run before any claim changes | The Phase 1/3 environments could not prove the negative; repeating the spike in the same class of environment buys nothing. Cluster workers must not claim network isolation either — a worker is a browser host with the same boundary, and docs/capability surfaces say so | None (tracked here; Batch 1 design must not assume UDP containment for worker networking) | No closing artefact in Phase 4. Exit table restates the non-claim verbatim; trigger recorded here is the evidence that re-opens it |
 | P4R-5 | R7: store bottleneck carried measured (192.82 pps median at `42da35a`, 91–94% top-level store share) | **Cluster batch re-baselines throughput on the cluster path** (Batch 2, against the Batch 0 single-node comparator). Optimisation only with before/after evidence on the same fixture + head; otherwise carried measured with fresh numbers. Neither `42da35a` figure is quoted as current after Batch 2 records its baseline | The governing question for Phase 4 is not single-node store share but whether the PG frontier/lease path becomes the scaling ceiling at 3 workers; that can only be answered by measuring the cluster path, and any fix must beat evidence, not anecdote | Batch 2 (re-baseline + any evidenced optimisation); Batch 6 restates | Bench artefacts: Batch 0 single-node comparator + Batch 2 cluster-path phase split (1/2/3 workers), recorded decision (fix with before/after runs, or carried measured with numbers) |
@@ -838,6 +838,25 @@ for arbitration, but do not silently become exit criteria here.
   clean-machine/docs work touches them, the Phase 3 trigger rule
   applies (re-verify cheaply or restate the boundary).
 
+- **F-9 — Batch 0 P4R-1 implementation vs architecture §1.2 detail
+  divergences (chief disposition; recorded 1 January 2027).** The
+  Batch 0 fix (commit `63329dc`, landed green before
+  `architecture.md` §1 was read in this batch — the tracks ran
+  concurrently) is congruent in placement with §1.2: additive
+  attribution table, scoped-visibility clause, creator threading
+  via `ScrapeExecutionOptions`, fail-closed foreign not-found.
+  Two design points diverge and are NOT silently normalised here:
+  (i) §1.2 table `snapshot_urls(... requested_url, final_url ...)`
+  with a first-writer `snapshots.principal_id` stamp vs the
+  shipped `snapshot_origins(..., url, ...)` table with no
+  `principal_id` stamp (visibility rides the origins clause
+  only); (ii) §1.2 URL matching on `requested_url OR final_url`
+  vs the shipped requested-URL-only match (pages-row precedent).
+  Correcting either is cheap but is a chief re-disposition item,
+  not a Batch 0 unilateral rewrite; Batch 1's design gate reviews
+  `architecture.md` against the executable sources (authority
+  order) and dispositions F-9 with it.
+
 ## Open owner blockers (tracked, not code)
 
 - **P4R-6 / R5 / U11 real-user run** — owner-arranged (D4 lineage);
@@ -893,6 +912,187 @@ Chief code-reading correction noted for P4R-1: `snapshots.principal_id`
 direct attribution; P4R-1 is therefore investigated as sync-scrape
 snapshots lacking both a pages-row URL linkage and principal
 attribution at write time (to be verified precisely in Batch 0).
+
+#### Batch 0 completion record (1 January 2027)
+
+Batch 0 lands as commits `6997be6` (plan + chief arbitration
+appendix), `63329dc` (P4R-1), `4850b01` (P4R-2), `4635a4f`
+(P4R-3 items 1/3/4/8), `4ec87b0` (P4R-3.9 pins, pre-fix),
+`de3a246` (P4R-3 items 2/5/6), `453d2dd` (P4R-3.9 fix +
+CI-harvested `Cargo.lock`), `1677668` (import fix + README
+semantics) and this docs commit — 9 pushes total, each `-s`
+with explicit pathspecs. Architecture track note:
+`architecture.md` landed at `8d39c4c` during Batch 0 (F-3
+decided there: PDF placement = content-type dispatch into new
+leaf crate `nyx-pdf`; Batch 3 records it at entry). No
+placement conflict with any Batch 0 item was found; two
+detail divergences from `architecture.md` §1.2 are recorded as
+Flag F-9 above for chief disposition at the Batch 1 gate.
+
+**P4R-1 (answer/recall sync-scrape visibility) — FIXED,
+`63329dc`.** Diagnosis (verified in code): sync scrape persisted
+via unattributed `put_snapshot` (`crates/nyx-jobs/src/scrape.rs`)
+— blob + snapshot row only, no `principal_id`, and the URL was
+persisted nowhere (no pages row exists for a sync scrape), so
+scoped visibility and by-URL resolution could never match for a
+non-owner caller on either backend. Fix shape: schema **v11 on
+both backends** — new `snapshot_origins(snapshot_id,
+principal_id, url, created_at)` table (one row per
+principal/snapshot/URL; content-addressed sharing stays honest
+under dedup). `execute_scrape` records the creating principal +
+requested URL at write time via new
+`StateStore::put_snapshot_with_origin` (SQLite + PG + `AnyStore`;
+REST/MCP handlers thread `creator_principal_id` through
+`ScrapeExecutionOptions`; CLI no-store path unchanged). Both
+scoped queries (`list_recent_snapshots_scoped`,
+`snapshot_visible_to`) gain an origins clause beside the existing
+pages/dataset/`principal_id` clauses; a new scoped URL resolver
+(`snapshot_url_scoped`) prefers the caller's own origin URL,
+then pages rows, and never returns another principal's origin
+URL. Foreign principals keep indistinguishable not-found by URL
+and by id and empty recall; owner/unscoped semantics unchanged;
+no dataset-path widening. Fresh-schema asserts: contract suite
+requires versions 1..=11 on SQLite and max=11 on PG plus the
+`snapshot_origins` table; upgrade assert `v10 -> v11` in
+`v4_platform.rs` (SQLite; PG leg covered by fresh-apply in
+store-contract). Tests: `sync_scrape_visible_to_creator_by_url_and_id_foreign_not_found`
+(real loopback sync scrape → creator answer by URL + by id +
+recall hit; foreign not-found both paths with zero provider
+spend; owner regression) and
+`sync_scrape_without_creator_stays_owner_only`, plus store
+contract `snapshot_origins_scoped_visibility_and_url` (runs on
+SQLite in `rust.yml`, PG+S3 in `store-contract.yml`).
+
+**P4R-2 (soak drained-sample alignment) — FIXED, `4850b01`.**
+Chief-fixed choice implemented (five drained samples, no
+rewording branch): the drain poll now retains five
+**consecutive** drained samples (descendant count ≤ baseline+2,
+5 s cadence, 60 s deadline) before segment end; descendant-RSS
+growth is judged on the **mean over drained samples only**
+against baseline + 512 MiB. The verdict artefact records
+`drained_samples`, `descendant_rss_drained_mean_mib` and
+`descendant_rss_n`; workload rows are never `drained`. A drain
+that times out before five records the honest smaller `n`
+(and, at zero drained with a baseline, an unverifiable-RSS
+reason). Descendant-count budget unchanged (return to baseline
++2 — matches the PHASE3 pre-registration; no residual
+discrepancy there). Unit pins:
+`descendant_rss_judged_on_drained_mean_only`,
+`descendant_rss_timeout_records_fewer_drained_and_growth_unverifiable`.
+Labelled NON-EVIDENCE plumbing smoke: Session Soak run
+`52889274653` (smoke=true, 6×60 s segments; final segment
+artefact verdict `descendant_rss_n=5`,
+`descendant_rss_drained_mean_mib=20.5`,
+growth +0.02 MiB; segment verdict fail reasons are only the
+smoke-scale workload minima, as designed). **The scored
+Phase 3 campaign 52652834231 is untouched, not re-run; its
+verdict stands exactly as arbitrated.**
+
+**P4R-3 sweep (items 1–6, 8 test-only; item 9 authorised fix).**
+No stop-rule Flags were raised: every pin proved test-shaped
+gaps, not product defects (item 6 landed in its constructible
+form, noted below).
+
+- Item 1 — `llm_http_cross_host_redirect_denied_on_wire`
+  (`4635a4f`): loopback stub A (127.0.0.1) 302s to host
+  127.0.0.2; typed `Transport` denial; zero requests reach the
+  target stub on the wire.
+- Item 2 — REST
+  `answer_rest_egress_denied_zero_provider_calls_and_audit_row`
+  and MCP `answer_mcp_egress_denied_zero_provider_calls_and_audit_row`
+  (`de3a246`): egress-denied `answer` returns typed
+  `authz_scope_missing`, provider counter 0, deny audit row
+  attributed to the agent principal, on both transports.
+- Item 3 — `refusal_floor_exactly_one_third_answers`
+  (`4635a4f`): exactly 1/3 matched query tokens answers
+  (provider called); just-below (1/4) refuses with
+  `REFUSAL_TEXT` and zero further calls.
+- Item 4 — `llm_settle_upward_exact_counters_and_ledger`
+  (`4635a4f`): reserve 100 → settle reported 170 leaves exact
+  counters (1 call / 170 tokens), exact ledger row, and exact
+  cap headroom consumption; green on SQLite (`rust.yml`) and
+  PG (`store-contract.yml` runs 53079307278 @`453d2dd`,
+  53080656446 @`1677668`).
+- Item 5 — `ticket_issue_failing_audit_sink_fails_closed_no_ticket`
+  (`de3a246`): armed failing sink on the issue path ⇒ typed
+  `AuditUnavailable`, no ticket-issue audit row lands, nothing
+  usable is minted; healthy-sink issue then works.
+- Item 6 — `ws_second_principal_ticket_cannot_take_holder_while_first_holds`
+  (`de3a246`): real listener; A holds a socket on A's session,
+  B presents B's own valid ticket against A's session ⇒ generic
+  4401 (no session detail), A's holder stream continues, B's
+  ticket unburned by the binding mismatch. Constructibility
+  note: a second principal cannot be *minted* a ticket for
+  another principal's session (issue is ownership-gated), so
+  cross-principal holder contention at the socket is refused at
+  consume/bind; same-principal re-start stays idempotent by
+  design (service-layer behaviour, unchanged).
+- Item 7 — Studio pixel-change: **Batch 5**, untouched here.
+- Item 8 — `mixed_template_learner_halves_confidence_and_picks_most_common`
+  (`4635a4f`): mixed table/dl templates ⇒ most-common candidate
+  wins at exactly halved confidence (0.95 × 0.5 = 0.475 asserted
+  against the validated single-template confidence).
+- Item 9 — FIX (`453d2dd`; pins `4ec87b0` committed pre-fix).
+  Semantics pinned by test first: sequence fake provider —
+  call 1 completes (invalid reply, reported usage 50), repair
+  call errors ⇒ call-1 usage settled exactly (counters 1 call /
+  50 tokens, one `llm-extract` ledger row, repair contributes
+  none, no double-count) and the settled call exhausts a
+  1-call cap; unreported variant keeps the reservation floor
+  with an unreported ledger row. Fix in
+  `crates/nyx-jobs/src/llm_extract.rs`: on provider error with a
+  completed call 1 (`done.usage` present, preserved by
+  `nyx-extract`), settle/record call-1 usage; only call-1
+  failure (`usage: None`) releases. Extract-layer pin:
+  `llm_rung_repair_provider_error_preserves_call1_usage`.
+  Transparency note: the pre-fix pin commit's first CI run
+  failed at compile (unused test binding; lockfile), so the
+  semantic red was confirmed by code trace + the pin design,
+  not by a separately observed red test run; the fix landed
+  with the corrected compile and is green.
+
+**Item 4 — single-node re-baseline comparator (Batch 2
+denominator).** Dispatched `bench-exit.yml` with
+`only=throughput` and the workflow's exit defaults exactly as
+shipped: 600 s measured window × 3 reps (median-of-3), 30 s
+warmup, 8 workers, 20 hosts, 100,000-page corpus, exit-mode
+blocking gate (≥40 pps). Run **53079261257** @ product SHA
+`453d2dd` (the following commit `1677668` changes only a test
+import + README; binaries identical). Result — **median
+159.62 pps** (reps 160.45 / 159.62 / 158.38; 0 failed pages;
+corpus exhausted in every rep inside the requested window —
+honest measured windows 551.5 / 553.5 / 557.4 s over ~88.3k
+completed pages each). Phase split (3-rep totals, ms): store
+7,464,162 (tx 7,353,294; claim 4,972,031; blob 17,433) vs fetch
+293,184 vs extract 10 — store ≈96% of fetch+store+blob, carried
+measured (compare the carried Phase 1 figure 192.82 pps @
+`42da35a`, P4R-5; runner is a shared 4-vCPU GitHub-hosted cell,
+fixture-bound caveats in the artefact methodology). Artefact:
+`nyxbench-throughput-exit-53079261257`. This median + split is
+THE single-node comparator Batch 2 scales against.
+
+**Verification at Batch 0 head (product SHA `1677668` +
+docs):** Rust run 53079792549 success (lint incl. clippy +
+dep-direction, msrv 1.94, gen clean, ubuntu test job);
+store-contract run 53080656446 success (PG + SeaweedFS legs);
+`just gen` clean (no API diff; lockfile regenerated by the CI
+gen job and committed at `453d2dd`). Pins intact
+(rmcp `=3.13.0`, chromiumoxide `=0.9.1`, object_store
+`=0.14.2`); MSRV 1.94.
+
+**Residuals (exact):** (1) Flag F-9 disposition owed by chief
+at the Batch 1 gate (principal_id stamp + final_url matching +
+naming alignment vs `architecture.md` §1.2). (2) Security delta
+review for P4R-1 + P4R-3.9 and QA delta for the sweep pins are
+chief-briefed next; Batch 1 entry waits on the security delta —
+not self-certified here. (3) Item 6 same-principal concurrent
+sockets: idempotent by design (unchanged); no test asserts
+same-principal single-socket exclusivity. (4) P4R-1 PG upgrade
+path (v10→v11 on Postgres) is covered by fresh-apply asserts in
+store-contract, not by a dedicated PG upgrade fixture.
+(5) Bench comparator rests on median-of-3 at `453d2dd` on a
+shared runner with corpus exhaustion inside the window —
+recorded with those caveats, not as a laboratory constant.
 
 ### Batch 1 status — not started
 
