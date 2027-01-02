@@ -5179,11 +5179,14 @@ impl SqliteStore {
     }
 
     /// Caller-scoped URL resolution for a snapshot (P4R-1):
-    /// pages-row URL first (job-corpus snapshots), else the
-    /// caller's own sync-scrape origin URL (most recent wins);
-    /// an unscoped (owner/operator) caller falls back to the most
+    /// the caller's own sync-scrape origin URL first (most recent
+    /// wins), else the pages-row URL (job-corpus snapshots); an
+    /// unscoped (owner/operator) caller then falls back to the most
     /// recent origin URL by any principal. A scoped caller never
-    /// receives another principal's origin URL.
+    /// receives another principal's origin URL. The pages-row
+    /// fallback is not principal-scoped, so callers must
+    /// visibility-check first (as current callers do); this
+    /// resolver is not an authorisation check on its own.
     pub async fn snapshot_url_scoped(
         &self,
         caller: Option<&str>,
