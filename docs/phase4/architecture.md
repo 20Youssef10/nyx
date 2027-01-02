@@ -128,7 +128,7 @@ actually in the tree today, and the gaps Phase 4 must close:
 | Robots/politeness | `RobotsCache` per process, 6 h TTL definitive / 5 min negative (`nyx-fetch/src/lib.rs:37–42`, `ROBOTS_TTL`); driver politeness map reserves per-host fetch-start slots in-process (`driver.rs:283`), `Crawl-delay` raises the floor | Per-worker caches multiply robots fetches (acceptable, §2.8); per-process delay floors violate FR-4 domain-wide in a cluster unless PG-backed (§2.8) |
 | Budgets | Atomic `try_reserve_usage` (conditional upsert on `usage_daily`, both backends; `nyx-auth::try_reserve_budget` wraps it); server-side estimator `estimate_from_spec` (Batch 0/R2 lesson: never caller-declared `max_pages` alone); settle-to-actuals on complete/fail/cancel paths in `run_worker_once` | Atomicity already PG-safe (§2.8); the cluster work is exactly-once settlement by the job-completion winner, not new reservation machinery |
 | Blobs | `BlobStore` trait (`nyx-store/src/blob.rs`): local FS (temp+rename publish, write-if-absent, per-process lock) and S3 (`object_store =0.14.2` pinned; head-check dedup put, `blob.rs:254`). Ordering: blob bytes before the referencing DB tx (orphan, never dangling). Backend selection env-driven (`config.rs`): `NYX_DATABASE_URL`, `NYX_BLOB_BACKEND`, `NYX_S3_*` | S3 put race on identical content is benign-by-construction (§2.6); local FS cross-process rename is **not** a supported cluster data plane (§2.6) |
-| Schema/migrations | `schema_migrations` versioned, current **v10** (v7 sessions, v8 vault/profiles, v9 recipes, v10 llm usage — `lib.rs:1556`ff; PG mirror `pg.rs:642`). `init_schema()` auto-migrates on every `build_state` (`nyx-server/src/lib.rs:539`). No `store migrate` command (`StoreCommand` = `gc|purge` only, `nyx-cli/src/main.rs:697`) | No advisory lock in PG `init_schema_inner` (concurrent coordinator+worker startups race DDL — §2.11); no downgrade guard (DB newer than binary); no explicit migrate command |
+| Schema/migrations | `schema_migrations` versioned (v7 sessions, v8 vault/profiles, v9 recipes, v10 llm usage — `lib.rs:1556`ff; PG mirror `pg.rs:642`). **Correction (Batch 1, 2 Jan 2027): current is v11 (`snapshot_origins`, Batch 0 landed after this inventory was written); the cluster bump is therefore v12** (`cluster-design.md` §0.2 C1). `init_schema()` auto-migrates on every `build_state` (`nyx-server/src/lib.rs:539`). No `store migrate` command (`StoreCommand` = `gc|purge` only, `nyx-cli/src/main.rs:697`) | No advisory lock in PG `init_schema_inner` (concurrent coordinator+worker startups race DDL — §2.11); no downgrade guard (DB newer than binary); no explicit migrate command |
 | Metrics/logs | `/metrics` = 5 in-process counters (`nyx_jobs_submitted_total`, `nyx_jobs_completed_total`, `nyx_jobs_failed_total`, `nyx_pages_fetched_total`, `nyx_requests_total`, `nyx-server/src/lib.rs:393–445`) + `nyx_audit_dropped_total` appended in the handler (`:2733`, sourced from `PrincipalService::audit_failure_count`). Logs are `eprintln!` text throughout; no tracing/OTel dependency in the workspace | FR-34's "OTel-compatible structured logs" is aspirational today: §5.4 inventories honestly and adds cluster gauges sourced from PG (workers have no HTTP listener in v1) |
 | Sessions hosting | `nyx-session` service owns live drivers **in-process** ("no cross-process attach except through `serve` or an explicit external CDP endpoint", `nyx-session/src/lib.rs:16`); `serve` attaches a Chromium factory when discoverable, else session routes are honest 503 (`nyx-server/src/lib.rs:4181`). View tickets: 256-bit, hash-only, 60 s, single-use (Phase 3 Batch 5) | Sessions cannot move to workers without a new stateful placement design — §2.7 keeps them serve-local and §4 reuses the ticket precedent for CDP attach |
 | Admin/audit/retention | Principals API exists (`admin` scope create/list/revoke). `list_audit(limit)` in store; `export --everything` writes `audit.jsonl` (CLI-local). Retention implemented only for webhook deliveries (7 d sweep in the serve tick) and blob GC two-phase trash (local; `nyx store gc`). Data-model §5 defaults (pages 30 d, audit 90 d, datasets `days:90` server template) are **not** implemented as sweeps | §5 designs the missing audit export route, retention sweeps and S3 GC |
@@ -165,6 +165,25 @@ snapshot id instead). No other Batch 0 item is designed here.
   sync scrapes, so the URL is never matched.
 
 ### 1.2 Design (additive schema, next version number)
+
+> **Amendment (Batch 1, 2 January 2027 — Flag F-9 disposition,
+> chief-ratified):** the shipped Batch 0 model is normative and
+> supersedes the design below where they differ. Shipped (v11,
+> both backends): `snapshot_origins(snapshot_id, principal_id, url,
+> created_at)`, PK `(principal_id, snapshot_id, url)`; **no**
+> first-writer `snapshots.principal_id` stamp on the sync path
+> (visibility rides the per-(principal, snapshot, URL) origins
+> clause — strictly more precise than a stamp on a content-
+> addressed shared row, and it cannot steal attribution);
+> write via `put_snapshot_with_origin` threading
+> `creator_principal_id` from the authenticated principal;
+> matching is requested-URL (`url`) only today. Batch 1 decision
+> (`docs/phase4/cluster-design.md` §6): v12 adds a nullable
+> `final_url` column recorded at sync-scrape write time, matched
+> within the caller's own origins; frontier completions write no
+> origin rows (job attribution via pages/`submitted_by` suffices).
+> The text below is retained as the pre-implementation design
+> record; do not implement from it where this amendment differs.
 
 Whichever schema bump lands first in Phase 4 takes the next version
 (Batch 0's fix is the expected first; cluster §2 takes the following
@@ -329,7 +348,15 @@ flowchart TB
 - **Split-brain rule S1:** at most one `serve` process holds the
   lease at any DB-clock instant; `fire_due_schedules`/tick
   re-validates owner+token before firing (existing `LeaseLost`
-  path). A partitioned ex-coordinator that loses PG contact cannot
+  path). **Correction (Batch 1, 2 Jan 2027 — C4,
+  `cluster-design.md` §0.2/§4):** `JobService::tick` today
+  discards the acquire token and `serve` passes the shared
+  constant owner `"serve-scheduler"`, so a second coordinator can
+  acquire by the same-owner arm; monitors also run regardless of
+  lease outcome. Cluster mode therefore requires a per-process
+  unique owner + lease-gated monitors (Batch 2 obligation); the
+  invariant's present-day protection is the deterministic job id +
+  `schedule:{id}:{instant}` idempotency key. A partitioned ex-coordinator that loses PG contact cannot
   fire (its tick errors are swallowed by the loop today —
   `let _ = jobs.tick(...)` at `nyx-server/src/lib.rs:4286` — and
   Batch 2 surfaces a `scheduler_lease_lost_total` metric, §5.4,
@@ -505,7 +532,9 @@ Advisory locks rejected.**
   shape misbehaves under the pinned sqlx/PG versions (Batch 1 gate
   probes it in `store-contract` before Batch 2 commits to it):
   loop the existing LIMIT-1 statement **inside one transaction**
-  (today's PG batch loops it per statement, each its own tx). Same
+  (**Correction, Batch 1, 2 Jan 2027 — C2:** today's PG batch
+  already loops it inside one transaction, `pg.rs:2049-2083`; the
+  fallback is the existing shape, cost-free to adopt). Same
   invariants, more round-trips; the job-row lock still bounds the
   gate race correctly. Either shape is one commit for the batch —
   a crashed claimer rolls back the whole batch, never half-claims.
@@ -538,7 +567,7 @@ Advisory locks rejected.**
 | Lease | TTL | Renewal | Notes |
 |---|---|---|---|
 | Frontier batch | **180 s** | Batch heartbeat every **45 s** (TTL/4) from the process heartbeat task: one UPDATE keyed `(job_id, lease_owner, batch_id)` extends `lease_until` + stamps `heartbeat_at` for all rows in the batch | Each row's fencing token is **unchanged** by renewal (renewal is not a re-claim). A worker that misses 4 renewals (partition/crash) loses the batch at expiry; stale completions are fencing-rejected |
-| Job supervisor / exclusive job | **180 s** | Same 45 s heartbeat task renews `jobs.lease_until` under `(owner, fencing_token)` (new `renew_job_lease`, §2.4.4) | Replaces today's must-finish-in-300 s cliff. Exclusive long ops (export/reprocess over 1M snapshots) become safe. `WorkerConfig.lease_ttl_secs` default changes 300 → 180 with the renewal API landing in the same batch — single-node behaviour is strictly more permissive, and existing fencing tests pin the semantics |
+| Job supervisor / exclusive job | **180 s** | Same 45 s heartbeat task renews `jobs.lease_until` under `(owner, fencing_token)` (new `renew_job_lease`, §2.4.4) | Replaces today's must-finish-in-300 s cliff. Exclusive long ops (export/reprocess over 1M snapshots) become safe. **Amended (Batch 1, 2 Jan 2027 — C7):** `WorkerConfig.lease_ttl_secs` default stays 300 for single-node (no renewal there); cluster personalities pass 180 explicitly with renewal landing in the same batch (`cluster-design.md` §3.2). Existing fencing tests pin the semantics |
 | Scheduler (unchanged) | 60 s | 1 s tick re-acquire by holder | Existing singleton; token bumps per acquire (today's semantics, `tick` uses the returned token immediately) |
 | Worker registry | 135 s (`lease_until`) | 45 s heartbeat upsert | Freshness = row exists with `lease_until > db_now`; coordinator gauge counts fresh rows (§5.4) |
 

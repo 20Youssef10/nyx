@@ -856,6 +856,17 @@ for arbitration, but do not silently become exit criteria here.
   not a Batch 0 unilateral rewrite; Batch 1's design gate reviews
   `architecture.md` against the executable sources (authority
   order) and dispositions F-9 with it.
+  **Disposition (chief, recorded at Batch 1 entry, 2 January
+  2027):** adopt the shipped `snapshot_origins` model as
+  security-equivalent (no `principal_id` stamp — the origins
+  clause is strictly more precise); `architecture.md` §1.2
+  amended in this batch (dated amendment note) to align detail
+  to the shipped model. `final_url` recording is a Batch 1
+  design decision: **record requested + final URL for sync
+  origins in v12; frontier completions write no origin rows**
+  (`cluster-design.md` §6). Security delta recommendation
+  (`reviews/security-batch0-delta.md` §2) concurred: accept
+  shipped, amend §1.2 at the Batch 1 gate, no Batch 0 rework.
 
 ## Open owner blockers (tracked, not code)
 
@@ -1050,6 +1061,16 @@ form, noted below).
   semantic red was confirmed by code trace + the pin design,
   not by a separately observed red test run; the fix landed
   with the corrected compile and is green.
+  **Annotation (QA-D1, Batch 1 entry, 2 January 2027 — appended,
+  history above not rewritten):** the parenthetical causes are
+  corrected per the QA delta review — pin commit `4ec87b0` failed
+  at compile with **E0308** mismatched types at
+  `crates/nyx-llm/tests/http_contract.rs:174` (tuple-pattern over
+  `TcpStream`, from `4635a4f`), and fix commit `453d2dd`'s own run
+  failed with **E0599** (`list_audit` without `AuthStore` in
+  scope, `batch7_rest.rs:349`); green arrived at `1677668`. The
+  "no observed semantic red" substance and the Batch 0 outcome
+  are unaffected.
 
 **Item 4 — single-node re-baseline comparator (Batch 2
 denominator).** Dispatched `bench-exit.yml` with
@@ -1094,7 +1115,73 @@ store-contract, not by a dedicated PG upgrade fixture.
 shared runner with corpus exhaustion inside the window —
 recorded with those caveats, not as a laboratory constant.
 
-### Batch 1 status — not started
+### Batch 1 status — in progress (entered 2 January 2027)
+
+**Batch 0 gate status (recorded at Batch 1 entry):** both Batch 0
+delta reviews PASS — security **FINAL: YES**
+(`reviews/security-batch0-delta.md`) and QA **PASS WITH
+RESIDUALS** (`reviews/qa-batch0-delta.md`), committed in Step 0
+(`3ce0f21`). QA-D2 (reversed `snapshot_url_scoped` doc comment)
+fixed comment-only (`cad2d63`); QA-D1 annotation appended to the
+Batch 0 completion record above (E0308 `http_contract.rs:174` for
+`4ec87b0`; E0599 `list_audit` import for `453d2dd`, green at
+`1677668`) — history annotated, not rewritten. F-9 disposition
+recorded under Flag F-9 above (adopt shipped `snapshot_origins`;
+§1.2 amended this batch). **Batch 1 entered.**
+
+**Deliverable landed:** [`cluster-design.md`](cluster-design.md)
+(ADR-grade gate artefact, no cluster implementation code) +
+`architecture.md` §1.2 F-9 amendment and lease-fact corrections
+(C1 schema v12 numbering, C2 PG batch already one-tx, C4 scheduler
+owner/token/monitors, C7 TTL default — corrections register in
+`cluster-design.md` §0.2).
+
+**Decisions log (normative for Batch 2; rationale in the design
+doc):**
+
+- Topology: one coordinator (`serve --mode cluster`, sole
+  scheduler, internal pool OFF by default) + N workers
+  (`worker --mode worker`); PG control plane; **no worker RPC
+  v1**; second coordinator tolerated (lease denies tick);
+  `run_crawl` intact, only `process_claim` extracted.
+- Claim: lease-column CAS in job-row-locked tx,
+  `FOR UPDATE SKIP LOCKED`; single-statement preferred,
+  LIMIT-1-loop-in-one-tx fallback — choice by the §11 probe
+  criteria (Batch 2 entry check, thresholds pre-fixed).
+- Leases: TTL 180 s / heartbeat 45 s; NEW `renew_job_lease` +
+  `renew_frontier_batch` (none exists today: job TTL 300 s,
+  serve-path frontier TTL 300 s, driver default 30 s); fencing
+  +1 per (re)claim, never on renewal; DB-clock maths on new PG
+  paths.
+- Scheduler (F-7): coordinator-only via singleton id = 1, TTL
+  60 s; Batch 2 must add per-process unique owner + lease-gated
+  monitors (absent today); double-fire proof obligations stated
+  (§4 of design doc), Batch 2 implements the tests.
+- Identity: `PrincipalKind::Worker` + `cluster:work` ratified;
+  `audit:export` ratified for Batch 5; recheck at claim +
+  heartbeat; revocation ≤ batch boundary.
+- F-9 `final_url`: sync origins record requested + final (v12,
+  creator-scoped match); frontier completions write no origins
+  rows. PG/SQLite parity is a Batch 2 contract obligation.
+- Render-in-crawl: refused `configuration_required` in cluster
+  mode, never silently downgraded (new invariant I12).
+
+**Pre-registered scaling numbers (F-5; fixed before any scored
+run):** 1M-page fixture, ≥200 hosts, 2–4 KiB pages, politeness
+0 in fixture; committed-exactly-once + order-independent dataset
+SHA vs 1-worker baseline; kill-9 leg; extra fetches ≤1% no-kill;
+linear-ish = `pps/worker(W=3) ≥ 0.75 × pps/worker(W=1)` median-of-3
+on the 100k subset; phase splits recorded (P4R-5); CI =
+store-contract-shaped PG + pinned SeaweedFS, dispatch + weekly,
+segmented if the 360-min cap binds. Full text:
+`cluster-design.md` §10.
+
+**Entry/exit state:** Batch 1 exit = design + sign-offs recorded.
+Sign-offs (security + architecture records) are chief-briefed
+**after** this design doc lands and are not self-certified here;
+no Batch 2 commit lands before both are committed. Batch 1 is
+therefore entered and its design landed, with the gate verdict
+outstanding by construction. No exit language is claimed.
 
 ### Batch 2 status — not started
 
