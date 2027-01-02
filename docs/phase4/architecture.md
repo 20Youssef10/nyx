@@ -331,6 +331,14 @@ flowchart TB
    protocol beyond the existing singleton lease row is built:
    the lease **is** the election, and it already survived Spike S1
    race tests (`scheduler_race_multi_store_fires_exactly_once`).
+   **Correction (Batch 1 gate, 2 Jan 2027 — A1):** "never ticks"
+   holds only once the gate amendments land: a tick that outlives
+   the 60 s TTL admits a concurrent second ticker today (token
+   discarded, C4), so the second coordinator *can* tick in that
+   window until Batch 2 adds per-fire revalidation + CAS advance
+   (`cluster-design.md` §4 as amended). The tolerated-second
+   topology's safety then rests on the corrected §4 proof, not on
+   entry-only acquire.
 5. **Scheduling precedent preserved verbatim:** only `serve`
    personalities ever call `tick`. Workers have no scheduler code
    path wired in their composition root (the function exists in
@@ -356,7 +364,17 @@ flowchart TB
   lease outcome. Cluster mode therefore requires a per-process
   unique owner + lease-gated monitors (Batch 2 obligation); the
   invariant's present-day protection is the deterministic job id +
-  `schedule:{id}:{instant}` idempotency key. A partitioned ex-coordinator that loses PG contact cannot
+  `schedule:{id}:{instant}` idempotency key. **Extended
+  correction (Batch 1 gate, 2 Jan 2027 — A1/C9):** that protection
+  covers exactly-one *job row* only. The tick-path replay refund
+  (`id != job_id`, `nyx-jobs/src/lib.rs:1215`) never fires on tick
+  replay (deterministic id equals the replayed row id), so budget
+  double-reserves on replay today; and `next_due` advance is an
+  unconditional UPDATE that overlapping tickers can regress.
+  Batch 2 therefore also owes per-fire token revalidation, CAS
+  `next_due` advance, and a created/replayed flag making the
+  replay refund exact (`cluster-design.md` §4 as amended).
+  A partitioned ex-coordinator that loses PG contact cannot
   fire (its tick errors are swallowed by the loop today —
   `let _ = jobs.tick(...)` at `nyx-server/src/lib.rs:4286` — and
   Batch 2 surfaces a `scheduler_lease_lost_total` metric, §5.4,
@@ -495,7 +513,7 @@ both backends):
 | `host TEXT NOT NULL DEFAULT ''` | Denormalised lower-case host (port/brackets stripped) computed at enqueue by the store layer (pure parser mirroring `host_of` in `driver.rs:190` — grouping key for politeness, **not** a security decision; SSRF parsing stays in `nyx-fetch`). Backfilled for pre-existing rows by the migration (chunked by PK cursor; PG/SQLite UPDATE in bounded batches inside the migration — a 1M-row table must not be rewritten in one statement under a startup lock). Rows with `host=''` (migration window races) claimable with process-local politeness only |
 | `priority INTEGER NOT NULL DEFAULT 0` | Claim order `priority DESC, depth ASC, created_at ASC, url ASC`. No surface exposes it in v1 (reserved for a future spec field); default 0 preserves today's order exactly |
 | `heartbeat_at BIGINT` | Last batch-renewal stamp (diagnostics + lease-lag metrics) |
-| `batch_id TEXT` | Claim-group id (`<worker_id>:<n>`), set at claim, cleared on release/complete — batch renew/release and metrics group by it |
+| `batch_id TEXT` | Claim-group id (`<worker_id>:<per-process-ulid>:<n>` — **gate correction, 2 Jan 2027 (O1):** the ULID/epoch component is normative; `<worker_id>:<n>` alone collides across process restarts and would let a restarted worker renew a dead incarnation's batch), set at claim, cleared on release/complete — batch renew/release and metrics group by it |
 
 New tables:
 
@@ -568,12 +586,22 @@ Advisory locks rejected.**
 |---|---|---|---|
 | Frontier batch | **180 s** | Batch heartbeat every **45 s** (TTL/4) from the process heartbeat task: one UPDATE keyed `(job_id, lease_owner, batch_id)` extends `lease_until` + stamps `heartbeat_at` for all rows in the batch | Each row's fencing token is **unchanged** by renewal (renewal is not a re-claim). A worker that misses 4 renewals (partition/crash) loses the batch at expiry; stale completions are fencing-rejected |
 | Job supervisor / exclusive job | **180 s** | Same 45 s heartbeat task renews `jobs.lease_until` under `(owner, fencing_token)` (new `renew_job_lease`, §2.4.4) | Replaces today's must-finish-in-300 s cliff. Exclusive long ops (export/reprocess over 1M snapshots) become safe. **Amended (Batch 1, 2 Jan 2027 — C7):** `WorkerConfig.lease_ttl_secs` default stays 300 for single-node (no renewal there); cluster personalities pass 180 explicitly with renewal landing in the same batch (`cluster-design.md` §3.2). Existing fencing tests pin the semantics |
-| Scheduler (unchanged) | 60 s | 1 s tick re-acquire by holder | Existing singleton; token bumps per acquire (today's semantics, `tick` uses the returned token immediately) |
+| Scheduler (unchanged) | 60 s | 1 s tick re-acquire by holder | Existing singleton; token bumps per acquire. **Correction (Batch 1 gate, 2 Jan 2027 — A1/C4):** today's `tick` does **not** use the returned token at all (`let _token`, `nyx-jobs/src/lib.rs:1115`) — the earlier parenthetical here was wrong. Batch 2 cluster mode holds the token and revalidates per fire (`cluster-design.md` §4) |
 | Worker registry | 135 s (`lease_until`) | 45 s heartbeat upsert | Freshness = row exists with `lease_until > db_now`; coordinator gauge counts fresh rows (§5.4) |
+
+**Renewal predicates (gate-pinned, Batch 1 gate, 2 Jan 2027 — O1):**
+`renew_job_lease` matches `state='running' AND lease_owner AND
+fencing_token` (0 rows = lease-lost); `renew_frontier_batch`
+matches `state='fetching' AND lease_owner AND batch_id` — normative
+text in `cluster-design.md` §3.2. Renewal is called only behind the
+worker-principal recheck (§2.5).
 
 **Batch size — adaptive, bounded.** Start 16. After each batch, from
 the rolling mean page-processing time `m` (worker-local EWMA,
-seconds): `time_cap = clamp(floor(60 / m), 4, 64)` (target ≤60 s of
+seconds; **gate-pinned parameters, 2 Jan 2027 — O4:** α = 0.2,
+`m` measured fetch-start → commit excluding politeness sleep/
+reserve/claim time, per-task state — `cluster-design.md` §2.7):
+`time_cap = clamp(floor(60 / m), 4, 64)` (target ≤60 s of
 work per batch — comfortably inside the 180 s TTL even if one
 renewal is missed); grow by `max(1, batch/4)` on a clean batch, halve
 on any lease-lost outcome, never outside `[4, 64]`; effective batch
@@ -679,10 +707,22 @@ requires PG).
   (misconfiguration, accidental cross-talk, audit attribution),
   **not** a security boundary against a malicious worker host.
   Cluster workers are operator-trusted infrastructure on the same
-  footing as `serve` itself; the runbook (§6) says so, and docs
-  must not claim otherwise. (An RPC-only worker API that could
-  enforce least-privilege properly is a post-v1 redesign — noted,
-  not built.)
+  footing as `serve` itself **for PG/S3 writes**; the runbook (§6)
+  says so, and docs must not claim otherwise. **Corrections (Batch 1
+  gate, 2 Jan 2027 — D2/D3):** (i) asymmetry — "same footing" is
+  incomplete overall: the coordinator additionally holds the vault
+  passphrase path, session/profile machinery, scheduler firing and
+  the admin surface, so coordinator ⊃ worker blast radius
+  (credential inventory in `cluster-design.md` §5.1); workers hold
+  **no** vault passphrase, **no** LLM provider key, and no session
+  factory. (ii) The `llm:` rung executes **coordinator-only** in
+  cluster mode (verified: sync REST/MCP only today; frontier
+  `llm:` refused at submit — `cluster-design.md` §5.2). (iii) Audit:
+  heartbeat/renewal rows are excluded by matrix; claim/release/
+  takeover/fence-denied/revocation/scheduler-lease-loss rows are
+  included under the worker principal id (`cluster-design.md`
+  §5.3). (An RPC-only worker API that could enforce
+  least-privilege properly is a post-v1 redesign — noted, not built.)
 - **Revoked worker mid-crawl:** revocation takes effect at the
   next claim or heartbeat boundary (≤45 s + current batch). On
   detection the worker: finishes no new pages; completes the
@@ -776,19 +816,35 @@ commits to.
   for redirects/robots inside `fetch` (the documented sync-map
   remainder class) and (b) pages committed by in-flight batches
   between a revocation/cancel commit and workers' next batch
-  boundary — bounded by `workers × batch_size`, asserted in the
+  boundary — bounded by `processes × cfg.workers × batch_max`
+  (**gate correction, 2 Jan 2027 — A3:** the unit is the task-stream;
+  at defaults W=3 × 4 × 64 = **≤768**, not `workers × batch_size`
+  per process — `cluster-design.md` §7), asserted in the
   PG contract suite with 3 real worker processes.
-- **Politeness — domain-wide in cluster mode (decision):**
+- **Politeness — in cluster mode (decision; gate-amended scope A2:
+  interval domain-wide, in-flight cap per-(job, host) — point 1):**
   1. *Per-host in-flight cap* (FR-4 default 2): enforced in the
      claim SQL via the `host_inflight` count (§2.4.1) — a batch
      never contains a third concurrent claim to a host at cap,
-     across all workers and jobs. Cap is config (`--host-concurrency`,
-     default 2), mirroring today's in-process map semantics.
+     across all workers **for the same job**. **Gate correction
+     (Batch 1 gate, 2 Jan 2027 — A2):** the cap is **per-(job,
+     host)** (the count and `idx_frontier_host_inflight` are keyed
+     `(job_id, host)` under that job's row lock); *N* concurrent
+     jobs to one host admit up to `2N` in flight. Only the
+     fetch-start interval (point 2) is domain-wide. Decision +
+     reason in `cluster-design.md` §2.4. Cap is config
+     (`--host-concurrency`, default 2), mirroring today's
+     in-process map semantics.
   2. *Minimum fetch-start interval*: `reserve_host_start` performs
      one atomic PG update per page fetch (cluster mode only; the
      single-node driver keeps its in-memory reserve — same rule,
      cheaper home). It returns the wait until the reserved slot;
-     the worker sleeps, then fetches. `Crawl-delay` floors raise
+     the worker sleeps, then fetches. **Gate correction (Batch 1
+     gate, 2 Jan 2027 — D1):** all reserve quantities are capped —
+     max interval 3,600 s, max stored floor 3,600 s, horizon clamp
+     `next_start_at ≤ db_now + 86,400 s`, schema CHECKs + reserve-SQL
+     `LEAST` (`cluster-design.md` §7); uncapped PG politeness state
+     is a persistent domain-wide fetch lockout. `Crawl-delay` floors raise
      `crawl_delay_floor_secs` via `GREATEST` update when any worker
      learns them. First-fetch learning window (one page per worker
      before a peer's delay propagates) is documented, bounded by
@@ -823,7 +879,7 @@ commits to.
 | PG unavailable / slow | Claims and completions fail; workers back off (existing bounded busy-retry → sleep → retry loop, no spin); blob puts already landed become orphans if their tx cannot commit; on recovery, expiry/reclaim resumes everything. No degraded file-lock fallback is ever taken (locked decision) | Full |
 | PG failover (managed HA) | **Out of scope for v1's own guarantees:** a single PG primary is the reference topology; pooled connections fail over at the sqlx/driver layer if the operator runs HA PG (`verify at implementation: sqlx 0.9 pool behaviour on failover, 31 Dec 2026`). Lease columns make a failover-safe (no split-brain writes to a divergent primary would be an operator topology error, same class as two PG primaries anywhere) | Fencing prevents stale commits after reconnect |
 | Clock skew | Lease maths on DB clock (§2.4.3); skew > TTL ≡ partition for liveness; fencing keeps commits exactly-once regardless | Full (safety), liveness degrades gracefully |
-| Poison page (hangs parser/fetcher) | Fetch deadline (20 s default) + size caps bound the network side; extraction runs on ≤10 MB bodies; attempts cap (3) terminal-fails the row; a panicking page task fails its batch loudly (worker exits the batch, leases expire/explicit release) instead of corrupting shared counters — panic = process-level fault isolation by design: Batch 2 wraps per-page processing so a panic cannot strand counters in `fetching` beyond TTL | Row terminally failed or reclaimed; job continues |
+| Poison page (hangs parser/fetcher) | Fetch deadline (20 s default) + size caps bound the network side; extraction runs on ≤10 MB bodies; attempts cap (3) terminal-fails the row; a panicking page task fails its batch loudly (worker exits the batch, leases expire/explicit release) instead of corrupting shared counters — panic = process-level fault isolation by design: Batch 2 wraps per-page processing so a panic cannot strand counters in `fetching` beyond TTL. **Gate correction (Batch 1 gate, 2 Jan 2027 — A4/I13):** attempts increment today only in `complete_page`'s failure arm, so a process-fatal poison (never reaches `complete_page`) reclaim-looped forever; Batch 2 increments `attempts` **at reclaim inside the claim tx** (both backends) and terminally `failed`s the row (with its `lease_expired` pages row) at the bound — `cluster-design.md` §2.8 | Row terminally failed (`done`/`failed` terminal under arbitrary worker deaths, I13); job continues |
 | S3 unavailable | Blob put fails **before** any DB tx: page outcome = retryable store failure, batch released/backed off; supervisor does not fail the job on transient store errors (bounded retries already in `retry_busy`/`retry_pg`) | No dangling rows; orphans GC'd |
 | Disk pressure on PG host | Operator concern (runbook §6: PG growth is frontier+pages+events; retention sweeps §5.3 bound it) | — |
 
@@ -884,6 +940,12 @@ a recorded amendment, Phase 3 precedent):
   `pps_per_worker(3) ≥ 0.75 × pps_per_worker(1)` (i.e. 3-worker
   throughput ≥ 2.25× the 1-worker throughput), **and** PG CPU/tx
   phase split reported (the R7 tx-dominance question on PG).
+  **Gate correction (Batch 1 gate, 2 Jan 2027 — A5): external
+  validity bound.** The fixture is politeness-0: the ratio proves
+  PG/claim-path scaling only and says nothing about
+  politeness-bound production crawls, where throughput scales
+  with hosts × interval, not workers. Exit wording must carry
+  this bound (`cluster-design.md` §10).
   The full 1M run executes at W=3 (correctness invariants +
   wall-clock published); the ratio claim rests on the subset legs.
   If the fixture server caps below the ratio, the verdict records
@@ -900,7 +962,12 @@ a recorded amendment, Phase 3 precedent):
   it runs as **segmented dispatch legs** (resume-by-job-id is the
   existing kill-9 contract) with the segmentation stated in the
   artefact — the Phase 3 soak's "segmented campaign" honesty
-  pattern, never "one uninterrupted run" wording.
+  pattern, never "one uninterrupted run" wording. **Gate
+  correction (Batch 1 gate, 2 Jan 2027 — A5):** resume-by-job-id
+  does not survive ephemeral GitHub jobs (PG + SeaweedFS die with
+  the job); the specified carry is `pg_dump` + SeaweedFS data dir
+  + `manifest.json` per segment, same-`job_id` resume, cumulative
+  recomputation from the restored DB (`cluster-design.md` §10).
 - Compose (§6) is exercised in the Batch 6 runbook, **not** used
   for the perf legs (process spawn removes container-scheduling
   noise from the ratio).
@@ -932,23 +999,33 @@ must obey:
   startups serialise instead of racing DDL (today's PG
   `init_schema_inner` has no lock — Batch 2 fixes this as part of
   the v11 landing; `store-contract` gains a concurrent-init test).
+  **Gate correction (Batch 1 gate, 2 Jan 2027 — A6):** today's
+  `init_schema_inner` is per-statement **autocommit** with the
+  version mark separate (only the v4 rebuild is transactional), so
+  the "same tx as its DDL" property above is a Batch 2 obligation,
+  not current behaviour. Normative semantics: one tx per version
+  (DDL+mark) on both backends, except the v12 `host` backfill
+  (chunked commits between DDL tx and mark tx — resumable, never
+  atomic) and any `CONCURRENTLY` index (idempotent-resume)
+  (`cluster-design.md` §9).
 - **Downgrade guard:** startup refuses when
   `max(schema_migrations) > binary's known max` with a typed
   `configuration_required`-class storage error naming both
   versions (today an older binary would silently ignore a newer
   schema — Batch 2 closes that).
-- **Rollback story:** because v11/Batch-0 are additive, rolling
-  the binary back to v10 code against a v11 database is safe
-  (old claim SQL names its columns explicitly; new tables are
-  ignored) — the guard above must therefore distinguish
-  "newer schema, additive-only known-safe" no — simpler and
-  safer: the guard refuses any newer-than-known schema **except**
-  versions the running binary explicitly lists as
-  rollback-tolerated (maintained list in `nyx-store`, initially
-  the Phase 4 expand-only versions). Destructive future migrations
-  (when they exist) are forward-only with the §6 backup/restore
-  procedure as the rollback path. This table is the contract;
-  Batch 2 implements exactly it.
+- **Rollback story (corrected at the Batch 1 gate, 2 Jan 2027 —
+  A6):** the tolerated-versions list as written here is
+  **withdrawn** — a list inside a binary cannot make an
+  already-shipped v11 binary tolerate a v12 database it does not
+  know. Coherent rule: startup **always refuses** when
+  `max(schema_migrations) > binary's known max` (typed error naming
+  both versions; `M ≤ K` migrates forward). Rollback across a
+  schema bump is therefore **restore**: pre-upgrade backup pair
+  (§6.3) + the binary matching the restored schema — never an old
+  binary on a new DB. Pre-guard shipped binaries silently ignore
+  a newer schema instead of refusing (recorded residual; runbook
+  forbids rolling them back across the v12 bump). Normative text:
+  `cluster-design.md` §9.
 - **Large-table indexes:** `CREATE INDEX` (non-concurrent) blocks
   frontier writes for its duration on PG; on a 1M-row frontier
   that is seconds-to-minutes. Runbook (§6.3): migrate with workers
@@ -1524,10 +1601,13 @@ The consistency rules this design commits to:
    `doctor --health` green → start coordinator → smoke scrape →
    start workers. Schema guard (§2.11) makes a mismatched
    binary/DB fail loudly at startup, never half-work.
-3. **Rollback:** expand-only migrations (§2.11) ⇒ previous binary
-   runs against the new schema (tolerated-versions list); workers
-   and coordinator roll together (same image tag — compose
-   `image:` pin is the rollback knob). For any future
+3. **Rollback (corrected at the Batch 1 gate, 2 Jan 2027 — A6):**
+   there is no tolerated-versions path (§2.11 as corrected): a
+   previous binary **refuses** a newer schema at startup, so
+   rollback across a schema bump = restore the §6.3.1 backup pair
+   + previous image matching the restored schema (workers and
+   coordinator roll together, same image tag — compose `image:`
+   pin is the knob). For any future
    non-additive migration: restore §6.3.1 backup pair + previous
    image; CHANGELOG migration notes (created in Batch 6 — none
    exists today, Phase 3 recorded) name the procedure per release.
@@ -1745,11 +1825,12 @@ them (precedence §5.5).
 - **I2** Committed page exactly once: fencing-guarded `complete_page` + PKs ⇒ ≤1 pages row and ≤1 dataset item per `(job, canonical_url)` regardless of fetch count.
 - **I3** Stale writers commit nothing: every completion re-checks `(owner, fencing_token)` inside its transaction.
 - **I4** Job completes at most once: `running → completed` is a fencing CAS; only the winner settles budgets (settle-to-actuals, exactly once).
-- **I5** Schedules fire at most once per instant: scheduler-lease singleton + idempotency key `schedule:{id}:{instant}` (existing, unchanged).
+- **I5** Schedules fire at most once per instant: scheduler-lease singleton + idempotency key `schedule:{id}:{instant}` (existing, unchanged). **Gate amendment (2 Jan 2027 — A1):** mechanism as amended in `cluster-design.md` §4 — unique-owner acquire + per-fire revalidation + CAS `next_due` + created/replayed-flag refund; today's tick-path refund is dead on replay (deterministic id), so the budget half of I5 is a Batch 2 obligation, not current behaviour.
 - **I6** No dangling snapshots: blob bytes land before the referencing DB tx, on every worker (orphans, never dangling rows).
 - **I7** After a cancel commit: zero further dataset appends (claim-tx and complete-tx job-state checks).
-- **I8** Politeness is domain-wide on PG: per-host in-flight ≤ cap and fetch-starts ≥ delay apart across all workers/jobs (robots *rules* per-worker cached, §2.8.3).
-- **I9** Budgets: submit-time holds are atomic in PG; concurrent workers overshoot a cap only within the pre-registered in-flight-batch bound, then settle to actuals once (I4).
+- **I8** Politeness on PG: fetch-starts ≥ delay apart **domain-wide** (host-global reserve, capped per D1); per-host in-flight ≤ cap **per (job, host)** across workers for that job (gate-amended scope, 2 Jan 2027 — A2: concurrency to one host ≤ cap × concurrent jobs; robots *rules* per-worker cached, §2.8.3).
+- **I9** Budgets: submit-time holds are atomic in PG; concurrent workers overshoot a cap only within the pre-registered in-flight-batch bound (processes × `cfg.workers` × batch_max — gate-corrected units, 2 Jan 2027 — A3), then settle to actuals once (I4).
 - **I10** Worker death is liveness-only: lease expiry + reclaim resumes progress; committed pages/items are never lost or duplicated (I2), and refetch duplication is measured (§2.10.5), not denied.
+- **I13** (added at the Batch 1 gate, 2 Jan 2027 — A4) Reclaim terminates: reclaim of an expired-`fetching` row counts as an attempt (claim tx, both backends); at the bound (3) the row terminally `failed`s — every frontier row reaches a terminal state under arbitrary worker deaths (`cluster-design.md` §2.8).
 
 — End of brief.

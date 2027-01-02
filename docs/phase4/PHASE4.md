@@ -1183,6 +1183,73 @@ no Batch 2 commit lands before both are committed. Batch 1 is
 therefore entered and its design landed, with the gate verdict
 outstanding by construction. No exit language is claimed.
 
+**Batch 1 gate amendments (2 January 2027 — appended, history
+above not rewritten):** both sign-off records committed in Step 0
+(`213ffda`): architecture **FINAL NO — convertible to YES on
+amendments A1–A6** (obligations O1–O9 at its §12) and security
+**FINAL YES, conditional on D1–D3** (seven Batch-2 obligations at
+its §10). Gate state now: **architecture NO→YES-convertible
+pending chief verification of the A1–A6 text** (conversion is the
+chief's — not self-certified here, no exit language); **security
+YES recorded**, with D1–D3 now recorded in the design. Amendments
+applied to `cluster-design.md` as dated gate amendments (log at
+its §15; original text annotated, not silently rewritten), with
+matching dated corrections in `architecture.md` (§2.1/§2.2 A1,
+§2.4.1/§2.4.3 O1/O4, §2.5 D2/D3, §2.8 A2/A3/D1, §2.9 A4, §2.10 A5,
+§2.11/§6.3 A6, Appendix B I5/I8/I9/I13):
+
+- **A1 (scheduler, design §4):** false tick-replay-refund proof (c)
+  withdrawn (deterministic id = replayed id, refund dead — new
+  register row C9; the security review §3 repeats the refund
+  claim and is corrected by this amendment, code verified);
+  Batch-2 fixes normative: per-fire token revalidation, CAS
+  `next_due`, created/replayed flag with exact refund-or-dedupe,
+  LeaseLost discrimination. Unique-owner mandate kept.
+- **A2 (I8):** per-job honesty chosen (cap per-(job, host);
+  interval host-global) — stated at §2.4/§7/I8 with predicate +
+  index matching the scope (`idx_frontier_host_inflight
+  (job_id, host, state, lease_until)`); reason recorded.
+- **A3 (I9):** overshoot bound corrected to task-stream units
+  everywhere: processes × `cfg.workers` × batch_max = 768 at
+  W=3 defaults (was 192), harness pins both numbers.
+- **A4 (poison/I13):** reclaim counts as an attempt in the claim
+  tx (both backends); bound 3 → terminal `failed` + `lease_expired`
+  pages row; new invariant I13 (design §2.8/§12).
+- **A5 (scaling §10):** politeness-0 external-validity bound
+  stated; cross-container segmentation specified (graceful
+  boundary, `pg.dump` + SeaweedFS-dir + `manifest.json` carry,
+  same-`job_id` resume, cumulative recomputation from restored DB).
+- **A6 (migrations §9):** atomicity corrected vs today's
+  per-statement autocommit init (Batch 2: one tx per version;
+  backfill resumable-not-atomic); downgrade guard coherent —
+  always refuse DB-max > binary-max, tolerated list withdrawn,
+  cross-bump rollback = backup-pair restore + matching binary.
+- **D1 (host caps):** max interval 3,600 s, max stored
+  `crawl_delay_floor_secs` 3,600 s, horizon clamp
+  `next_start_at ≤ db_now + 86,400 s` (schema CHECKs + reserve
+  SQL, justified at design §7).
+- **D2 (credentials/`llm:`):** inventory + asymmetry table
+  (coordinator ⊃ worker); **`llm:` decision: coordinator-only**
+  (sync REST/MCP as today; frontier `llm:` refused at submit in
+  cluster mode; no split budget attribution).
+- **D3 (audit matrix):** heartbeat/renewal excluded (~1,920
+  rows/day/worker otherwise); claim/batch-release/supervisor-
+  takeover/fence-denied/revocation/scheduler-lease-loss included
+  under the worker principal id (design §5.3).
+
+**Batch 2 entry checklist (updated):** A-obligations (A1
+revalidation/CAS/created-flag + tick-refund exactness test; A2
+cross-job host-cap test; A3 overshoot assert at 768; A4/I13
+reclaim-termination test both backends; A5 validity wording +
+segmentation carry in the harness; A6 per-version-tx/backfill-
+resume + downgrade-refusal tests) **plus D1–D3** (cap tests;
+inventory/composition denials incl. worker `llm:`/vault absence;
+audit-matrix emission/exclusion tests) **plus architecture O1–O9**
+(design §13, one line each) **plus security §10 obligations
+S-O1–S-O7** (design §13). No Batch 2 commit lands until the chief
+verifies the A1–A6 conversion. Docs-only batch; Rust CI to be
+confirmed green at the amended head and recorded by the chief.
+
 ### Batch 2 status — not started
 
 ### Batch 3 status — not started
