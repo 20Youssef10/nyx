@@ -1250,7 +1250,68 @@ S-O1–S-O7** (design §13). No Batch 2 commit lands until the chief
 verifies the A1–A6 conversion. Docs-only batch; Rust CI to be
 confirmed green at the amended head and recorded by the chief.
 
-### Batch 2 status — not started
+### Batch 2 status — entered 2 January 2027 (implementation in progress)
+
+**Batch 1 gate conversion (chief rulings, recorded at Batch 2 entry):**
+architecture sign-off **CONVERTED TO YES** on chief verification of
+the A1–A6 text (A1 code-verified by the chief: discarded token
+`lib.rs:1115`, dead refund `id != job_id` `:1215` vs deterministic
+id `:1124` + `pg.rs:833` existing-row return, unconditional
+`next_due` `pg.rs:1245`); security **YES stands** with D1–D3 now in
+the design (`cluster-design.md` §§2.1/5.1–5.3/7). Batch 2 entry gate
+= design amendments present (`3b69196`) — satisfied. Implementation
+must satisfy **every** §13/O/S-O obligation before any cluster claim
+can succeed; `--mode cluster` must not be claimable until
+obligations 1–6 land (sequence: obligations first, claim path last).
+
+**Binding obligation list (cluster-design.md §13; security §10
+S-O1–S-O7; architecture §12 O1–O9):**
+
+1. (S-O1/A1/I5) Per-process unique scheduler owner in cluster mode,
+   per-fire token revalidation, CAS `next_due` advance both
+   backends, created/replayed flag with exact refund-or-dedupe on
+   tick replay, LeaseLost discrimination, lease-gated monitors +
+   cleanup. Landed before `--mode cluster` is claimable.
+2. (S-O2/I3/I7/A4/I13) `complete_page` job-state check inside the
+   completion tx both backends; fence-denied completions
+   counted+audited; reclaim increments attempts inside the claim tx
+   at expired-`fetching` grant, `attempts ≥ 3` terminalises to
+   `failed` + `lease_expired` pages row, both backends.
+3. (S-O3) `PrincipalKind::Worker` + `kind_from_str "worker"` arm;
+   `cluster:work` scope end-to-end + §10 matrix row; worker
+   creation validation (admin-only, no base scopes); recheck
+   (kind=Worker + scope + not-revoked) at claim, heartbeat/renewal,
+   supervisor takeover.
+4. (S-O4/O1) `renew_job_lease` + `renew_frontier_batch` behind the
+   Item-3 recheck; owner+token+expiry predicates; DB-clock maths
+   on new PG paths; `batch_id` restart-uniqueness (per-process
+   ULID).
+5. (S-O5/F-9/A6/O8) Schema v12 `final_url` (sync origins record
+   requested+final; frontier writes no origin rows); creator-scoped
+   requested-OR-final resolution; unscoped fallback must not extend
+   to `final_url`; cross-principal redirect contract test both
+   backends; one-tx-per-version migrations; v10→v11 and v11→v12
+   seeded upgrade fixtures both backends; SQLite fresh [1..=12];
+   downgrade guard always-refuse `M > K`.
+6. (S-O6/O7) Startup refusals (SQLite, local-FS blobs in cluster);
+   PG-unavailable fail-closed; `nyx store migrate` advisory-locked;
+   doctor honest cluster state (human warns on zero workers,
+   `--health` does not fail on it).
+7. (S-O7/§11/O2/O6) §11 claim-path probe **first** (bench-only,
+   pre-registered thresholds) before the claim shape is committed;
+   interim S3-orphan GC duty stated in the runbook until Batch 5.
+
+Plus: frontier + claim path (v12 host/priority/batch_id/heartbeat,
+`host_reservations` D1 caps, adaptive batch 4–64 EWMA α=0.2,
+`effective_limits` shared helper O3, supervisor extraction O5,
+`llm:` frontier refused in cluster D2, render-`always` refused
+I12); compose reference deployment; 3-worker harness + bounded
+proof run (scored exit run is Batch 6). A2 per-(job, host) cap and
+A3 overshoot bound (768 at W=3 defaults) as amended.
+
+**Push discipline:** commits `-s` per logical item, explicit
+pathspecs, push per item; root-cause before re-pushing; if any item
+exceeds ~6 pushes without convergence, stop and report to the chief.
 
 ### Batch 3 status — not started
 
